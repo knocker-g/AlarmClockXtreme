@@ -15,6 +15,7 @@ import com.sysadmindoc.alarmclock.directboot.RegistrationRequest
 import com.sysadmindoc.alarmclock.ui.timer.TimerNotifications
 import com.sysadmindoc.alarmclock.ui.timer.TimerStore
 import com.sysadmindoc.alarmclock.util.ReliabilityDoctor
+import com.sysadmindoc.alarmclock.util.StartupIsolationGate
 import com.sysadmindoc.alarmclock.worker.BootRescheduleWorker
 import com.sysadmindoc.alarmclock.worker.AlarmHealthWorker
 import kotlinx.coroutines.CoroutineScope
@@ -76,6 +77,10 @@ class BootReceiver : BroadcastReceiver() {
     internal var lastLegacyFallbackResult: DirectBootFallbackScheduleResult? = null
 
     override fun onReceive(context: Context, intent: Intent) {
+        if (StartupIsolationGate.isIsolated()) {
+            Log.i("BootReceiver", "StartupIsolationGate active; ignoring ${intent.action}")
+            return
+        }
         val action = intent.action ?: return
         if (action != Intent.ACTION_LOCKED_BOOT_COMPLETED &&
             action != Intent.ACTION_BOOT_COMPLETED &&

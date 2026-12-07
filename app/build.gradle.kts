@@ -22,7 +22,7 @@ android {
         versionCode = 136
         versionName = "1.15.34"
 
-        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        testInstrumentationRunner = "com.sysadmindoc.alarmclock.test.StartupIsolationTestRunner"
 
         ksp {
             arg("room.schemaLocation", "$projectDir/schemas")
