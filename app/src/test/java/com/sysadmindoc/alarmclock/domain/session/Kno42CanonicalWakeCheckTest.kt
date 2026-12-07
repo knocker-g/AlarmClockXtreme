@@ -17,6 +17,7 @@ import com.sysadmindoc.alarmclock.MainActivity
 import com.sysadmindoc.alarmclock.data.local.AlarmDatabase
 import com.sysadmindoc.alarmclock.data.local.DurableOperationIntentDao
 import com.sysadmindoc.alarmclock.data.local.IssuedOccurrenceDao
+import com.sysadmindoc.alarmclock.data.local.entity.AlarmEvent
 import com.sysadmindoc.alarmclock.data.local.entity.AlarmSessionEntity
 import com.sysadmindoc.alarmclock.data.local.entity.ScheduleAuthorityMeta
 import com.sysadmindoc.alarmclock.data.model.Alarm
@@ -167,7 +168,9 @@ class Kno42CanonicalWakeCheckTest {
             .edit()
             .putBoolean("default_alarm_seeded", true)
             .commit()
-        runCatching { db.openHelper.setWriteAheadLoggingEnabled(false) }
+        if (!db.isOpen) {
+            runCatching { db.openHelper.setWriteAheadLoggingEnabled(false) }
+        }
         clearAllCanonicalTables()
         db.openHelper.writableDatabase.execSQL("DELETE FROM alarms")
         db.openHelper.writableDatabase.execSQL("DELETE FROM alarm_events")
@@ -508,6 +511,105 @@ class Kno42CanonicalWakeCheckTest {
         assertFalse(alarmRepository.getById(alarm.id)!!.isEnabled)
         // Wake Check notification cleared
         assertEquals(0, shadowOf(nm).allNotifications.size)
+        assertEquals(1, db.alarmEventDao().countDismissedByOccurrence(alarm.id, schedAt))
+        assertEquals(0, db.alarmEventDao().missedCountForAlarm(alarm.id, 0L))
+
+        controller.destroy()
+        wakeUpController.destroy()
+    }
+
+    @Test
+    fun `wake check pass after snooze refire anchors dismissed history at canonicalBaseTriggerMs`() : Unit = runBlocking {
+        var nowWall = baseWallMs
+        var nowElapsed = baseElapsedMs
+        val alarm = insertTestAlarm(
+            id = 4210L,
+            repeatDays = emptySet(),
+            wakeConfirmEnabled = true,
+            wakeConfirmDelayMinutes = 3,
+            snoozeDurationMinutes = 5,
+            maxSnoozeCount = 3,
+            challengeType = "NONE"
+        )
+        val schedAt = alarm.nextTriggerTime
+        val fireId = AlarmFireDismissContract.fireId(alarm.id, schedAt)
+
+        val controller = Robolectric.buildService(AlarmService::class.java).apply { create() }
+        configureServiceHarness(controller.get(), { nowWall }, { nowElapsed })
+        runServiceStartAndAwait(
+            controller,
+            AlarmFireDismissContract.startServiceIntent(context, alarm.id, schedAt, fireId)
+        ) { svc, d -> svc.testStartAlarmCompletionLatch = d }
+
+        val firingEnv1 = AlarmService.activeCanonicalEnvelope.value!!
+        nowWall += 5_000L
+        nowElapsed += 5_000L
+        runServiceStartAndAwait(
+            controller,
+            AlarmFireDismissContract.snoozeServiceIntent(context, alarm.id, schedAt, fireId, canonicalEnvelope = firingEnv1)
+        ) { svc, d -> svc.testOnSnoozeActionCompletionLatch = d }
+
+        val snoozed = sessionRepository.getSessionById(firingEnv1.sessionId)!!
+        val refireAt = snoozed.refireEpochMs
+        val refireFireId = AlarmFireDismissContract.fireId(alarm.id, refireAt)
+        nowWall = refireAt
+        nowElapsed += 5 * 60_000L
+        val snoozeIssueToken = issuedOccurrenceDao
+            .getOccurrencesByAlarmAndScheduledAt(alarm.id, refireAt)
+            .firstOrNull { it.status == com.sysadmindoc.alarmclock.data.local.entity.IssuedOccurrence.STATUS_ISSUED }
+            ?.issueToken
+        assertNotNull(snoozeIssueToken)
+        runServiceStartAndAwait(
+            controller,
+            AlarmFireDismissContract.startServiceIntent(context, alarm.id, refireAt, refireFireId).apply {
+                putExtra(AlarmScheduler.EXTRA_ISSUE_TOKEN, snoozeIssueToken)
+            }
+        ) { svc, d -> svc.testStartAlarmCompletionLatch = d }
+
+        val firingEnv2 = AlarmService.activeCanonicalEnvelope.value!!
+        nowWall += 5_000L
+        nowElapsed += 5_000L
+        runServiceStartAndAwait(
+            controller,
+            AlarmFireDismissContract.dismissServiceIntent(context, alarm.id, refireAt, refireFireId, canonicalEnvelope = firingEnv2)
+        ) { svc, d -> svc.testOnDismissActionCompletionLatch = d }
+
+        val waiting = sessionRepository.getSessionById(firingEnv1.sessionId)!!
+        assertEquals(AlarmSessionState.WAKE_CHECK_WAITING.name, waiting.sessionState)
+
+        nowWall = waiting.refireEpochMs
+        nowElapsed += 3 * 60_000L
+        assertEquals(
+            ListenableWorker.Result.success(),
+            buildWakeConfirmWorker(waiting.sessionId, WakeConfirmWorker.PHASE_ACTIVATE, waiting.sessionVersion, { nowWall }, { nowElapsed }).doWork()
+        )
+        val activeEnv = AlarmService.activeCanonicalEnvelope.value!!
+
+        nowWall += 10_000L
+        nowElapsed += 10_000L
+        val wakeUpController = Robolectric.buildService(AlarmService::class.java).apply { create() }
+        configureServiceHarness(wakeUpController.get(), { nowWall }, { nowElapsed })
+        runServiceStartAndAwait(
+            wakeUpController,
+            AlarmFireDismissContract.wakeUpServiceIntent(
+                context = context,
+                alarmId = alarm.id,
+                scheduledAt = refireAt,
+                fireId = refireFireId,
+                canonicalEnvelope = activeEnv,
+                actionRequestId = "req-wake-after-snooze"
+            )
+        ) { svc, d -> svc.testOnWakeUpActionCompletionLatch = d }
+
+        val eventDao = db.alarmEventDao()
+        assertEquals(1, eventDao.countDismissedByOccurrence(alarm.id, schedAt))
+        assertEquals(0, eventDao.countDismissedByOccurrence(alarm.id, refireAt))
+        assertEquals(0, eventDao.missedCountForAlarm(alarm.id, 0L))
+        val events = eventDao.getRecent(20).filter { it.alarmId == alarm.id }
+        val dismissRow = events.single { it.action == AlarmEvent.ACTION_DISMISSED }
+        assertEquals(schedAt, dismissRow.scheduledTime)
+        assertEquals(schedAt, dismissRow.firedAt)
+        assertEquals(nowWall, dismissRow.actionAt)
 
         controller.destroy()
         wakeUpController.destroy()

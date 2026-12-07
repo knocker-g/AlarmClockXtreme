@@ -575,6 +575,7 @@ class AlarmService : Service() {
     internal var testTtsFactory: ((Context, TextToSpeech.OnInitListener) -> TextToSpeech?)? = null
     private val deliveryEpoch = java.util.concurrent.atomic.AtomicLong(0L)
     private val isServiceDestroyed = AtomicBoolean(false)
+    private val serviceInstanceToken: String = java.util.UUID.randomUUID().toString()
     private val activeTtsShutdowns = java.util.concurrent.CopyOnWriteArraySet<() -> Unit>()
     private val activeServiceMutex = Mutex()
     private var currentCanonicalSession: AlarmSessionEntity? = null
@@ -2093,6 +2094,7 @@ class AlarmService : Service() {
                 @Suppress("DEPRECATION")
                 stopForeground(true)
             }
+            testOnStopSelfCalled?.invoke()
             stopSelf()
         }
     }
@@ -2129,6 +2131,7 @@ class AlarmService : Service() {
                 @Suppress("DEPRECATION")
                 stopForeground(true)
             }
+            testOnStopSelfCalled?.invoke()
             stopSelf()
         }
     }
@@ -2226,6 +2229,7 @@ class AlarmService : Service() {
         activeBridge: AlarmSessionRuntimeBridge?,
         expectedOwnerLease: com.sysadmindoc.alarmclock.domain.session.ForegroundOwnerLease?
     ): Boolean {
+        if (isServiceDestroyed.get()) return false
         if (currentGeneration()?.matches(startGen) != true) return false
         if (activeBridge != null) {
             if (expectedOwnerLease == null) return false
@@ -2248,6 +2252,7 @@ class AlarmService : Service() {
         activeBridge: AlarmSessionRuntimeBridge? = null,
         expectedOwnerLease: com.sysadmindoc.alarmclock.domain.session.ForegroundOwnerLease? = null
     ) {
+        if (isServiceDestroyed.get()) return
         val alarmId = startGen.alarmId
         val expectedDeliveryEpoch = deliveryEpoch.incrementAndGet()
         shutdownAllActiveTts()
@@ -5838,12 +5843,27 @@ class AlarmService : Service() {
         }
 
         val admittedSession = bridgeOutcome.outcome.session
-        val election = activeBridge.electForegroundOwner(
+        val election = activeBridge.electForegroundOwnerForService(
             nowWallClockMs = nowWallMs,
             elapsedRealtimeMs = elapsedMs,
-            bootCount = bootCount
+            bootCount = bootCount,
+            serviceInstanceToken = serviceInstanceToken,
+            isServiceAlive = { !isServiceDestroyed.get() }
         )
         println("DEBUG_ALARM_SVC: election=$election")
+        if (isServiceDestroyed.get()) {
+            handleDestroyedServiceElectionResult(
+                activeBridge = activeBridge,
+                election = election,
+                nowWallClockMs = nowWallMs,
+                elapsedRealtimeMs = elapsedMs,
+                bootCount = bootCount,
+                fallbackAlarmId = startGen.alarmId,
+                fallbackFireId = startGen.fireId,
+                fallbackScheduledAt = startGen.scheduledAt
+            )
+            return
+        }
         when (election) {
             is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.BlockedByUnknownOrQuarantine -> {
                 recordIncident(
@@ -5911,6 +5931,19 @@ class AlarmService : Service() {
                         priorSession?.sessionId == election.session.sessionId &&
                         election.isRingingEligible
                     ) {
+                        if (isServiceDestroyed.get()) {
+                            releaseDestroyedServiceLeaseAndCompensate(
+                                activeBridge = activeBridge,
+                                expectedLease = election.ownerLease,
+                                nowWallClockMs = nowWallMs,
+                                elapsedRealtimeMs = elapsedMs,
+                                bootCount = bootCount,
+                                alarmId = election.session.alarmId,
+                                fireId = election.session.fireId,
+                                scheduledAt = election.session.canonicalBaseTriggerMs
+                            )
+                            return
+                        }
                         currentCanonicalSession = election.session
                         currentCanonicalOwnerLease = election.ownerLease
                         publishCanonicalEnvelope()
@@ -5922,7 +5955,7 @@ class AlarmService : Service() {
                         ownerLease = election.ownerLease,
                         nowWallMs = nowWallMs
                     )
-                    if (!applied && currentGeneration() == null) {
+                    if (!applied && !isServiceDestroyed.get() && currentGeneration() == null) {
                         cleanupRejectedActiveStart(startId)
                     }
                     return
@@ -5932,10 +5965,24 @@ class AlarmService : Service() {
 
         val electedSession = election.session
         val electedLease = election.ownerLease
-        val verified = activeBridge.verifyCanonicalForegroundOwnerStillCurrent(electedSession.sessionId, electedLease)
 
         testBeforeDeliverFiringEffectsHook?.invoke()
 
+        if (isServiceDestroyed.get()) {
+            releaseDestroyedServiceLeaseAndCompensate(
+                activeBridge = activeBridge,
+                expectedLease = electedLease,
+                nowWallClockMs = nowWallMs,
+                elapsedRealtimeMs = elapsedMs,
+                bootCount = bootCount,
+                alarmId = electedSession.alarmId,
+                fireId = electedSession.fireId,
+                scheduledAt = electedSession.canonicalBaseTriggerMs
+            )
+            return
+        }
+
+        val verified = activeBridge.verifyCanonicalForegroundOwnerStillCurrent(electedSession.sessionId, electedLease)
         if (!verified) {
             recordIncident(
                 type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
@@ -6053,14 +6100,32 @@ class AlarmService : Service() {
         endedAlarmId: Long,
         resumePausedChallenge: Boolean = false
     ): Boolean {
+        if (isServiceDestroyed.get()) return false
+
         testBeforeLifoPromotionHook?.invoke()
+
+        if (isServiceDestroyed.get()) return false
+
         val (promoWallMs, promoElapsedMs, promoBootCount) = resolveCanonicalClockAndBoot()
-        val election = activeBridge.electForegroundOwner(
+        val election = activeBridge.electForegroundOwnerForService(
             nowWallClockMs = promoWallMs,
             elapsedRealtimeMs = promoElapsedMs,
             bootCount = promoBootCount,
-            resumePausedChallenge = resumePausedChallenge
+            resumePausedChallenge = resumePausedChallenge,
+            serviceInstanceToken = serviceInstanceToken,
+            isServiceAlive = { !isServiceDestroyed.get() }
         )
+        if (isServiceDestroyed.get()) {
+            handleDestroyedServiceElectionResult(
+                activeBridge = activeBridge,
+                election = election,
+                nowWallClockMs = promoWallMs,
+                elapsedRealtimeMs = promoElapsedMs,
+                bootCount = promoBootCount,
+                fallbackAlarmId = endedAlarmId
+            )
+            return false
+        }
         return when (election) {
             is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.ForegroundOwner -> {
                 val applied = applyElectedForegroundOwnerLocked(
@@ -6070,6 +6135,7 @@ class AlarmService : Service() {
                     nowWallMs = promoWallMs
                 )
                 if (!applied) {
+                    if (isServiceDestroyed.get()) return false
                     if (isForeground.compareAndSet(true, false)) {
                         stopForeground(STOP_FOREGROUND_REMOVE)
                     }
@@ -6079,13 +6145,27 @@ class AlarmService : Service() {
                 applied
             }
             is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.BlockedByUnknownOrQuarantine -> {
-                recordIncident(
-                    type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
-                    status = AlarmIncidentEvent.STATUS_FAILED,
-                    reasonCode = "LIFO_PROMOTION_BLOCKED_UNKNOWN_OR_QUARANTINE",
-                    source = "AlarmService",
-                    alarmId = endedAlarmId
-                )
+                if (election.reason.contains("UNRESOLVED_COMPENSATION_")) {
+                    val blockingSession = election.blockingSessionId?.let { activeBridge.getSessionById(it) }
+                    val detail = election.reason.substringAfter("UNRESOLVED_COMPENSATION_")
+                    recordIncidentAsync(
+                        type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                        status = AlarmIncidentEvent.STATUS_FAILED,
+                        reasonCode = "DESTROY_COMP_UNRESOLVED_$detail",
+                        source = "AlarmService",
+                        alarmId = blockingSession?.alarmId ?: endedAlarmId,
+                        fireId = blockingSession?.fireId ?: "",
+                        scheduledAt = blockingSession?.canonicalBaseTriggerMs ?: 0L
+                    )
+                } else {
+                    recordIncident(
+                        type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                        status = AlarmIncidentEvent.STATUS_FAILED,
+                        reasonCode = "LIFO_PROMOTION_BLOCKED_UNKNOWN_OR_QUARANTINE",
+                        source = "AlarmService",
+                        alarmId = endedAlarmId
+                    )
+                }
                 currentCanonicalSession = null
                 currentCanonicalOwnerLease = null
                 publishCanonicalEnvelope()
@@ -6116,14 +6196,103 @@ class AlarmService : Service() {
         }
     }
 
+    private suspend fun handleDestroyedServiceElectionResult(
+        activeBridge: AlarmSessionRuntimeBridge,
+        election: com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult,
+        nowWallClockMs: Long,
+        elapsedRealtimeMs: Long,
+        bootCount: Long,
+        fallbackAlarmId: Long,
+        fallbackFireId: String = "",
+        fallbackScheduledAt: Long = 0L
+    ) {
+        when (election) {
+            is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.ForegroundOwner -> {
+                releaseDestroyedServiceLeaseAndCompensate(
+                    activeBridge = activeBridge,
+                    expectedLease = election.ownerLease,
+                    nowWallClockMs = nowWallClockMs,
+                    elapsedRealtimeMs = elapsedRealtimeMs,
+                    bootCount = bootCount,
+                    alarmId = election.session.alarmId,
+                    fireId = election.session.fireId,
+                    scheduledAt = election.session.canonicalBaseTriggerMs
+                )
+            }
+            is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.BlockedByUnknownOrQuarantine -> {
+                if (election.reason.contains("UNRESOLVED_COMPENSATION_")) {
+                    withContext(NonCancellable) {
+                        val blockingSession = election.blockingSessionId?.let { activeBridge.getSessionById(it) }
+                        val detail = election.reason.substringAfter("UNRESOLVED_COMPENSATION_")
+                        recordIncidentAsync(
+                            type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                            status = AlarmIncidentEvent.STATUS_FAILED,
+                            reasonCode = "DESTROY_COMP_UNRESOLVED_$detail",
+                            source = "AlarmService",
+                            alarmId = blockingSession?.alarmId ?: fallbackAlarmId,
+                            fireId = blockingSession?.fireId ?: fallbackFireId,
+                            scheduledAt = blockingSession?.canonicalBaseTriggerMs ?: fallbackScheduledAt
+                        )
+                    }
+                }
+            }
+            else -> Unit
+        }
+    }
+
+    private suspend fun releaseDestroyedServiceLeaseAndCompensate(
+        activeBridge: AlarmSessionRuntimeBridge,
+        expectedLease: com.sysadmindoc.alarmclock.domain.session.ForegroundOwnerLease,
+        nowWallClockMs: Long,
+        elapsedRealtimeMs: Long,
+        bootCount: Long,
+        alarmId: Long,
+        fireId: String,
+        scheduledAt: Long
+    ) = withContext(NonCancellable) {
+        val outcome = activeBridge.releaseOwnerLeaseAndPauseUnstartedForegroundOnDestroy(
+            expectedLease = expectedLease,
+            serviceInstanceToken = serviceInstanceToken,
+            nowWallClockMs = nowWallClockMs,
+            elapsedRealtimeMs = elapsedRealtimeMs,
+            bootCount = bootCount
+        )
+        if (outcome is com.sysadmindoc.alarmclock.domain.session.AlarmSessionRuntimeBridge.DestroyCompensationOutcome.UnresolvedRunningSegment) {
+            recordIncidentAsync(
+                type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = "DESTROY_COMP_UNRESOLVED_${outcome.reason}",
+                source = "AlarmService",
+                alarmId = alarmId,
+                fireId = fireId,
+                scheduledAt = scheduledAt
+            )
+        }
+    }
+
     private suspend fun applyElectedForegroundOwnerLocked(
         activeBridge: AlarmSessionRuntimeBridge,
         electedSession: AlarmSessionEntity,
         ownerLease: com.sysadmindoc.alarmclock.domain.session.ForegroundOwnerLease,
         nowWallMs: Long
     ): Boolean {
+        if (isServiceDestroyed.get()) {
+            val (destroyWallMs, destroyElapsedMs, destroyBootCount) = resolveCanonicalClockAndBoot()
+            releaseDestroyedServiceLeaseAndCompensate(
+                activeBridge = activeBridge,
+                expectedLease = ownerLease,
+                nowWallClockMs = if (destroyWallMs > 0L) destroyWallMs else nowWallMs,
+                elapsedRealtimeMs = destroyElapsedMs,
+                bootCount = destroyBootCount,
+                alarmId = electedSession.alarmId,
+                fireId = electedSession.fireId,
+                scheduledAt = electedSession.canonicalBaseTriggerMs
+            )
+            return false
+        }
         val priorGen = currentGeneration()
         if (electedSession.sessionState != AlarmSessionState.FIRING.name) {
+            if (isServiceDestroyed.get()) return false
             if (priorGen != null) {
                 autoSilenceJob?.cancel()
                 autoSilenceJob = null
@@ -6150,6 +6319,20 @@ class AlarmService : Service() {
             return false
         }
         val alarm = repository.getById(electedSession.alarmId)?.sanitized()
+        if (isServiceDestroyed.get()) {
+            val (destroyWallMs, destroyElapsedMs, destroyBootCount) = resolveCanonicalClockAndBoot()
+            releaseDestroyedServiceLeaseAndCompensate(
+                activeBridge = activeBridge,
+                expectedLease = ownerLease,
+                nowWallClockMs = if (destroyWallMs > 0L) destroyWallMs else nowWallMs,
+                elapsedRealtimeMs = destroyElapsedMs,
+                bootCount = destroyBootCount,
+                alarmId = electedSession.alarmId,
+                fireId = electedSession.fireId,
+                scheduledAt = electedSession.canonicalBaseTriggerMs
+            )
+            return false
+        }
         if (alarm == null) {
             recordIncident(
                 type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
@@ -6162,11 +6345,52 @@ class AlarmService : Service() {
             )
             return false
         }
+        val settings = preferencesManager.getCurrentSettings()
+        if (isServiceDestroyed.get()) {
+            val (destroyWallMs, destroyElapsedMs, destroyBootCount) = resolveCanonicalClockAndBoot()
+            releaseDestroyedServiceLeaseAndCompensate(
+                activeBridge = activeBridge,
+                expectedLease = ownerLease,
+                nowWallClockMs = if (destroyWallMs > 0L) destroyWallMs else nowWallMs,
+                elapsedRealtimeMs = destroyElapsedMs,
+                bootCount = destroyBootCount,
+                alarmId = electedSession.alarmId,
+                fireId = electedSession.fireId,
+                scheduledAt = electedSession.canonicalBaseTriggerMs
+            )
+            return false
+        }
         val promotedGen = AlarmGeneration(
             electedSession.alarmId,
             electedSession.canonicalBaseTriggerMs,
             electedSession.fireId
         )
+        if (!activeBridge.verifyCanonicalForegroundOwnerStillCurrent(electedSession.sessionId, ownerLease)) {
+            recordIncident(
+                type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = "EFFECT_ABORTED_OWNER_CHANGED_BEFORE_EFFECT",
+                source = "AlarmService",
+                alarmId = promotedGen.alarmId,
+                fireId = promotedGen.fireId,
+                scheduledAt = promotedGen.scheduledAt
+            )
+            return false
+        }
+        if (isServiceDestroyed.get()) {
+            val (destroyWallMs, destroyElapsedMs, destroyBootCount) = resolveCanonicalClockAndBoot()
+            releaseDestroyedServiceLeaseAndCompensate(
+                activeBridge = activeBridge,
+                expectedLease = ownerLease,
+                nowWallClockMs = if (destroyWallMs > 0L) destroyWallMs else nowWallMs,
+                elapsedRealtimeMs = destroyElapsedMs,
+                bootCount = destroyBootCount,
+                alarmId = electedSession.alarmId,
+                fireId = electedSession.fireId,
+                scheduledAt = electedSession.canonicalBaseTriggerMs
+            )
+            return false
+        }
         if (priorGen != null && !priorGen.matches(promotedGen)) {
             autoSilenceJob?.cancel()
             autoSilenceJob = null
@@ -6188,18 +6412,6 @@ class AlarmService : Service() {
             currentCanonicalSession = electedSession
             publishCanonicalEnvelope()
             return true
-        }
-        if (!activeBridge.verifyCanonicalForegroundOwnerStillCurrent(electedSession.sessionId, ownerLease)) {
-            recordIncident(
-                type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
-                status = AlarmIncidentEvent.STATUS_FAILED,
-                reasonCode = "EFFECT_ABORTED_OWNER_CHANGED_BEFORE_EFFECT",
-                source = "AlarmService",
-                alarmId = promotedGen.alarmId,
-                fireId = promotedGen.fireId,
-                scheduledAt = promotedGen.scheduledAt
-            )
-            return false
         }
 
         val priorCanonical = currentCanonicalSession
@@ -6223,7 +6435,6 @@ class AlarmService : Service() {
         currentAlarmVolume = alarm.volume
         clearUiSuppressionForNewStart(promotedGen)
 
-        val settings = preferencesManager.getCurrentSettings()
         activateAlarmMediaSession("LIFO_PROMOTE")
         startForegroundWithPlaceholder(promotedGen, alarmFiredAt)
         updateActiveAlarm(
@@ -6533,11 +6744,44 @@ class AlarmService : Service() {
             targetSession.createdAtEpochMs
         }
 
-        val preElection = activeBridge.electForegroundOwner(
+        android.util.Log.i("ACX_S0_DIAG", "S0_SNOOZE_PRE_ELECTION: cachedOwnerEpoch=${currentCanonicalOwnerLease?.ownerEpoch} cachedSessionId=${currentCanonicalOwnerLease?.sessionId} cachedVersion=${currentCanonicalOwnerLease?.sessionVersion} targetSessionId=${targetSession.sessionId} targetVersion=${targetSession.sessionVersion}")
+
+        val preElection = activeBridge.electForegroundOwnerForService(
             nowWallClockMs = nowWallMs,
             elapsedRealtimeMs = elapsedMs,
-            bootCount = bootCount
+            bootCount = bootCount,
+            serviceInstanceToken = serviceInstanceToken,
+            isServiceAlive = { !isServiceDestroyed.get() }
         )
+        if (isServiceDestroyed.get()) {
+            handleDestroyedServiceElectionResult(
+                activeBridge = activeBridge,
+                election = preElection,
+                nowWallClockMs = nowWallMs,
+                elapsedRealtimeMs = elapsedMs,
+                bootCount = bootCount,
+                fallbackAlarmId = targetSession.alarmId,
+                fallbackFireId = targetSession.fireId,
+                fallbackScheduledAt = targetSession.canonicalBaseTriggerMs
+            )
+            return
+        }
+
+        val electionTypeName = preElection::class.java.simpleName
+        if (preElection is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.ForegroundOwner) {
+            android.util.Log.i("ACX_S0_DIAG", "S0_SNOOZE_ELECTION_RESULT: result=$electionTypeName electedSessionId=${preElection.session.sessionId} electedVersion=${preElection.session.sessionVersion} electedOwnerEpoch=${preElection.ownerLease.ownerEpoch} isRingingEligible=${preElection.isRingingEligible}")
+        } else {
+            android.util.Log.i("ACX_S0_DIAG", "S0_SNOOZE_ELECTION_RESULT: result=$electionTypeName")
+        }
+
+        if (preElection !is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.ForegroundOwner) {
+            android.util.Log.i("ACX_S0_DIAG", "EXACT_REJECTION: R1_NOT_FOREGROUND_OWNER (result=$electionTypeName)")
+        } else if (preElection.session.sessionId != targetSession.sessionId) {
+            android.util.Log.i("ACX_S0_DIAG", "EXACT_REJECTION: R2_TARGET_SESSION_MISMATCH (target=${targetSession.sessionId}, elected=${preElection.session.sessionId})")
+        } else if (!preElection.isRingingEligible) {
+            android.util.Log.i("ACX_S0_DIAG", "EXACT_REJECTION: R3_NOT_RINGING_ELIGIBLE (sessionState=${preElection.session.sessionState})")
+        }
+
         if (preElection !is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.ForegroundOwner ||
             preElection.session.sessionId != targetSession.sessionId ||
             !preElection.isRingingEligible
@@ -6568,6 +6812,7 @@ class AlarmService : Service() {
         }
         val existingLease = currentCanonicalOwnerLease
         if (existingLease != null && existingLease != preElection.ownerLease) {
+            android.util.Log.i("ACX_S0_DIAG", "EXACT_REJECTION: R4_EXISTING_LEASE_MISMATCH (existingEpoch=${existingLease.ownerEpoch}, electedEpoch=${preElection.ownerLease.ownerEpoch}, existingSession=${existingLease.sessionId}, electedSession=${preElection.ownerLease.sessionId}, existingVer=${existingLease.sessionVersion}, electedVer=${preElection.ownerLease.sessionVersion}, existingWatermark=${existingLease.observedSequenceWatermark}, electedWatermark=${preElection.ownerLease.observedSequenceWatermark})")
             recordIncident(
                 type = AlarmIncidentEvent.TYPE_USER_ACTION,
                 status = AlarmIncidentEvent.STATUS_FAILED,
@@ -6618,7 +6863,10 @@ class AlarmService : Service() {
             }
         }
 
-        if (!alarmScheduler.canScheduleExactAlarms()) {
+        val exactCap = alarmScheduler.canScheduleExactAlarms()
+        android.util.Log.i("ACX_S0_DIAG", "D1_EXACT_CAPABILITY: available=$exactCap")
+        if (!exactCap) {
+            android.util.Log.i("ACX_S0_DIAG", "EXACT_REJECTION: EXACT_ALARM_CAPABILITY_UNAVAILABLE")
             recordIncidentAsync(
                 type = AlarmIncidentEvent.TYPE_USER_ACTION,
                 status = AlarmIncidentEvent.STATUS_FAILED,
@@ -6644,7 +6892,10 @@ class AlarmService : Service() {
             return
         }
 
-        val authority = activeBridge.activeAuthorityIfEnabled() ?: return
+        val authority = activeBridge.activeAuthorityIfEnabled()
+        android.util.Log.i("ACX_S0_DIAG", "D2_ACTIVE_AUTHORITY: available=${authority != null}")
+        if (authority == null) return
+
         val baseSnoozeMinutes = if (alarm.snoozeDurationMinutes > 0) {
             alarm.snoozeDurationMinutes
         } else {
@@ -6666,6 +6917,8 @@ class AlarmService : Service() {
         val snoozeEndAt = (snoozeAtMillis?.takeIf { it > snoozeStartedAt } ?: defaultSnoozeEndAt)
             .coerceAtLeast(snoozeStartedAt + 1_000L)
         val snoozeIssueToken = java.util.UUID.randomUUID().toString()
+
+        android.util.Log.i("ACX_S0_DIAG", "D3_OS_ARM_ATTEMPT: alarmId=${alarm.id} snoozeEndAt=$snoozeEndAt")
 
         val armOutcome = try {
             alarmScheduler.scheduleCanonicalSnoozeTokenized(
@@ -6691,6 +6944,18 @@ class AlarmService : Service() {
                 snoozeIssueToken = snoozeIssueToken,
                 cause = e
             )
+        }
+
+        val outcomeReason = when (armOutcome) {
+            is CanonicalSnoozeArmOutcome.WitnessRejected -> armOutcome.reason
+            is CanonicalSnoozeArmOutcome.PermissionBlocked -> armOutcome.reason
+            is CanonicalSnoozeArmOutcome.OsRegistrationFailed -> armOutcome.cause?.toString() ?: "UNKNOWN_OS_EXCEPTION"
+            is CanonicalSnoozeArmOutcome.CompensationUncertain -> armOutcome.cause?.toString() ?: "UNKNOWN_COMPENSATION_EXCEPTION"
+            else -> "NONE"
+        }
+        android.util.Log.i("ACX_S0_DIAG", "D3_OS_ARM_RESULT: result=${armOutcome::class.java.simpleName} snoozeAtMillis=${(armOutcome as? CanonicalSnoozeArmOutcome.Armed)?.snoozeAtMillis} reason=$outcomeReason")
+        if (armOutcome is CanonicalSnoozeArmOutcome.WitnessRejected) {
+            android.util.Log.i("ACX_S0_DIAG", "D3_WITNESS_REJECTED: reason=${armOutcome.reason}")
         }
 
         if (armOutcome !is CanonicalSnoozeArmOutcome.Armed) {
@@ -6726,6 +6991,9 @@ class AlarmService : Service() {
 
         testBeforeBridgeSnoozeHook?.invoke()
         testOnBridgeBoundaryChecked?.invoke(BridgeAction.SNOOZE, true)
+
+        android.util.Log.i("ACX_S0_DIAG", "D4_BRIDGE_REQUEST: sessionId=${targetSession.sessionId} version=${targetSession.sessionVersion} state=${targetSession.sessionState} leasePresent=${currentCanonicalOwnerLease != null} leaseEpoch=${currentCanonicalOwnerLease?.ownerEpoch}")
+
         val snoozeBridgeOutcome = activeBridge.onSnooze(
             BridgeSnoozeRequest(
                 sessionId = targetSession.sessionId,
@@ -6747,9 +7015,12 @@ class AlarmService : Service() {
             )
         )
 
+        android.util.Log.i("ACX_S0_DIAG", "D5_BRIDGE_OUTCOME: result=${snoozeBridgeOutcome::class.java.simpleName} detail=$snoozeBridgeOutcome")
+
         if (snoozeBridgeOutcome !is SessionBridgeOutcome.CanonicalResult ||
             snoozeBridgeOutcome.outcome !is SessionTransitionOutcome.Success
         ) {
+            android.util.Log.i("ACX_S0_DIAG", "D6_COMPENSATION_START: canceling snooze token ${armOutcome.snoozeIssueToken}")
             val cancelOutcome = alarmScheduler.cancelCanonicalSnoozeTokenized(
                 bridgeAuthority = authority,
                 alarmId = alarm.id,
@@ -6758,6 +7029,7 @@ class AlarmService : Service() {
                 expectedSessionRevision = targetSession.revision,
                 expectedScheduledAt = armOutcome.snoozeAtMillis
             )
+            android.util.Log.i("ACX_S0_DIAG", "D6_COMPENSATION_RESULT: result=${cancelOutcome::class.java.simpleName}")
             val failReason = if (cancelOutcome is CanonicalSnoozeCancelOutcome.OsCancelUncertain) {
                 "SNOOZE_COMPENSATION_UNCERTAIN"
             } else {
@@ -6878,7 +7150,7 @@ class AlarmService : Service() {
         )
         recordEventAsync(
             alarm = alarm,
-            scheduledAt = incomingGen.scheduledAt,
+            scheduledAt = committedSession.canonicalBaseTriggerMs,
             firedAt = alarmFiredAt,
             action = AlarmEvent.ACTION_SNOOZED,
             snoozeCount = currentSnoozeCount
@@ -7184,11 +7456,26 @@ class AlarmService : Service() {
                 currentCanonicalOwnerLease = candidateLease
             }
         } else if (currentCanonicalOwnerLease == null && currentGeneration() == null) {
-            val preElection = activeBridge.electForegroundOwner(
+            val preElection = activeBridge.electForegroundOwnerForService(
                 nowWallClockMs = nowWallMs,
                 elapsedRealtimeMs = elapsedMs,
-                bootCount = bootCount
+                bootCount = bootCount,
+                serviceInstanceToken = serviceInstanceToken,
+                isServiceAlive = { !isServiceDestroyed.get() }
             )
+            if (isServiceDestroyed.get()) {
+                handleDestroyedServiceElectionResult(
+                    activeBridge = activeBridge,
+                    election = preElection,
+                    nowWallClockMs = nowWallMs,
+                    elapsedRealtimeMs = elapsedMs,
+                    bootCount = bootCount,
+                    fallbackAlarmId = targetSession.alarmId,
+                    fallbackFireId = targetSession.fireId,
+                    fallbackScheduledAt = targetSession.canonicalBaseTriggerMs
+                )
+                return null
+            }
             if (preElection !is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.ForegroundOwner ||
                 preElection.session.sessionId != targetSession.sessionId ||
                 !preElection.isRingingEligible
@@ -7388,7 +7675,7 @@ class AlarmService : Service() {
             val refireAtDismiss = currentWakeConfirmRefireCount
             val dismissEvent = AlarmFireDismissContract.alarmEvent(
                 alarm = alarm,
-                scheduledAt = incomingGen.scheduledAt,
+                scheduledAt = committedSession.canonicalBaseTriggerMs,
                 firedAt = alarmFiredAt,
                 action = AlarmEvent.ACTION_DISMISSED,
                 actionAt = nowWallMs,
@@ -7720,7 +8007,7 @@ class AlarmService : Service() {
         if (alarm != null) {
             val dismissEvent = AlarmFireDismissContract.alarmEvent(
                 alarm = alarm,
-                scheduledAt = incomingGen.scheduledAt,
+                scheduledAt = committedSession.canonicalBaseTriggerMs,
                 firedAt = effectiveFiredAt,
                 action = AlarmEvent.ACTION_DISMISSED,
                 actionAt = nowWallMs,
@@ -7826,11 +8113,26 @@ class AlarmService : Service() {
             return
         }
 
-        val election = activeBridge.electForegroundOwner(
+        val election = activeBridge.electForegroundOwnerForService(
             nowWallClockMs = nowWallMs,
             elapsedRealtimeMs = elapsedMs,
-            bootCount = bootCount
+            bootCount = bootCount,
+            serviceInstanceToken = serviceInstanceToken,
+            isServiceAlive = { !isServiceDestroyed.get() }
         )
+        if (isServiceDestroyed.get()) {
+            handleDestroyedServiceElectionResult(
+                activeBridge = activeBridge,
+                election = election,
+                nowWallClockMs = nowWallMs,
+                elapsedRealtimeMs = elapsedMs,
+                bootCount = bootCount,
+                fallbackAlarmId = incomingGen.alarmId,
+                fallbackFireId = incomingGen.fireId,
+                fallbackScheduledAt = incomingGen.scheduledAt
+            )
+            return
+        }
         if (election !is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.ForegroundOwner ||
             !election.isRingingEligible
         ) {
@@ -7859,6 +8161,19 @@ class AlarmService : Service() {
                 expectedSessionId = electedSession.sessionId,
                 expectedLease = election.ownerLease
             )
+        if (isServiceDestroyed.get()) {
+            releaseDestroyedServiceLeaseAndCompensate(
+                activeBridge = activeBridge,
+                expectedLease = election.ownerLease,
+                nowWallClockMs = nowWallMs,
+                elapsedRealtimeMs = elapsedMs,
+                bootCount = bootCount,
+                alarmId = electedSession.alarmId,
+                fireId = electedSession.fireId,
+                scheduledAt = electedSession.canonicalBaseTriggerMs
+            )
+            return
+        }
         if (!refireAuthorized) {
             recordIncidentAsync(
                 type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
@@ -7880,7 +8195,7 @@ class AlarmService : Service() {
             ownerLease = election.ownerLease,
             nowWallMs = nowWallMs
         )
-        if (!applied && currentGeneration() == null) {
+        if (!applied && !isServiceDestroyed.get() && currentGeneration() == null) {
             cleanupRejectedActiveStart(startId)
         }
     }
@@ -8128,6 +8443,7 @@ class AlarmService : Service() {
                         completeCanonicalAutoEndOrAbsoluteTimeoutLocked(
                             activeBridge = activeBridge,
                             startGen = startGen,
+                            committedSession = timeoutOutcome.outcome.session,
                             autoSilenceMinutes = budgetMinutes.toLong(),
                             isAutoEnd = true,
                             nowWallMs = nowWallMs,
@@ -8250,6 +8566,7 @@ class AlarmService : Service() {
                         completeCanonicalAutoEndOrAbsoluteTimeoutLocked(
                             activeBridge = activeBridge,
                             startGen = startGen,
+                            committedSession = timeoutOutcome.outcome.session,
                             autoSilenceMinutes = 300L,
                             isAutoEnd = false,
                             nowWallMs = nowWallMs,
@@ -8267,6 +8584,7 @@ class AlarmService : Service() {
     private suspend fun completeCanonicalAutoEndOrAbsoluteTimeoutLocked(
         activeBridge: AlarmSessionRuntimeBridge,
         startGen: AlarmGeneration,
+        committedSession: AlarmSessionEntity,
         autoSilenceMinutes: Long,
         isAutoEnd: Boolean,
         nowWallMs: Long,
@@ -8286,7 +8604,7 @@ class AlarmService : Service() {
                 eventRepository.record(
                     AlarmFireDismissContract.alarmEvent(
                         alarm = missedAlarm,
-                        scheduledAt = startGen.scheduledAt,
+                        scheduledAt = committedSession.canonicalBaseTriggerMs,
                         firedAt = alarmFiredAt,
                         action = com.sysadmindoc.alarmclock.data.local.entity.AlarmEvent.ACTION_MISSED,
                         actionAt = nowWallMs,
@@ -8379,11 +8697,13 @@ class AlarmService : Service() {
                 alarmScheduler.handleAlarmFired(startGen.alarmId, startGen.scheduledAt)
             }
             wearNextAlarmBridge.publishAlarmIdle(startGen.alarmId)
-            stopAlarmPlayback(startGen)
-            promoteNextCanonicalForegroundOrStop(
-                activeBridge = activeBridge,
-                endedAlarmId = startGen.alarmId
-            )
+            withContext(Dispatchers.Main.immediate) {
+                stopAlarmPlayback(startGen)
+                promoteNextCanonicalForegroundOrStop(
+                    activeBridge = activeBridge,
+                    endedAlarmId = startGen.alarmId
+                )
+            }
         }
     }
 
@@ -8836,7 +9156,7 @@ class AlarmService : Service() {
             currentCanonicalSession = null
             currentCanonicalOwnerLease = null
             publishCanonicalEnvelope()
-            resolveActiveSessionBridge()?.releaseOwnerLeaseOnServiceDestroy(destroyLease)
+            resolveActiveSessionBridge()?.releaseOwnerLeaseOnServiceDestroy(destroyLease, serviceInstanceToken)
             stopAlarmPlayback(destroyGen)
         } finally {
             releaseWakeLockSafely()

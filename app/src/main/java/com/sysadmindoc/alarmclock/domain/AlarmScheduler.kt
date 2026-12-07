@@ -3070,7 +3070,7 @@ class AlarmScheduler @Inject constructor(
         val uri = buildTokenizedMainV2UriString(alarmId, snoozeIssueToken)
         val descriptor = PendingIntentIdentityDescriptor(
             operationType = PendingIntentOperationType.BROADCAST,
-            creatorPackage = context.packageName.removeSuffix(".debug"),
+            creatorPackage = context.packageName,
             creatorUserScope = 0,
             targetComponent = AlarmReceiver::class.java.name,
             intentAction = "com.sysadmindoc.alarmclock.ALARM_FIRE",
@@ -3088,7 +3088,13 @@ class AlarmScheduler @Inject constructor(
             instanceToken = instanceToken,
             restoreEpoch = restoreEpoch
         )
-        return PendingIntentIdentityComparator.evaluateSafety(descriptor, descriptor, lineage, lineage)
+        return PendingIntentIdentityComparator.evaluateSafety(
+            descriptor,
+            descriptor,
+            lineage,
+            lineage,
+            expectedCreatorPackage = context.packageName
+        )
     }
 
     /**
