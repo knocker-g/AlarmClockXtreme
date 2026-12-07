@@ -108,10 +108,30 @@ class SharedOutputAuthorityGate(
 
         val deContext = if (context.isDeviceProtectedStorage) context else context.createDeviceProtectedStorageContext()
 
-        // Cross-lane check against V2 before reserving
-        checkV2CrossLane(deContext, key)?.let { return it }
-
         synchronized(DirectBootStorageLock.lock) {
+            // Cross-lane check against V2 & unlocked claim store inside DE lock to eliminate TOCTOU
+            checkV2CrossLane(deContext, key)?.let { return it }
+
+            val unlockedBlocking = when (val unlockedState = DirectBootLegacyClaimStore.inspectUnlockedStorageState(deContext)) {
+                is LegacyClaimStorageState.Corrupt ->
+                    OutputAuthorizationResult.StorageUnverifiableFailClosed("Unlocked claim store corrupt: ${unlockedState.reason}")
+                is LegacyClaimStorageState.UnsupportedSchema ->
+                    OutputAuthorizationResult.StorageUnverifiableFailClosed("Unlocked claim store unsupported schema ${unlockedState.foundVersion}")
+                is LegacyClaimStorageState.ValidWithRecords -> {
+                    val existingUnlocked = unlockedState.records.firstOrNull { it.key == key }
+                    when {
+                        existingUnlocked == null -> null
+                        existingUnlocked.state == LegacyClaimState.UNKNOWN ->
+                            OutputAuthorizationResult.UnknownStateBlocked("Occurrence $key is UNKNOWN in unlocked claim store")
+                        existingUnlocked.state != LegacyClaimState.TERMINAL ->
+                            OutputAuthorizationResult.DuplicateRejected("Occurrence $key already in unlocked state ${existingUnlocked.state}")
+                        else -> null
+                    }
+                }
+                is LegacyClaimStorageState.Absent,
+                is LegacyClaimStorageState.ValidEmpty -> null
+            }
+            if (unlockedBlocking != null) return unlockedBlocking
             val existingRecords = when (val state = DirectBootLegacyClaimStore.inspectStorageState(deContext)) {
                 is LegacyClaimStorageState.Absent,
                 is LegacyClaimStorageState.ValidEmpty -> emptyList()
@@ -235,8 +255,8 @@ class SharedOutputAuthorityGate(
                 return OutputAuthorizationResult.UnknownStateBlocked("Process/boot provenance mismatch")
             }
 
-            // Cross-lane check
-            checkV2CrossLane(deContext, key)?.let { v2Reject ->
+            // Cross-lane check (queue candidate already checked at reserveForServiceStart; still fail-closed on V2 owner/ledger/missed/witness or corrupt queue)
+            checkV2CrossLane(deContext, key, blockOnQueueCandidate = false)?.let { v2Reject ->
                 if (existing.state == LegacyClaimState.START_REQUESTED) {
                     DirectBootLegacyClaimStore.transition(
                         context = deContext,
@@ -821,7 +841,27 @@ class SharedOutputAuthorityGate(
         }
     }
 
-    private fun checkV2CrossLane(context: Context, key: OutputOccurrenceKey): OutputAuthorizationResult? {
+    private fun checkV2CrossLane(
+        context: Context,
+        key: OutputOccurrenceKey,
+        blockOnQueueCandidate: Boolean = true
+    ): OutputAuthorizationResult? {
+        val queueState = DirectBootAlarmCache.inspectQueueStorageState(context)
+        val inQueue = when (queueState) {
+            is QueueStorageState.Absent,
+            is QueueStorageState.ValidEmpty -> false
+            is QueueStorageState.ValidWithItems ->
+                blockOnQueueCandidate &&
+                    queueState.items.any { it.alarmId == key.alarmId && it.triggerTime == key.scheduledAt }
+            is QueueStorageState.Corrupt ->
+                return OutputAuthorizationResult.StorageUnverifiableFailClosed("V2 queue corrupt: ${queueState.reason}")
+            is QueueStorageState.UnsupportedSchema ->
+                return OutputAuthorizationResult.StorageUnverifiableFailClosed("V2 queue unsupported schema: ${queueState.foundVersion}")
+        }
+        if (inQueue) {
+            return OutputAuthorizationResult.V2LaneOwnedRejected("Occurrence $key is owned by V2 candidate queue")
+        }
+
         val ownerResult = DirectBootDurableOwnerStore.read(context)
         val inOwner = when (ownerResult) {
             is OwnerReadResult.Absent -> false

@@ -160,6 +160,7 @@ class AlarmService : Service() {
         const val ACTION_CHALLENGE_UNLOCK =
             "com.sysadmindoc.alarmclock.CHALLENGE_UNLOCK"
         const val EXTRA_CLAIM_NONCE = "claim_nonce"
+        const val EXTRA_UNLOCKED_CLAIM_NONCE = "unlocked_claim_nonce"
         const val EXTRA_CUSTOM_SNOOZE_MINUTES = "custom_snooze_minutes"
         const val EXTRA_SNOOZE_UNTIL_MILLIS = "snooze_until_millis"
         const val EXTRA_CHALLENGE_RETRY_COUNT = "challenge_retry_count"
@@ -517,6 +518,8 @@ class AlarmService : Service() {
     @VisibleForTesting
     internal var currentActiveNonce: String? = null
     @VisibleForTesting
+    internal var currentUnlockedClaimNonce: String? = null
+    @VisibleForTesting
     internal val testAudioStarted = java.util.concurrent.atomic.AtomicBoolean(false)
     @VisibleForTesting
     internal val testVibrationStarted = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -686,6 +689,7 @@ class AlarmService : Service() {
                 stopAlarmPlayback(gen)
                 currentActiveNonce = null
                 currentClaimNonce = null
+                currentUnlockedClaimNonce = null
                 recordPlaybackState(PlaybackLifecycleState.STOP_CONFIRMED)
                 true
             } else {
@@ -898,6 +902,7 @@ class AlarmService : Service() {
                         EXTRA_WAKE_CONFIRM_REFIRE_COUNT, 0
                     )
                     val incomingClaimNonce = intent.getStringExtra(EXTRA_CLAIM_NONCE)
+                    val incomingUnlockedClaimNonce = intent.getStringExtra(EXTRA_UNLOCKED_CLAIM_NONCE)
                     val incomingRestoreEpoch = intent.getLongExtra(AlarmScheduler.EXTRA_RESTORE_EPOCH, 0L)
                     val incomingIsQuick: Boolean? = if (intent.hasExtra(AlarmScheduler.EXTRA_QUICK_ALARM)) {
                         intent.getBooleanExtra(AlarmScheduler.EXTRA_QUICK_ALARM, false)
@@ -919,6 +924,7 @@ class AlarmService : Service() {
                                     startGen = startGen,
                                     incomingWakeConfirmRefireCount = incomingWakeConfirmRefireCount,
                                     incomingClaimNonce = incomingClaimNonce,
+                                    incomingUnlockedClaimNonce = incomingUnlockedClaimNonce,
                                     incomingRestoreEpoch = incomingRestoreEpoch,
                                     incomingIsQuick = incomingIsQuick,
                                     incomingExpectedGeneration = incomingExpectedGeneration,
@@ -1004,6 +1010,7 @@ class AlarmService : Service() {
                             EXTRA_WAKE_CONFIRM_REFIRE_COUNT, 0
                         )
                         val incomingClaimNonce = intent.getStringExtra(EXTRA_CLAIM_NONCE)
+                        val incomingUnlockedClaimNonce = intent.getStringExtra(EXTRA_UNLOCKED_CLAIM_NONCE)
                         val incomingRestoreEpoch = intent.getLongExtra(AlarmScheduler.EXTRA_RESTORE_EPOCH, 0L)
                         val incomingIsQuick: Boolean? = if (intent.hasExtra(AlarmScheduler.EXTRA_QUICK_ALARM)) {
                             intent.getBooleanExtra(AlarmScheduler.EXTRA_QUICK_ALARM, false)
@@ -1015,7 +1022,8 @@ class AlarmService : Service() {
                             admitNewStartSync(
                                 startGen = startGen,
                                 incomingWakeConfirmRefireCount = incomingWakeConfirmRefireCount,
-                                incomingClaimNonce = incomingClaimNonce
+                                incomingClaimNonce = incomingClaimNonce,
+                                incomingUnlockedClaimNonce = incomingUnlockedClaimNonce
                             )
                             serviceScope.launch(Dispatchers.Main.immediate) {
                                 try {
@@ -1042,6 +1050,16 @@ class AlarmService : Service() {
                                         incomingExpectedGeneration = incomingExpectedGeneration
                                     )) {
                                         is StartCandidateValidation.Rejected -> {
+                                            abortPreAudioClaimIfPresent(
+                                                key = OutputOccurrenceKey(
+                                                    startGen.alarmId,
+                                                    startGen.scheduledAt,
+                                                    incomingWakeConfirmRefireCount
+                                                ),
+                                                activeNonce = incomingClaimNonce,
+                                                unlockedNonce = incomingUnlockedClaimNonce,
+                                                outcome = LegacyTerminalOutcome.REJECTED_NO_OUTPUT
+                                            )
                                             Log.w(TAG, "Rejecting unvalidated ADMIT_NEW for $startGen while active: ${validation.reasonCode}")
                                             recordIncident(
                                                 type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
@@ -1057,13 +1075,24 @@ class AlarmService : Service() {
                                         is StartCandidateValidation.Valid -> {
                                             val recheck = AlarmServiceAdmissionPolicy.classifyStart(currentGeneration(), startGen)
                                             if (recheck != StartAdmissionDecision.ADMIT_NEW) {
+                                                abortPreAudioClaimIfPresent(
+                                                    key = OutputOccurrenceKey(
+                                                        startGen.alarmId,
+                                                        startGen.scheduledAt,
+                                                        incomingWakeConfirmRefireCount
+                                                    ),
+                                                    activeNonce = incomingClaimNonce,
+                                                    unlockedNonce = incomingUnlockedClaimNonce,
+                                                    outcome = LegacyTerminalOutcome.DUPLICATE_ABORTED
+                                                )
                                                 Log.i(TAG, "Aborting deferred ADMIT_NEW for $startGen: recheck=$recheck")
                                                 return@launch
                                             }
                                             admitNewStartSync(
                                                 startGen = startGen,
                                                 incomingWakeConfirmRefireCount = incomingWakeConfirmRefireCount,
-                                                incomingClaimNonce = incomingClaimNonce
+                                                incomingClaimNonce = incomingClaimNonce,
+                                                incomingUnlockedClaimNonce = incomingUnlockedClaimNonce
                                             )
                                             startAlarm(
                                                 startGen = startGen,
@@ -1925,7 +1954,8 @@ class AlarmService : Service() {
     private fun admitNewStartSync(
         startGen: AlarmGeneration,
         incomingWakeConfirmRefireCount: Int,
-        incomingClaimNonce: String?
+        incomingClaimNonce: String?,
+        incomingUnlockedClaimNonce: String? = null
     ) {
         val alarmId = startGen.alarmId
         val scheduledAt = startGen.scheduledAt
@@ -1933,6 +1963,9 @@ class AlarmService : Service() {
 
         // A different alarm still mid-ring is being preempted
         val preemptedAlarmId = currentAlarmId
+        val preemptedUnlockedNonce = currentUnlockedClaimNonce
+        val preemptedUnlockedScheduledAt = currentScheduledAt
+        val preemptedUnlockedRefireCount = currentWakeConfirmRefireCount
         if (preemptedAlarmId != -1L && preemptedAlarmId != alarmId) {
             val preemptedScheduledAt = currentScheduledAt
             val preemptedFiredAt = alarmFiredAt
@@ -1940,6 +1973,16 @@ class AlarmService : Service() {
             val preemptedFireId = currentFireId
             val preemptedGen = AlarmGeneration(preemptedAlarmId, preemptedScheduledAt, preemptedFireId)
             preemptionPersistenceScope.launch {
+                if (!preemptedUnlockedNonce.isNullOrBlank() && preemptedUnlockedScheduledAt > 0L) {
+                    withContext(Dispatchers.IO) {
+                        com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.completeAndRetireUnlockedTerminal(
+                            this@AlarmService,
+                            OutputOccurrenceKey(preemptedAlarmId, preemptedUnlockedScheduledAt, preemptedUnlockedRefireCount),
+                            preemptedUnlockedNonce,
+                            LegacyTerminalOutcome.CONSUMED_PREEMPTED
+                        )
+                    }
+                }
                 finalizePreemptedAlarm(
                     preemptedGen = preemptedGen,
                     firedAt = preemptedFiredAt,
@@ -1977,6 +2020,7 @@ class AlarmService : Service() {
         currentSnoozeCount = persistedSnoozeCount
         currentWakeConfirmRefireCount = incomingWakeConfirmRefireCount
         currentClaimNonce = incomingClaimNonce
+        currentUnlockedClaimNonce = incomingUnlockedClaimNonce
         recordIncidentAsync(
             type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
             status = AlarmIncidentEvent.STATUS_RECEIVED,
@@ -2062,6 +2106,74 @@ class AlarmService : Service() {
         return StartCandidateValidation.Valid(alarm)
     }
 
+    private suspend fun retireTerminalClaimOnAction(
+        key: OutputOccurrenceKey,
+        outcome: LegacyTerminalOutcome,
+        activeNonce: String?,
+        unlockedNonce: String?,
+        wakeConfirm: WakeConfirmLineage? = null
+    ) {
+        withContext(NonCancellable + Dispatchers.IO) {
+            val gate = getGate()
+            if (gate.isEnabled && activeNonce != null) {
+                val res = gate.completeTerminal(
+                    context = this@AlarmService,
+                    key = key,
+                    activeNonce = activeNonce,
+                    outcome = outcome,
+                    wakeConfirm = wakeConfirm
+                )
+                if (res is OutputAuthorizationResult.Authorized && wakeConfirm == null) {
+                    com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.retireCompletedLegacyClaim(
+                        context = this@AlarmService,
+                        key = key
+                    )
+                }
+            } else if (!gate.isEnabled && !unlockedNonce.isNullOrBlank()) {
+                com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.completeAndRetireUnlockedTerminal(
+                    context = this@AlarmService,
+                    key = key,
+                    expectedNonce = unlockedNonce,
+                    outcome = outcome
+                )
+            }
+        }
+    }
+
+    private suspend fun abortPreAudioClaimIfPresent(
+        key: OutputOccurrenceKey,
+        activeNonce: String?,
+        unlockedNonce: String?,
+        outcome: LegacyTerminalOutcome = LegacyTerminalOutcome.REJECTED_NO_OUTPUT
+    ) {
+        withContext(NonCancellable + Dispatchers.IO) {
+            val gate = getGate()
+            if (gate.isEnabled && activeNonce != null) {
+                val aborted = gate.abortClaim(this@AlarmService, key, activeNonce, outcome)
+                if (aborted) {
+                    com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.retireCompletedLegacyClaim(
+                        context = this@AlarmService,
+                        key = key
+                    )
+                }
+            } else if (!gate.isEnabled && !unlockedNonce.isNullOrBlank()) {
+                com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.abortAndRetireUnlockedClaim(
+                    context = this@AlarmService,
+                    key = key,
+                    expectedNonce = unlockedNonce,
+                    outcome = outcome
+                )
+            }
+        }
+        if (currentActiveNonce == activeNonce) {
+            currentActiveNonce = null
+            currentClaimNonce = null
+        }
+        if (currentUnlockedClaimNonce == unlockedNonce) {
+            currentUnlockedClaimNonce = null
+        }
+    }
+
     private suspend fun stopServiceDueToAuthorityRejection(startGen: AlarmGeneration, reason: String) {
         recordIncident(
             type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
@@ -2074,6 +2186,30 @@ class AlarmService : Service() {
         )
         val current = currentGeneration()
         if (current != null && current.matches(startGen)) {
+            val refireAtReject = currentWakeConfirmRefireCount
+            val activeOrClaimNonce = currentActiveNonce ?: currentClaimNonce
+            val unlockedNonce = currentUnlockedClaimNonce
+            if (startGen.alarmId > 0L && startGen.scheduledAt > 0L) {
+                val key = OutputOccurrenceKey(startGen.alarmId, startGen.scheduledAt, refireAtReject)
+                if (getGate().isEnabled && !activeOrClaimNonce.isNullOrBlank()) {
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        getGate().abortClaim(this@AlarmService, key, activeOrClaimNonce, LegacyTerminalOutcome.REJECTED_NO_OUTPUT)
+                        com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.retireCompletedLegacyClaim(
+                            context = this@AlarmService,
+                            key = key
+                        )
+                    }
+                } else if (!getGate().isEnabled && !unlockedNonce.isNullOrBlank()) {
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.abortAndRetireUnlockedClaim(
+                            this@AlarmService,
+                            key,
+                            unlockedNonce,
+                            LegacyTerminalOutcome.REJECTED_NO_OUTPUT
+                        )
+                    }
+                }
+            }
             clearFallbackPosted(startGen)
             clearAlarmRuntimeState(startGen.alarmId)
             currentWakeConfirmRefireCount = 0
@@ -2085,6 +2221,7 @@ class AlarmService : Service() {
             lastForegroundFsiGen = null
             currentActiveNonce = null
             currentClaimNonce = null
+            currentUnlockedClaimNonce = null
             updateActiveAlarm(null, targetGen = startGen)
             releaseAlarmMediaSession()
             stopAlarmPlayback(startGen)
@@ -2111,6 +2248,30 @@ class AlarmService : Service() {
         )
         val current = currentGeneration()
         if (current != null && current.matches(startGen)) {
+            val refireAtReject = currentWakeConfirmRefireCount
+            val activeOrClaimNonce = currentActiveNonce ?: currentClaimNonce
+            val unlockedNonce = currentUnlockedClaimNonce
+            if (startGen.alarmId > 0L && startGen.scheduledAt > 0L) {
+                val key = OutputOccurrenceKey(startGen.alarmId, startGen.scheduledAt, refireAtReject)
+                if (getGate().isEnabled && !activeOrClaimNonce.isNullOrBlank()) {
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        getGate().abortClaim(this@AlarmService, key, activeOrClaimNonce, LegacyTerminalOutcome.REJECTED_NO_OUTPUT)
+                        com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.retireCompletedLegacyClaim(
+                            context = this@AlarmService,
+                            key = key
+                        )
+                    }
+                } else if (!getGate().isEnabled && !unlockedNonce.isNullOrBlank()) {
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.abortAndRetireUnlockedClaim(
+                            this@AlarmService,
+                            key,
+                            unlockedNonce,
+                            LegacyTerminalOutcome.REJECTED_NO_OUTPUT
+                        )
+                    }
+                }
+            }
             clearFallbackPosted(startGen)
             clearAlarmRuntimeState(startGen.alarmId)
             currentWakeConfirmRefireCount = 0
@@ -2122,6 +2283,7 @@ class AlarmService : Service() {
             lastForegroundFsiGen = null
             currentActiveNonce = null
             currentClaimNonce = null
+            currentUnlockedClaimNonce = null
             updateActiveAlarm(null, targetGen = startGen)
             releaseAlarmMediaSession()
             stopAlarmPlayback(startGen)
@@ -2184,6 +2346,30 @@ class AlarmService : Service() {
                         )
                         val current = currentGeneration()
                         if (current != null && current.matches(startGen)) {
+                            val refireAtReject = currentWakeConfirmRefireCount
+                            val activeOrClaimNonce = currentActiveNonce ?: currentClaimNonce
+                            val unlockedNonce = currentUnlockedClaimNonce
+                            if (startGen.alarmId > 0L && startGen.scheduledAt > 0L) {
+                                val key = OutputOccurrenceKey(startGen.alarmId, startGen.scheduledAt, refireAtReject)
+                                if (getGate().isEnabled && !activeOrClaimNonce.isNullOrBlank()) {
+                                    withContext(NonCancellable + Dispatchers.IO) {
+                                        getGate().abortClaim(this@AlarmService, key, activeOrClaimNonce, LegacyTerminalOutcome.REJECTED_NO_OUTPUT)
+                                        com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.retireCompletedLegacyClaim(
+                                            context = this@AlarmService,
+                                            key = key
+                                        )
+                                    }
+                                } else if (!getGate().isEnabled && !unlockedNonce.isNullOrBlank()) {
+                                    withContext(NonCancellable + Dispatchers.IO) {
+                                        com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.abortAndRetireUnlockedClaim(
+                                            this@AlarmService,
+                                            key,
+                                            unlockedNonce,
+                                            LegacyTerminalOutcome.REJECTED_NO_OUTPUT
+                                        )
+                                    }
+                                }
+                            }
                             clearFallbackPosted(startGen)
                             clearAlarmRuntimeState(alarmId)
                             currentWakeConfirmRefireCount = 0
@@ -2193,6 +2379,9 @@ class AlarmService : Service() {
                             currentAlarmDbGeneration = 0
         isCurrentStartSnoozeRefire = false
                             lastForegroundFsiGen = null
+                            currentActiveNonce = null
+                            currentClaimNonce = null
+                            currentUnlockedClaimNonce = null
                             updateActiveAlarm(null, targetGen = startGen)
                             releaseAlarmMediaSession()
                             stopSelf()
@@ -2258,7 +2447,14 @@ class AlarmService : Service() {
         shutdownAllActiveTts()
 
         val gate = getGate()
+        val refireAtStart = currentWakeConfirmRefireCount
+        val claimKey = OutputOccurrenceKey(
+            alarmId = startGen.alarmId,
+            scheduledAt = startGen.scheduledAt,
+            refireCount = refireAtStart
+        )
         val activeNonce: String?
+        val unlockedNonce: String?
         if (gate.isEnabled) {
             recordPlaybackState(PlaybackLifecycleState.START_REQUESTED)
             val nonce = currentClaimNonce
@@ -2273,15 +2469,10 @@ class AlarmService : Service() {
                 stopServiceDueToAuthorityRejection(startGen, "ROOM_CHECKER_NULL")
                 return
             }
-            val key = OutputOccurrenceKey(
-                alarmId = startGen.alarmId,
-                scheduledAt = startGen.scheduledAt,
-                refireCount = currentWakeConfirmRefireCount
-            )
             val auth = withContext(Dispatchers.IO) {
                 gate.claimOutput(
                     context = this@AlarmService,
-                    key = key,
+                    key = claimKey,
                     incomingNonce = nonce,
                     sink = OutputSinkType.ALARM_SERVICE_1001,
                     directBootModeOnly = false,
@@ -2296,29 +2487,49 @@ class AlarmService : Service() {
             }
             currentActiveNonce = auth.activeNonce
             activeNonce = auth.activeNonce
+            unlockedNonce = null
             recordPlaybackState(PlaybackLifecycleState.START_ACCEPTED)
-
-            val obs = withContext(Dispatchers.IO) {
-                gate.observePhysicalOutput(
-                    context = this@AlarmService,
-                    key = key,
-                    activeNonce = activeNonce,
-                    sink = OutputSinkType.ALARM_SERVICE_1001,
-                    roomReceiptChecker = roomChecker
-                )
-            }
-            if (obs !is OutputAuthorizationResult.Authorized) {
-                Log.w(TAG, "Rejecting startAlarm: observePhysicalOutput failed: $obs")
-                gate.abortClaim(this@AlarmService, key, activeNonce, LegacyTerminalOutcome.REJECTED_NO_OUTPUT)
-                currentActiveNonce = null
-                stopServiceDueToAuthorityRejection(startGen, "OBSERVE_OUTPUT_FAILED")
-                return
-            }
         } else {
             activeNonce = null
+            val uNonce = currentUnlockedClaimNonce
+            if (!uNonce.isNullOrBlank()) {
+                val bootCount = gate.resolveBootCount(this@AlarmService) ?: 0L
+                val tr = withContext(Dispatchers.IO) {
+                    com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.transitionUnlockedClaim(
+                        context = this@AlarmService,
+                        key = claimKey,
+                        expectedFrom = com.sysadmindoc.alarmclock.directboot.LegacyClaimState.START_REQUESTED,
+                        toState = com.sysadmindoc.alarmclock.directboot.LegacyClaimState.OUTPUT_CLAIMING,
+                        expectedNonce = uNonce,
+                        newNonce = uNonce,
+                        processSessionToken = gate.processSessionToken,
+                        bootCount = bootCount
+                    )
+                }
+                if (tr !is com.sysadmindoc.alarmclock.directboot.LegacyClaimWriteResult.Committed) {
+                    Log.w(TAG, "Rejecting startAlarm: unlocked claim transition failed: $tr")
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.abortAndRetireUnlockedClaim(
+                            this@AlarmService,
+                            claimKey,
+                            uNonce,
+                            LegacyTerminalOutcome.REJECTED_NO_OUTPUT
+                        )
+                    }
+                    currentUnlockedClaimNonce = null
+                    stopServiceDueToAuthorityRejection(startGen, "UNLOCKED_CLAIM_DENIED")
+                    return
+                }
+                unlockedNonce = uNonce
+            } else {
+                unlockedNonce = null
+            }
         }
 
-        if (!isActiveCanonicalOwner(startGen, activeBridge, expectedOwnerLease)) return
+        if (!isActiveCanonicalOwner(startGen, activeBridge, expectedOwnerLease)) {
+            abortPreAudioClaimIfPresent(claimKey, activeNonce, unlockedNonce)
+            return
+        }
 
         OnCallDndOverride.begin(this, settings.onCallModeEnabled)
 
@@ -2326,7 +2537,10 @@ class AlarmService : Service() {
         // onStartCommand with a placeholder to satisfy Android 14+ timing.
         // Update the notification in-place with the fully-labelled version.
         val notification = buildAlarmNotification(alarm)
-        if (!isActiveCanonicalOwner(startGen, activeBridge, expectedOwnerLease)) return
+        if (!isActiveCanonicalOwner(startGen, activeBridge, expectedOwnerLease)) {
+            abortPreAudioClaimIfPresent(claimKey, activeNonce, unlockedNonce)
+            return
+        }
 
         wearNextAlarmBridge.publishAlarmFiring(alarm)
         try {
@@ -2354,7 +2568,10 @@ class AlarmService : Service() {
             )
         }
 
-        if (!isActiveCanonicalOwner(startGen, activeBridge, expectedOwnerLease)) return
+        if (!isActiveCanonicalOwner(startGen, activeBridge, expectedOwnerLease)) {
+            abortPreAudioClaimIfPresent(claimKey, activeNonce, unlockedNonce)
+            return
+        }
 
         val readiness = assessFiringUiReadiness(this)
         if (readiness != FiringUiReadinessReason.READY) {
@@ -2402,6 +2619,7 @@ class AlarmService : Service() {
         if (!isDeliveryEpochCurrent(expectedDeliveryEpoch, startGen) ||
             !isActiveCanonicalOwner(startGen, activeBridge, expectedOwnerLease)
         ) {
+            abortPreAudioClaimIfPresent(claimKey, activeNonce, unlockedNonce)
             recordIncidentAsync(
                 type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
                 status = AlarmIncidentEvent.STATUS_FAILED,
@@ -2415,10 +2633,86 @@ class AlarmService : Service() {
         }
         if (gate.isEnabled && (activeNonce == null || gate.arbiter.activeHandle?.activeNonce != activeNonce)) {
             Log.w(TAG, "Aborting startAudio: preemption occurred before audio onset")
+            abortPreAudioClaimIfPresent(claimKey, activeNonce, unlockedNonce, LegacyTerminalOutcome.CONSUMED_PREEMPTED)
             return
         }
 
         startAudio(alarm, startGen)
+
+        if (gate.isEnabled && activeNonce != null) {
+            val postAudioRoomChecker = getRoomReceiptChecker()
+            val obs = if (
+                !isServiceDestroyed.get() &&
+                currentGeneration()?.matches(startGen) == true &&
+                testAudioStarted.get() &&
+                gate.arbiter.activeHandle?.activeNonce == activeNonce &&
+                postAudioRoomChecker != null
+            ) {
+                withContext(Dispatchers.IO) {
+                    gate.observePhysicalOutput(
+                        context = this@AlarmService,
+                        key = claimKey,
+                        activeNonce = activeNonce,
+                        sink = OutputSinkType.ALARM_SERVICE_1001,
+                        roomReceiptChecker = postAudioRoomChecker
+                    )
+                }
+            } else {
+                OutputAuthorizationResult.StaleOrConflictRejected("Audio or authority state invalid after startAudio")
+            }
+            if (obs !is OutputAuthorizationResult.Authorized) {
+                Log.w(TAG, "Rejecting startAlarm: post-audio observePhysicalOutput failed: $obs")
+                stopAlarmPlayback(startGen)
+                withContext(NonCancellable + Dispatchers.IO) {
+                    gate.abortClaim(
+                        this@AlarmService,
+                        claimKey,
+                        activeNonce,
+                        LegacyTerminalOutcome.REJECTED_NO_OUTPUT
+                    )
+                    com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.retireCompletedLegacyClaim(
+                        this@AlarmService,
+                        claimKey
+                    )
+                }
+                currentActiveNonce = null
+                currentClaimNonce = null
+                stopServiceDueToAuthorityRejection(startGen, "OBSERVE_OUTPUT_FAILED")
+                return
+            }
+        } else if (!gate.isEnabled && unlockedNonce != null) {
+            val unlockedObsOk = !isServiceDestroyed.get() &&
+                currentGeneration()?.matches(startGen) == true &&
+                testAudioStarted.get() &&
+                withContext(Dispatchers.IO) {
+                    val bootCount = gate.resolveBootCount(this@AlarmService) ?: 0L
+                    com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.transitionUnlockedClaim(
+                        context = this@AlarmService,
+                        key = claimKey,
+                        expectedFrom = com.sysadmindoc.alarmclock.directboot.LegacyClaimState.OUTPUT_CLAIMING,
+                        toState = com.sysadmindoc.alarmclock.directboot.LegacyClaimState.OUTPUT_OBSERVED,
+                        expectedNonce = unlockedNonce,
+                        newNonce = unlockedNonce,
+                        processSessionToken = gate.processSessionToken,
+                        bootCount = bootCount
+                    ) is com.sysadmindoc.alarmclock.directboot.LegacyClaimWriteResult.Committed
+                }
+            if (!unlockedObsOk) {
+                Log.w(TAG, "Rejecting startAlarm: post-audio unlocked observation failed for $startGen")
+                stopAlarmPlayback(startGen)
+                withContext(NonCancellable + Dispatchers.IO) {
+                    com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.abortAndRetireUnlockedClaim(
+                        this@AlarmService,
+                        claimKey,
+                        unlockedNonce,
+                        LegacyTerminalOutcome.REJECTED_NO_OUTPUT
+                    )
+                }
+                currentUnlockedClaimNonce = null
+                stopServiceDueToAuthorityRejection(startGen, "UNLOCKED_OBSERVE_OUTPUT_FAILED")
+                return
+            }
+        }
 
         AlarmHapticController.vibrationDelayMillis(alarm)?.let { delayMillis ->
             // v1.12.0 (roadmap N7): optional pre-vibration delay. Defers haptic
@@ -2536,6 +2830,8 @@ class AlarmService : Service() {
                     }
                     if (isActiveCanonicalOwner(startGen, activeBridge, expectedOwnerLease)) {
                         val refireAtSilence = currentWakeConfirmRefireCount
+                        val activeNonceAtSilence = currentActiveNonce
+                        val unlockedNonceAtSilence = currentUnlockedClaimNonce
                         markActionUiClosing(startGen, "AUTO_SILENCED")
                         clearFallbackPosted(startGen)
                         cancelGuardianWork(startGen.alarmId, startGen.scheduledAt)
@@ -2548,20 +2844,16 @@ class AlarmService : Service() {
                         currentAlarmDbGeneration = 0
                         isCurrentStartSnoozeRefire = false
                         lastForegroundFsiGen = null
-                        val activeNonceAtSilence = currentActiveNonce
-                        if (getGate().isEnabled && activeNonceAtSilence != null) {
-                            withContext(NonCancellable + Dispatchers.IO) {
-                                getGate().completeTerminal(
-                                    context = this@AlarmService,
-                                    key = OutputOccurrenceKey(startGen.alarmId, startGen.scheduledAt, refireAtSilence),
-                                    activeNonce = activeNonceAtSilence,
-                                    outcome = LegacyTerminalOutcome.CONSUMED_AUTO_SILENCED,
-                                    wakeConfirm = null
-                                )
-                            }
-                            currentActiveNonce = null
-                            currentClaimNonce = null
-                        }
+                        retireTerminalClaimOnAction(
+                            key = OutputOccurrenceKey(startGen.alarmId, startGen.scheduledAt, refireAtSilence),
+                            outcome = LegacyTerminalOutcome.CONSUMED_AUTO_SILENCED,
+                            activeNonce = activeNonceAtSilence,
+                            unlockedNonce = unlockedNonceAtSilence,
+                            wakeConfirm = null
+                        )
+                        currentActiveNonce = null
+                        currentClaimNonce = null
+                        currentUnlockedClaimNonce = null
                         updateActiveAlarm(null, targetGen = startGen)
                         alarmScheduler.handleAlarmFired(alarmId, startGen.scheduledAt)
                         stopAlarmPlayback(startGen)
@@ -4331,8 +4623,9 @@ class AlarmService : Service() {
                     }
                 }
                 val activeNonce = currentActiveNonce
-                if (getGate().isEnabled && activeNonce != null) {
-                    val wcLineage = withContext(Dispatchers.IO) {
+                val unlockedNonce = currentUnlockedClaimNonce
+                val wcLineage = if (getGate().isEnabled && activeNonce != null) {
+                    withContext(Dispatchers.IO) {
                         WakeConfirmOccurrenceStore.findRecord(
                             this@AlarmService,
                             alarm.id,
@@ -4349,18 +4642,19 @@ class AlarmService : Service() {
                             )
                         }
                     }
-                    withContext(Dispatchers.IO) {
-                        getGate().completeTerminal(
-                            context = this@AlarmService,
-                            key = OutputOccurrenceKey(alarm.id, acceptedGen.scheduledAt, refireAtDismiss),
-                            activeNonce = activeNonce,
-                            outcome = LegacyTerminalOutcome.CONSUMED_DISMISSED,
-                            wakeConfirm = wcLineage
-                        )
-                    }
-                    currentActiveNonce = null
-                    currentClaimNonce = null
+                } else {
+                    null
                 }
+                retireTerminalClaimOnAction(
+                    key = OutputOccurrenceKey(alarm.id, acceptedGen.scheduledAt, refireAtDismiss),
+                    outcome = LegacyTerminalOutcome.CONSUMED_DISMISSED,
+                    activeNonce = activeNonce,
+                    unlockedNonce = unlockedNonce,
+                    wakeConfirm = wcLineage
+                )
+                currentActiveNonce = null
+                currentClaimNonce = null
+                currentUnlockedClaimNonce = null
                 cancelGuardianWork(acceptedGen.alarmId, acceptedGen.scheduledAt)
                 markActionUiClosing(acceptedGen, "DISMISSED")
                 clearFallbackPosted(acceptedGen)
@@ -4549,19 +4843,17 @@ class AlarmService : Service() {
                         }
                     }
                     val activeNonce = currentActiveNonce
-                    if (getGate().isEnabled && activeNonce != null) {
-                        withContext(Dispatchers.IO) {
-                            getGate().completeTerminal(
-                                context = this@AlarmService,
-                                key = OutputOccurrenceKey(alarm.id, acceptedGen.scheduledAt, refireAtSnooze),
-                                activeNonce = activeNonce,
-                                outcome = LegacyTerminalOutcome.CONSUMED_SNOOZED,
-                                wakeConfirm = null
-                            )
-                        }
-                        currentActiveNonce = null
-                        currentClaimNonce = null
-                    }
+                    val unlockedNonce = currentUnlockedClaimNonce
+                    retireTerminalClaimOnAction(
+                        key = OutputOccurrenceKey(alarm.id, acceptedGen.scheduledAt, refireAtSnooze),
+                        outcome = LegacyTerminalOutcome.CONSUMED_SNOOZED,
+                        activeNonce = activeNonce,
+                        unlockedNonce = unlockedNonce,
+                        wakeConfirm = null
+                    )
+                    currentActiveNonce = null
+                    currentClaimNonce = null
+                    currentUnlockedClaimNonce = null
                     currentSnoozeCount = nextSnoozeCount
                     persistSnoozeCount(alarmId, currentSnoozeCount)
 
@@ -4661,10 +4953,14 @@ class AlarmService : Service() {
                 return@withContext
             }
 
+            val activeNonceAtDismiss = currentActiveNonce
+            val unlockedNonceAtDismiss = currentUnlockedClaimNonce
+            val refireAtDismissCaptured = currentWakeConfirmRefireCount
+
             if (alarm != null) {
                 val wakeConfirmFireId = acceptedGen.fireId
                 val wakeConfirmScheduledAt = acceptedGen.scheduledAt
-                val refireAtDismiss = currentWakeConfirmRefireCount
+                val refireAtDismiss = refireAtDismissCaptured
                 val dismissEvent = AlarmFireDismissContract.alarmEvent(
                     alarm = alarm,
                     scheduledAt = acceptedGen.scheduledAt,
@@ -4800,9 +5096,8 @@ class AlarmService : Service() {
                     }
                 }
 
-                val activeNonce = currentActiveNonce
-                if (getGate().isEnabled && activeNonce != null) {
-                    val wcLineage = withContext(Dispatchers.IO) {
+                val wcLineage = if (getGate().isEnabled && activeNonceAtDismiss != null) {
+                    withContext(Dispatchers.IO) {
                         WakeConfirmOccurrenceStore.findRecord(
                             this@AlarmService,
                             alarm.id,
@@ -4819,18 +5114,19 @@ class AlarmService : Service() {
                             )
                         }
                     }
-                    withContext(Dispatchers.IO) {
-                        getGate().completeTerminal(
-                            context = this@AlarmService,
-                            key = OutputOccurrenceKey(alarm.id, wakeConfirmScheduledAt, refireAtDismiss),
-                            activeNonce = activeNonce,
-                            outcome = LegacyTerminalOutcome.CONSUMED_DISMISSED,
-                            wakeConfirm = wcLineage
-                        )
-                    }
-                    currentActiveNonce = null
-                    currentClaimNonce = null
+                } else {
+                    null
                 }
+                retireTerminalClaimOnAction(
+                    key = OutputOccurrenceKey(alarm.id, wakeConfirmScheduledAt, refireAtDismiss),
+                    outcome = LegacyTerminalOutcome.CONSUMED_DISMISSED,
+                    activeNonce = activeNonceAtDismiss,
+                    unlockedNonce = unlockedNonceAtDismiss,
+                    wakeConfirm = wcLineage
+                )
+                currentActiveNonce = null
+                currentClaimNonce = null
+                currentUnlockedClaimNonce = null
 
             } else {
                 recordIncident(
@@ -4852,6 +5148,16 @@ class AlarmService : Service() {
                 currentAlarmDbGeneration = 0
         isCurrentStartSnoozeRefire = false
                 lastForegroundFsiGen = null
+                retireTerminalClaimOnAction(
+                    key = OutputOccurrenceKey(acceptedGen.alarmId, acceptedGen.scheduledAt, refireAtDismissCaptured),
+                    outcome = LegacyTerminalOutcome.CONSUMED_DISMISSED,
+                    activeNonce = activeNonceAtDismiss,
+                    unlockedNonce = unlockedNonceAtDismiss,
+                    wakeConfirm = null
+                )
+                currentActiveNonce = null
+                currentClaimNonce = null
+                currentUnlockedClaimNonce = null
                 updateActiveAlarm(null, targetGen = acceptedGen)
             }
             alarmScheduler.handleAlarmFired(alarmId, acceptedGen.scheduledAt)
@@ -5540,11 +5846,34 @@ class AlarmService : Service() {
         startGen: AlarmGeneration,
         incomingWakeConfirmRefireCount: Int,
         incomingClaimNonce: String?,
+        incomingUnlockedClaimNonce: String? = null,
         incomingRestoreEpoch: Long,
         incomingIsQuick: Boolean?,
         incomingExpectedGeneration: Int,
         incomingIssueToken: String?
     ) {
+        suspend fun abortIncomingClaim(outcome: LegacyTerminalOutcome = LegacyTerminalOutcome.REJECTED_NO_OUTPUT) {
+            if (startGen.alarmId <= 0L || startGen.scheduledAt <= 0L) return
+            val key = OutputOccurrenceKey(startGen.alarmId, startGen.scheduledAt, incomingWakeConfirmRefireCount)
+            if (getGate().isEnabled && !incomingClaimNonce.isNullOrBlank()) {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    getGate().abortClaim(this@AlarmService, key, incomingClaimNonce, outcome)
+                    com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.retireCompletedLegacyClaim(
+                        context = this@AlarmService,
+                        key = key
+                    )
+                }
+            } else if (!getGate().isEnabled && !incomingUnlockedClaimNonce.isNullOrBlank()) {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.abortAndRetireUnlockedClaim(
+                        this@AlarmService,
+                        key,
+                        incomingUnlockedClaimNonce,
+                        outcome
+                    )
+                }
+            }
+        }
         when (AlarmServiceAdmissionPolicy.classifyStart(currentGeneration(), startGen)) {
             StartAdmissionDecision.REJECT_INVALID -> {
                 recordIncident(
@@ -5553,6 +5882,7 @@ class AlarmService : Service() {
                     reasonCode = "INVALID_START_COMMAND_REJECTED",
                     source = "AlarmService"
                 )
+                abortIncomingClaim()
                 cleanupRejectedActiveStart(startId)
                 return
             }
@@ -5584,6 +5914,7 @@ class AlarmService : Service() {
                     fireId = startGen.fireId,
                     scheduledAt = startGen.scheduledAt
                 )
+                abortIncomingClaim()
                 cleanupRejectedActiveStart(startId)
                 return
             }
@@ -5594,6 +5925,7 @@ class AlarmService : Service() {
                     reasonCode = "CONFLICTING_START_COMMAND_REJECTED",
                     source = "AlarmService"
                 )
+                abortIncomingClaim()
                 cleanupRejectedActiveStart(startId)
                 return
             }
@@ -5617,6 +5949,7 @@ class AlarmService : Service() {
                 fireId = startGen.fireId,
                 scheduledAt = startGen.scheduledAt
             )
+            abortIncomingClaim()
             cleanupRejectedActiveStart(startId)
             return
         }
@@ -5647,6 +5980,7 @@ class AlarmService : Service() {
                     fireId = startGen.fireId,
                     scheduledAt = startGen.scheduledAt
                 )
+                abortIncomingClaim(LegacyTerminalOutcome.DUPLICATE_ABORTED)
                 cleanupRejectedActiveStart(startId)
                 return
             }
@@ -5669,6 +6003,7 @@ class AlarmService : Service() {
                         fireId = startGen.fireId,
                         scheduledAt = startGen.scheduledAt
                     )
+                    abortIncomingClaim(LegacyTerminalOutcome.DUPLICATE_ABORTED)
                     cleanupRejectedActiveStart(startId)
                     return
                 }
@@ -5682,6 +6017,7 @@ class AlarmService : Service() {
                         fireId = startGen.fireId,
                         scheduledAt = startGen.scheduledAt
                     )
+                    abortIncomingClaim()
                     cleanupRejectedActiveStart(startId)
                     return
                 }
@@ -5699,6 +6035,7 @@ class AlarmService : Service() {
                 fireId = startGen.fireId,
                 scheduledAt = startGen.scheduledAt
             )
+            abortIncomingClaim()
             cleanupRejectedActiveStart(startId)
             return
         }
@@ -5766,6 +6103,7 @@ class AlarmService : Service() {
                             fireId = startGen.fireId,
                             scheduledAt = startGen.scheduledAt
                         )
+                        abortIncomingClaim()
                         cleanupRejectedActiveStart(startId)
                         return
                     }
@@ -5805,6 +6143,7 @@ class AlarmService : Service() {
                 fireId = startGen.fireId,
                 scheduledAt = startGen.scheduledAt
             )
+            abortIncomingClaim(LegacyTerminalOutcome.DUPLICATE_ABORTED)
             cleanupRejectedActiveStart(startId)
             return
         }
@@ -5838,6 +6177,7 @@ class AlarmService : Service() {
                 fireId = startGen.fireId,
                 scheduledAt = startGen.scheduledAt
             )
+            abortIncomingClaim()
             cleanupRejectedActiveStart(startId)
             return
         }
@@ -5875,6 +6215,7 @@ class AlarmService : Service() {
                     fireId = startGen.fireId,
                     scheduledAt = startGen.scheduledAt
                 )
+                abortIncomingClaim()
                 if (priorGen != null) {
                     autoSilenceJob?.cancel()
                     autoSilenceJob = null
@@ -5911,6 +6252,7 @@ class AlarmService : Service() {
                     fireId = startGen.fireId,
                     scheduledAt = startGen.scheduledAt
                 )
+                abortIncomingClaim()
                 cleanupRejectedActiveStart(startId)
                 return
             }
@@ -5956,6 +6298,7 @@ class AlarmService : Service() {
                         nowWallMs = nowWallMs
                     )
                     if (!applied && !isServiceDestroyed.get() && currentGeneration() == null) {
+                        abortIncomingClaim()
                         cleanupRejectedActiveStart(startId)
                     }
                     return
@@ -5993,6 +6336,7 @@ class AlarmService : Service() {
                 fireId = startGen.fireId,
                 scheduledAt = startGen.scheduledAt
             )
+            abortIncomingClaim()
             if (priorGen != null) {
                 autoSilenceJob?.cancel()
                 autoSilenceJob = null
@@ -6021,6 +6365,17 @@ class AlarmService : Service() {
         }
 
         if (priorGen != null && !priorGen.matches(startGen)) {
+            val preemptedUnlockedNonce = currentUnlockedClaimNonce
+            if (!preemptedUnlockedNonce.isNullOrBlank() && !getGate().isEnabled) {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.completeAndRetireUnlockedTerminal(
+                        this@AlarmService,
+                        OutputOccurrenceKey(priorGen.alarmId, priorGen.scheduledAt, currentWakeConfirmRefireCount),
+                        preemptedUnlockedNonce,
+                        LegacyTerminalOutcome.CONSUMED_PREEMPTED
+                    )
+                }
+            }
             autoSilenceJob?.cancel()
             autoSilenceJob = null
             absoluteTimeoutJob?.cancel()
@@ -6052,6 +6407,7 @@ class AlarmService : Service() {
         currentSnoozeCount = electedSession.snoozeCount
         currentWakeConfirmRefireCount = incomingWakeConfirmRefireCount
         currentClaimNonce = incomingClaimNonce
+        currentUnlockedClaimNonce = incomingUnlockedClaimNonce
         currentAlarmVolume = alarm.volume
         clearUiSuppressionForNewStart(startGen)
         recordIncidentAsync(
@@ -6432,6 +6788,7 @@ class AlarmService : Service() {
         currentSnoozeCount = electedSession.snoozeCount
         currentWakeConfirmRefireCount = 0
         currentClaimNonce = null
+        currentUnlockedClaimNonce = null
         currentAlarmVolume = alarm.volume
         clearUiSuppressionForNewStart(promotedGen)
 
@@ -7124,19 +7481,17 @@ class AlarmService : Service() {
             }
         }
         val activeNonce = currentActiveNonce
-        if (getGate().isEnabled && activeNonce != null) {
-            withContext(Dispatchers.IO) {
-                getGate().completeTerminal(
-                    context = this@AlarmService,
-                    key = OutputOccurrenceKey(alarm.id, incomingGen.scheduledAt, refireAtSnooze),
-                    activeNonce = activeNonce,
-                    outcome = LegacyTerminalOutcome.CONSUMED_SNOOZED,
-                    wakeConfirm = null
-                )
-            }
-            currentActiveNonce = null
-            currentClaimNonce = null
-        }
+        val unlockedNonce = currentUnlockedClaimNonce
+        retireTerminalClaimOnAction(
+            key = OutputOccurrenceKey(alarm.id, incomingGen.scheduledAt, refireAtSnooze),
+            outcome = LegacyTerminalOutcome.CONSUMED_SNOOZED,
+            activeNonce = activeNonce,
+            unlockedNonce = unlockedNonce,
+            wakeConfirm = null
+        )
+        currentActiveNonce = null
+        currentClaimNonce = null
+        currentUnlockedClaimNonce = null
 
         currentSnoozeCount = committedSession.snoozeCount
         persistSnoozeCount(alarm.id, currentSnoozeCount)
@@ -7750,20 +8105,21 @@ class AlarmService : Service() {
             }
             showMorningBriefing(alarm)
             val activeNonce = currentActiveNonce
-            if (getGate().isEnabled && activeNonce != null) {
-                withContext(Dispatchers.IO) {
-                    getGate().completeTerminal(
-                        context = this@AlarmService,
-                        key = OutputOccurrenceKey(alarm.id, incomingGen.scheduledAt, refireAtDismiss),
-                        activeNonce = activeNonce,
-                        outcome = LegacyTerminalOutcome.CONSUMED_DISMISSED,
-                        wakeConfirm = null
-                    )
-                }
-                currentActiveNonce = null
-                currentClaimNonce = null
-            }
+            val unlockedNonce = currentUnlockedClaimNonce
+            retireTerminalClaimOnAction(
+                key = OutputOccurrenceKey(alarm.id, incomingGen.scheduledAt, refireAtDismiss),
+                outcome = LegacyTerminalOutcome.CONSUMED_DISMISSED,
+                activeNonce = activeNonce,
+                unlockedNonce = unlockedNonce,
+                wakeConfirm = null
+            )
+            currentActiveNonce = null
+            currentClaimNonce = null
+            currentUnlockedClaimNonce = null
         } else {
+            val refireAtDismiss = currentWakeConfirmRefireCount
+            val activeNonce = currentActiveNonce
+            val unlockedNonce = currentUnlockedClaimNonce
             recordIncident(
                 type = AlarmIncidentEvent.TYPE_USER_ACTION,
                 status = AlarmIncidentEvent.STATUS_FAILED,
@@ -7784,6 +8140,16 @@ class AlarmService : Service() {
             currentAlarmDbGeneration = 0
             isCurrentStartSnoozeRefire = false
             lastForegroundFsiGen = null
+            retireTerminalClaimOnAction(
+                key = OutputOccurrenceKey(incomingGen.alarmId, incomingGen.scheduledAt, refireAtDismiss),
+                outcome = LegacyTerminalOutcome.CONSUMED_DISMISSED,
+                activeNonce = activeNonce,
+                unlockedNonce = unlockedNonce,
+                wakeConfirm = null
+            )
+            currentActiveNonce = null
+            currentClaimNonce = null
+            currentUnlockedClaimNonce = null
             updateActiveAlarm(null, targetGen = incomingGen)
         }
 
@@ -8662,19 +9028,17 @@ class AlarmService : Service() {
             lastForegroundFsiGen = null
 
             val activeNonceAtSilence = currentActiveNonce
-            if (getGate().isEnabled && activeNonceAtSilence != null) {
-                withContext(Dispatchers.IO) {
-                    getGate().completeTerminal(
-                        context = this@AlarmService,
-                        key = OutputOccurrenceKey(startGen.alarmId, startGen.scheduledAt, refireAtSilence),
-                        activeNonce = activeNonceAtSilence,
-                        outcome = LegacyTerminalOutcome.CONSUMED_AUTO_SILENCED,
-                        wakeConfirm = null
-                    )
-                }
-                currentActiveNonce = null
-                currentClaimNonce = null
-            }
+            val unlockedNonceAtSilence = currentUnlockedClaimNonce
+            retireTerminalClaimOnAction(
+                key = OutputOccurrenceKey(startGen.alarmId, startGen.scheduledAt, refireAtSilence),
+                outcome = LegacyTerminalOutcome.CONSUMED_AUTO_SILENCED,
+                activeNonce = activeNonceAtSilence,
+                unlockedNonce = unlockedNonceAtSilence,
+                wakeConfirm = null
+            )
+            currentActiveNonce = null
+            currentClaimNonce = null
+            currentUnlockedClaimNonce = null
             updateActiveAlarm(null, targetGen = startGen)
             val isQuickTerminal = missedAlarm?.isQuickAlarm ?: priorCanonicalOriginKind.equals("QUICK", ignoreCase = true)
             if (isQuickTerminal) {
@@ -9153,6 +9517,33 @@ class AlarmService : Service() {
             backupSoundJob?.cancel()
             flashlightJob?.cancel()
             val destroyLease = currentCanonicalOwnerLease
+            if (currentAlarmId > 0L && currentScheduledAt > 0L) {
+                val destroyKey = OutputOccurrenceKey(
+                    alarmId = currentAlarmId,
+                    scheduledAt = currentScheduledAt,
+                    refireCount = currentWakeConfirmRefireCount
+                )
+                if (getGate().isEnabled || currentActiveNonce != null || currentClaimNonce != null) {
+                    com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.markActiveClaimUnknownOnDestroy(
+                        context = this,
+                        key = destroyKey,
+                        keyName = com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.KEY_LEGACY_CLAIM_STORE_PAYLOAD
+                    )
+                    currentActiveNonce?.let { nonce ->
+                        getGate().arbiter.releaseIfMatches(destroyKey, nonce)
+                    }
+                    currentActiveNonce = null
+                    currentClaimNonce = null
+                }
+                if (currentUnlockedClaimNonce != null) {
+                    com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.markActiveClaimUnknownOnDestroy(
+                        context = this,
+                        key = destroyKey,
+                        keyName = com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.KEY_UNLOCKED_LEGACY_CLAIM
+                    )
+                    currentUnlockedClaimNonce = null
+                }
+            }
             currentCanonicalSession = null
             currentCanonicalOwnerLease = null
             publishCanonicalEnvelope()
