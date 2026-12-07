@@ -295,8 +295,16 @@ object PendingIntentIdentityComparator {
         osKeyA: PendingIntentIdentityDescriptor,
         osKeyB: PendingIntentIdentityDescriptor,
         lineageA: OccurrenceLineageDescriptor,
-        lineageB: OccurrenceLineageDescriptor
+        lineageB: OccurrenceLineageDescriptor,
+        expectedCreatorPackage: String = "com.sysadmindoc.alarmclock"
     ): CrossIdentitySafety {
+        if (expectedCreatorPackage.isBlank()) {
+            return CrossIdentitySafety.EvidenceIncomplete(
+                missingWitness = "BLANK_EXPECTED_CREATOR_PACKAGE",
+                detail = "Expected creator package MUST not be blank"
+            )
+        }
+
         val osKeyResult = compareOsKeys(osKeyA, osKeyB)
         val lineageResult = compareLineages(lineageA, lineageB)
 
@@ -328,7 +336,7 @@ object PendingIntentIdentityComparator {
         // Positive MAIN Tokenized V2 Factory Proof check (requires FLAG_IMMUTABLE witness)
         val isV2FactoryCompliantA = osKeyA.isPositiveTokenizedV2 &&
             osKeyA.operationType == PendingIntentOperationType.BROADCAST &&
-            osKeyA.creatorPackage == "com.sysadmindoc.alarmclock" &&
+            osKeyA.creatorPackage == expectedCreatorPackage &&
             osKeyA.creatorUserScope == 0 &&
             osKeyA.targetComponent == "com.sysadmindoc.alarmclock.receiver.AlarmReceiver" &&
             osKeyA.intentAction == "com.sysadmindoc.alarmclock.ALARM_FIRE" &&
@@ -337,7 +345,7 @@ object PendingIntentIdentityComparator {
 
         val isV2FactoryCompliantB = osKeyB.isPositiveTokenizedV2 &&
             osKeyB.operationType == PendingIntentOperationType.BROADCAST &&
-            osKeyB.creatorPackage == "com.sysadmindoc.alarmclock" &&
+            osKeyB.creatorPackage == expectedCreatorPackage &&
             osKeyB.creatorUserScope == 0 &&
             osKeyB.targetComponent == "com.sysadmindoc.alarmclock.receiver.AlarmReceiver" &&
             osKeyB.intentAction == "com.sysadmindoc.alarmclock.ALARM_FIRE" &&

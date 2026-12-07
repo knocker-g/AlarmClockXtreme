@@ -43,6 +43,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -65,6 +66,7 @@ import com.sysadmindoc.alarmclock.data.model.ShiftPattern
 import com.sysadmindoc.alarmclock.domain.LocationDismissPolicy
 import com.sysadmindoc.alarmclock.domain.NextAlarmCalculator
 import com.sysadmindoc.alarmclock.ui.components.AppFilterChip
+import com.sysadmindoc.alarmclock.ui.components.AppInlineNotice
 import com.sysadmindoc.alarmclock.ui.components.AppSectionTitle
 import com.sysadmindoc.alarmclock.ui.components.AppStatusChip
 import com.sysadmindoc.alarmclock.ui.components.WheelTimePicker
@@ -134,36 +136,6 @@ internal val LocalAlarmEditorPage = staticCompositionLocalOf { AlarmEditorPage.O
 internal fun alarmEditorCategoryColumns(availableWidthDp: Int): Int =
     if (availableWidthDp >= 720) 2 else 1
 
-internal data class AlarmNumpadTime(val hour: Int, val minute: Int)
-
-internal fun parseAlarmNumpadTime(
-    digits: String,
-    is24Hour: Boolean,
-    isPm: Boolean
-): AlarmNumpadTime? {
-    if (digits.length != 4 || digits.any { !it.isDigit() }) return null
-    val enteredHour = digits.take(2).toInt()
-    val minute = digits.takeLast(2).toInt()
-    if (minute !in 0..59) return null
-
-    val hour = if (is24Hour) {
-        enteredHour.takeIf { it in 0..23 } ?: return null
-    } else {
-        if (enteredHour !in 1..12) return null
-        (enteredHour % 12) + if (isPm) 12 else 0
-    }
-    return AlarmNumpadTime(hour, minute)
-}
-
-// v1.13.15: seed the numpad buffer from an existing time so sticky numpad mode
-// round-trips through parseAlarmNumpadTime (12h entry uses display hours 1-12).
-internal fun formatAlarmNumpadDigits(hour: Int, minute: Int, is24Hour: Boolean): String =
-    if (is24Hour) {
-        "%02d%02d".format(hour, minute)
-    } else {
-        "%02d%02d".format(if (hour % 12 == 0) 12 else hour % 12, minute)
-    }
-
 internal enum class AlarmEditorExitDecision {
     SHOW_OVERVIEW,
     NAVIGATE,
@@ -208,10 +180,6 @@ internal fun AlarmEditScreen(
 ) {
     val context = LocalContext.current
     val state by viewModel.uiState.collectAsStateWithLifecycle()
-    var showTimePicker by remember { mutableStateOf(false) }
-    var useTimeNumpad by rememberSaveable { mutableStateOf(false) }
-    var timeNumpadDigits by rememberSaveable { mutableStateOf("") }
-    var timeNumpadIsPm by rememberSaveable { mutableStateOf(false) }
     var showRingtonePicker by remember { mutableStateOf(false) }
     var showChainPicker by remember { mutableStateOf(false) }
     var photoReferenceStatus by remember { mutableStateOf("") }
@@ -520,7 +488,7 @@ internal fun AlarmEditScreen(
                 ) {
                     Button(
                         onClick = { viewModel.save(onNavigateBack) },
-                        enabled = !state.isSaving,
+                        enabled = !state.isSaving && !state.isActiveSessionLocked,
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(56.dp),
@@ -591,26 +559,26 @@ internal fun AlarmEditScreen(
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(padding),
+                        .padding(padding)
+                        .testTag("alarm_edit_list"),
                     state = editorScrollState,
                     verticalArrangement = Arrangement.spacedBy(16.dp)
                 ) {
+                    if (state.isActiveSessionLocked) {
+                        item(key = "active-session-lock-banner") {
+                            AppInlineNotice(
+                                message = stringResource(R.string.active_session_lock_banner),
+                                icon = Icons.Default.Lock,
+                                color = SnoozeYellow,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
                     when (targetPage) {
                         AlarmEditorPage.OVERVIEW -> alarmEditOverviewSections(
                             editorPage = targetPage,
                             state = state,
                             viewModel = viewModel,
-                            onEditTime = {
-                                // v1.13.15: sticky numpad mode opens prefilled with the
-                                // current time instead of empty digits + disabled Save.
-                                timeNumpadDigits = if (useTimeNumpad) {
-                                    formatAlarmNumpadDigits(state.hour, state.minute, state.is24HourFormat)
-                                } else {
-                                    ""
-                                }
-                                timeNumpadIsPm = state.hour >= 12
-                                showTimePicker = true
-                            },
                             onSelectPage = { page -> editorPageName = page.name }
                         )
 
@@ -674,115 +642,5 @@ internal fun AlarmEditScreen(
                 }
             }
         }
-    }
-
-    // Time Picker Dialog
-    if (showTimePicker) {
-        var selectedWheelHour by remember(state.hour) { mutableIntStateOf(state.hour) }
-        var selectedWheelMinute by remember(state.minute) { mutableIntStateOf(state.minute) }
-
-        val numpadTime = parseAlarmNumpadTime(
-            digits = timeNumpadDigits,
-            is24Hour = state.is24HourFormat,
-            isPm = timeNumpadIsPm
-        )
-
-        AlertDialog(
-            onDismissRequest = { showTimePicker = false },
-            confirmButton = {
-                TextButton(onClick = {
-                    val selectedTime = if (useTimeNumpad) {
-                        numpadTime
-                    } else {
-                        AlarmNumpadTime(selectedWheelHour, selectedWheelMinute)
-                    }
-                    selectedTime?.let { viewModel.updateTime(it.hour, it.minute) }
-                    showTimePicker = false
-                }, enabled = !useTimeNumpad || numpadTime != null) {
-                    Text(stringResource(R.string.alarm_edit_save_time), color = MaterialTheme.colorScheme.primary)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showTimePicker = false }) {
-                    Text(stringResource(R.string.alarm_edit_keep_current), color = TextSecondary)
-                }
-            },
-            title = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    AppStatusChip(
-                        label = stringResource(
-                            if (state.is24HourFormat) R.string.alarm_edit_24_hour else R.string.alarm_edit_12_hour
-                        ),
-                        icon = Icons.Default.Schedule,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                    Text(
-                        stringResource(R.string.alarm_edit_choose_time),
-                        color = TextPrimary,
-                        style = MaterialTheme.typography.titleLarge
-                    )
-                }
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        AppFilterChip(
-                            label = stringResource(R.string.alarm_edit_clock_entry),
-                            selected = !useTimeNumpad,
-                            onClick = {
-                                if (useTimeNumpad && numpadTime != null) {
-                                    selectedWheelHour = numpadTime.hour
-                                    selectedWheelMinute = numpadTime.minute
-                                }
-                                useTimeNumpad = false
-                            },
-                            modifier = Modifier.weight(1f)
-                        )
-                        AppFilterChip(
-                            label = stringResource(R.string.alarm_edit_numpad_entry),
-                            selected = useTimeNumpad,
-                            onClick = {
-                                timeNumpadDigits = formatAlarmNumpadDigits(
-                                    selectedWheelHour, selectedWheelMinute, state.is24HourFormat
-                                )
-                                timeNumpadIsPm = selectedWheelHour >= 12
-                                useTimeNumpad = true
-                            },
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                    if (useTimeNumpad) {
-                        AlarmTimeNumpad(
-                            digits = timeNumpadDigits,
-                            is24Hour = state.is24HourFormat,
-                            isPm = timeNumpadIsPm,
-                            onPeriodChange = { timeNumpadIsPm = it },
-                            onDigit = { digit ->
-                                if (timeNumpadDigits.length < 4) {
-                                    timeNumpadDigits += digit
-                                }
-                            },
-                            onDelete = { timeNumpadDigits = timeNumpadDigits.dropLast(1) },
-                            onClear = { timeNumpadDigits = "" }
-                        )
-                    } else {
-                        WheelTimePicker(
-                            initialHour = selectedWheelHour,
-                            initialMinute = selectedWheelMinute,
-                            is24Hour = state.is24HourFormat,
-                            onTimeChange = { h, m ->
-                                selectedWheelHour = h
-                                selectedWheelMinute = m
-                            }
-                        )
-                    }
-                }
-            },
-            containerColor = SurfaceMedium,
-            shape = RoundedCornerShape(12.dp)
-        )
     }
 }

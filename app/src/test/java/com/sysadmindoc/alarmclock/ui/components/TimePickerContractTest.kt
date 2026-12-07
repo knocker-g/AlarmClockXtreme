@@ -1,11 +1,7 @@
 package com.sysadmindoc.alarmclock.ui.components
 
-import com.sysadmindoc.alarmclock.ui.alarmedit.formatAlarmNumpadDigits
-import com.sysadmindoc.alarmclock.ui.alarmedit.parseAlarmNumpadTime
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -26,25 +22,21 @@ class TimePickerContractTest {
 
     @Test
     fun `TimePickerValue handles 12 AM and 12 PM conversions accurately`() {
-        // 12 AM (Midnight)
         val midnight = TimePickerValue.from12Hour(12, 0, isPm = false)
         assertEquals(0, midnight.hour)
         assertEquals(0, midnight.minute)
         assertFalse(midnight.isPm)
 
-        // 12 PM (Noon)
         val noon = TimePickerValue.from12Hour(12, 0, isPm = true)
         assertEquals(12, noon.hour)
         assertEquals(0, noon.minute)
         assertTrue(noon.isPm)
 
-        // 1 AM
         val am1 = TimePickerValue.from12Hour(1, 30, isPm = false)
         assertEquals(1, am1.hour)
         assertEquals(30, am1.minute)
         assertFalse(am1.isPm)
 
-        // 11 PM
         val pm11 = TimePickerValue.from12Hour(11, 45, isPm = true)
         assertEquals(23, pm11.hour)
         assertEquals(45, pm11.minute)
@@ -67,56 +59,61 @@ class TimePickerContractTest {
     }
 
     @Test
-    fun `invalid hour and minute inputs in numpad parser fail closed`() {
-        // Invalid 24h hour
-        assertNull(parseAlarmNumpadTime("2500", is24Hour = true, isPm = false))
+    fun `CyclicWheelMath wraps negative and multi-revolution indices bidirectionally`() {
+        // 24h hours
+        assertEquals(23, CyclicWheelMath.wrapIndex(-1, 24))
+        assertEquals(0, CyclicWheelMath.wrapIndex(24, 24))
+        assertEquals(23, CyclicWheelMath.wrapIndex(24 * 3 - 1, 24))
 
-        // Invalid minute (> 59)
-        assertNull(parseAlarmNumpadTime("1260", is24Hour = true, isPm = false))
+        // 12h hours (list 1..12 mapped to indices 0..11)
+        val hours12 = (1..12).toList()
+        assertEquals(12, hours12[CyclicWheelMath.wrapIndex(-1, hours12.size)])
+        assertEquals(1, hours12[CyclicWheelMath.wrapIndex(12, hours12.size)])
 
-        // Invalid 12h hour (> 12)
-        assertNull(parseAlarmNumpadTime("1300", is24Hour = false, isPm = false))
-
-        // Incomplete digits (< 4)
-        assertNull(parseAlarmNumpadTime("123", is24Hour = true, isPm = false))
-
-        // Non-numeric digits
-        assertNull(parseAlarmNumpadTime("12a0", is24Hour = true, isPm = false))
+        // Minutes 0..59
+        assertEquals(59, CyclicWheelMath.wrapIndex(-1, 60))
+        assertEquals(0, CyclicWheelMath.wrapIndex(60, 60))
     }
 
     @Test
-    fun `wheel and numpad state round-trip equivalence`() {
-        val originalTime = TimePickerValue(14, 30)
+    fun `CyclicWheelMath nearestVirtualCenterIndex takes shortest cyclic step across boundaries`() {
+        val centerAt00 = CyclicWheelMath.initialCenterIndex(0, 24)
+        val stepBackTo23 = CyclicWheelMath.nearestVirtualCenterIndex(centerAt00, 23, 24)
+        assertEquals(centerAt00 - 1, stepBackTo23)
+        assertEquals(23, CyclicWheelMath.wrapIndex(stepBackTo23, 24))
 
-        // Format to 12h numpad digits
-        val formattedDigits = formatAlarmNumpadDigits(
-            originalTime.hour,
-            originalTime.minute,
-            is24Hour = false
-        )
-        assertEquals("0230", formattedDigits)
+        val centerAt23 = CyclicWheelMath.initialCenterIndex(23, 24)
+        val stepForwardTo00 = CyclicWheelMath.nearestVirtualCenterIndex(centerAt23, 0, 24)
+        assertEquals(centerAt23 + 1, stepForwardTo00)
+        assertEquals(0, CyclicWheelMath.wrapIndex(stepForwardTo00, 24))
 
-        // Parse 12h numpad digits with isPm = true
-        val parsed = parseAlarmNumpadTime(formattedDigits, is24Hour = false, isPm = originalTime.isPm)
-        assertNotNull(parsed)
-        assertEquals(originalTime.hour, parsed?.hour)
-        assertEquals(originalTime.minute, parsed?.minute)
+        val minuteCenterAt00 = CyclicWheelMath.initialCenterIndex(0, 60)
+        val minuteBackTo59 = CyclicWheelMath.nearestVirtualCenterIndex(minuteCenterAt00, 59, 60)
+        assertEquals(minuteCenterAt00 - 1, minuteBackTo59)
+    }
+
+    @Test
+    fun `12h hour wrap preserves AM and PM independently`() {
+        val twelvePm = TimePickerValue(12, 15)
+        val wrappedForwardPm = TimePickerValue.from12Hour(1, twelvePm.minute, twelvePm.isPm)
+        assertEquals(TimePickerValue(13, 15), wrappedForwardPm)
+
+        val oneAm = TimePickerValue(1, 15)
+        val wrappedBackwardAm = TimePickerValue.from12Hour(12, oneAm.minute, oneAm.isPm)
+        assertEquals(TimePickerValue(0, 15), wrappedBackwardAm)
     }
 
     @Test
     fun `initial time 07 30 preserves exact values in 12h and 24h modes without drift`() {
         val initialTime = TimePickerValue(7, 30)
 
-        // 24h mode check
         assertEquals(7, initialTime.displayHour(is24Hour = true))
         assertEquals(30, initialTime.minute)
 
-        // 12h mode check
         assertEquals(7, initialTime.displayHour(is24Hour = false))
         assertEquals(30, initialTime.minute)
         assertFalse(initialTime.isPm)
 
-        // Re-construct from 12h representation
         val reconstructed = TimePickerValue.from12Hour(
             displayHour = initialTime.displayHour(is24Hour = false),
             minute = initialTime.minute,

@@ -40,7 +40,8 @@ data class AlarmConfigurationSnapshot(
     val requiredSquats: Int = 10,
     val holdToDismissEnabled: Boolean = false,
     val hardwareButtonAction: String = "NONE",
-    val dismissAtRingtoneEnd: Boolean = false
+    val dismissAtRingtoneEnd: Boolean = false,
+    val locationDismissEnabled: Boolean = false
 ) {
     companion object {
         fun from(
@@ -51,8 +52,8 @@ data class AlarmConfigurationSnapshot(
             val isQuick = alarm.kind.equals("QUICK", ignoreCase = true)
 
             val resolvedNormalAutoSilence = if (!isQuick) {
-                if (effectiveNormalAutoSilenceMinutes == null || effectiveNormalAutoSilenceMinutes <= 0) {
-                    throw IllegalArgumentException("Normal Alarm requires an explicit valid effective auto-silence duration (> 0 minutes)")
+                if (effectiveNormalAutoSilenceMinutes == null || effectiveNormalAutoSilenceMinutes < 0) {
+                    throw IllegalArgumentException("Normal Alarm requires an explicit valid effective auto-silence duration (>= 0 minutes)")
                 }
                 effectiveNormalAutoSilenceMinutes
             } else {
@@ -60,6 +61,9 @@ data class AlarmConfigurationSnapshot(
             }
 
             val resolvedQuickAutoSilence = if (isQuick) {
+                if (settings.autoSilenceMinutes < 0) {
+                    throw IllegalArgumentException("Quick Alarm requires a valid auto-silence duration (>= 0 minutes)")
+                }
                 settings.autoSilenceMinutes
             } else {
                 0
@@ -102,7 +106,8 @@ data class AlarmConfigurationSnapshot(
                 requiredSquats = if (isQuick) 0 else alarm.requiredSquats,
                 holdToDismissEnabled = alarm.holdToDismissEnabled,
                 hardwareButtonAction = alarm.hardwareButtonAction,
-                dismissAtRingtoneEnd = alarm.dismissAtRingtoneEnd
+                dismissAtRingtoneEnd = alarm.dismissAtRingtoneEnd,
+                locationDismissEnabled = if (isQuick) false else alarm.locationDismissEnabled
             )
         }
     }

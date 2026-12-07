@@ -51,6 +51,20 @@ data class AlarmSessionEntity(
     val configurationSnapshotJson: String,
     @ColumnInfo(defaultValue = "1")
     val snapshotVersion: Int = 1,
-    val terminalReason: String? = null,  // "DISMISSED", "TIMEOUT", "SUPERSEDED", "ABORTED", "EMERGENCY_DISMISSED"
-    val completedAtEpochMs: Long? = null
+    val terminalReason: String? = null,  // "DISMISSED", "AUTO_END", "ABSOLUTE_TIMEOUT", "SUPERSEDED", "ABORTED", "EMERGENCY_DISMISSED", "CROSS_BOOT_UNCERTAIN_TIME"
+    val completedAtEpochMs: Long? = null,
+    @ColumnInfo(defaultValue = "0")
+    val fgAccumulatedElapsedMs: Long = 0L,
+    @ColumnInfo(defaultValue = "-1")
+    val fgSegmentStartElapsedMs: Long = -1L,
+    @ColumnInfo(defaultValue = "-1")
+    val fgSegmentBootCount: Long = -1L,
+    @ColumnInfo(defaultValue = "UNINITIALIZED")
+    val fgTimerState: String = "UNINITIALIZED", // "UNINITIALIZED", "RUNNING", "PAUSED_BG", "PAUSED_CHALLENGE", "PAUSED_SNOOZED", "TERMINAL", "UNCERTAIN"
+    @ColumnInfo(defaultValue = "-1")
+    val wakeCheckDeadlineElapsedMs: Long = -1L,
+    @ColumnInfo(defaultValue = "0")
+    val wakeCheckDeadlineEpochMs: Long = 0L,
+    @ColumnInfo(defaultValue = "-1")
+    val wakeCheckBootCount: Long = -1L
 )

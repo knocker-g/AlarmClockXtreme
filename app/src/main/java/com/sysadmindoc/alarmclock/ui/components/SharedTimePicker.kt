@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -21,22 +22,40 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.sysadmindoc.alarmclock.R
 import com.sysadmindoc.alarmclock.ui.theme.SurfaceCard
 import com.sysadmindoc.alarmclock.ui.theme.SurfaceMedium
 import com.sysadmindoc.alarmclock.ui.theme.TextPrimary
 import com.sysadmindoc.alarmclock.ui.theme.TextSecondary
+import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 /**
  * Pure value contract for time normalization and 12h/24h conversion.
@@ -66,7 +85,55 @@ data class TimePickerValue(val hour: Int, val minute: Int) {
 }
 
 /**
- * Reusable wheel/drum time picker for 12h/24h absolute time selection.
+ * Pure cyclic index math for bidirectional wrap-around wheel columns.
+ */
+internal object CyclicWheelMath {
+    const val CYCLES = 10_000
+
+    fun totalCount(size: Int): Int {
+        require(size > 0) { "Wheel item list must not be empty" }
+        return size * CYCLES
+    }
+
+    fun middleBase(size: Int): Int {
+        require(size > 0) { "Wheel item list must not be empty" }
+        return (CYCLES / 2) * size
+    }
+
+    fun wrapIndex(rawIndex: Int, size: Int): Int {
+        require(size > 0) { "Wheel item list must not be empty" }
+        return Math.floorMod(rawIndex, size)
+    }
+
+    fun initialCenterIndex(itemIndex: Int, size: Int): Int {
+        return middleBase(size) + wrapIndex(itemIndex, size)
+    }
+
+    fun nearestVirtualCenterIndex(
+        currentCenterVirtualIndex: Int,
+        targetItemIndex: Int,
+        size: Int
+    ): Int {
+        val currentMod = wrapIndex(currentCenterVirtualIndex, size)
+        val targetMod = wrapIndex(targetItemIndex, size)
+        var delta = targetMod - currentMod
+        if (delta > size / 2) delta -= size
+        if (delta < -size / 2) delta += size
+        val candidate = currentCenterVirtualIndex + delta
+        val total = totalCount(size)
+        return if (candidate in size until (total - size)) {
+            candidate
+        } else {
+            initialCenterIndex(targetMod, size)
+        }
+    }
+}
+
+/**
+ * Reusable cyclic wheel/drum time picker for 12h/24h absolute time selection.
+ *
+ * Displays 3 rows per column (1 above, 1 selected center, 1 below) with independent
+ * bidirectional wrap-around scrolling for hours and minutes.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -77,39 +144,51 @@ fun WheelTimePicker(
     modifier: Modifier = Modifier,
     onTimeChange: (hour: Int, minute: Int) -> Unit
 ) {
-    val initialValue = remember(initialHour, initialMinute) {
-        TimePickerValue(initialHour.coerceIn(0, 23), initialMinute.coerceIn(0, 59))
-    }
+    val normalizedIncoming = TimePickerValue(
+        hour = initialHour.coerceIn(0, 23),
+        minute = initialMinute.coerceIn(0, 59)
+    )
 
     val hoursList = remember(is24Hour) {
         if (is24Hour) (0..23).toList() else (1..12).toList()
     }
     val minutesList = remember { (0..59).toList() }
 
-    var selectedDisplayHour by remember(initialValue, is24Hour) {
-        mutableIntStateOf(initialValue.displayHour(is24Hour))
-    }
-    var selectedMinute by remember(initialValue) {
-        mutableIntStateOf(initialValue.minute)
-    }
-    var selectedIsPm by remember(initialValue) {
-        mutableStateOf(initialValue.isPm)
+    var currentValue by remember { mutableStateOf(normalizedIncoming) }
+    val pendingEmittedValues = remember { ArrayDeque<TimePickerValue>() }
+    val currentOnTimeChange by rememberUpdatedState(onTimeChange)
+
+    LaunchedEffect(normalizedIncoming) {
+        val echoedIndex = pendingEmittedValues.indexOfFirst { it == normalizedIncoming }
+        if (echoedIndex >= 0) {
+            repeat(echoedIndex + 1) { pendingEmittedValues.removeFirst() }
+        } else if (normalizedIncoming != currentValue) {
+            currentValue = normalizedIncoming
+        }
     }
 
-    // Trigger time change callback on state update
-    LaunchedEffect(selectedDisplayHour, selectedMinute, selectedIsPm, is24Hour) {
-        val value = if (is24Hour) {
-            TimePickerValue(selectedDisplayHour.coerceIn(0, 23), selectedMinute.coerceIn(0, 59))
-        } else {
-            TimePickerValue.from12Hour(selectedDisplayHour, selectedMinute, selectedIsPm)
+    val emitTime: (TimePickerValue) -> Unit = { newValue ->
+        if (newValue != currentValue) {
+            currentValue = newValue
+            if (pendingEmittedValues.size >= 16) {
+                pendingEmittedValues.removeFirst()
+            }
+            pendingEmittedValues.addLast(newValue)
+            currentOnTimeChange(newValue.hour, newValue.minute)
         }
-        onTimeChange(value.hour, value.minute)
     }
+
+    val selectedDisplayHour = currentValue.displayHour(is24Hour)
+    val selectedMinute = currentValue.minute
+    val selectedIsPm = currentValue.isPm
+
+    val hourWheelDescription = stringResource(R.string.time_picker_hour_wheel)
+    val minuteWheelDescription = stringResource(R.string.time_picker_minute_wheel)
 
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(180.dp)
+            .height(176.dp)
             .background(SurfaceMedium, RoundedCornerShape(12.dp))
             .padding(vertical = 8.dp),
         contentAlignment = Alignment.Center
@@ -118,7 +197,7 @@ fun WheelTimePicker(
         Box(
             modifier = Modifier
                 .fillMaxWidth(0.9f)
-                .height(44.dp)
+                .height(48.dp)
                 .clip(RoundedCornerShape(8.dp))
                 .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.15f))
         )
@@ -128,13 +207,25 @@ fun WheelTimePicker(
             horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // Hours Wheel
-            WheelColumn(
-                items = hoursList,
-                initialItem = selectedDisplayHour,
-                formatItem = { if (is24Hour) "%02d".format(it) else "%d".format(it) },
-                onItemSelected = { selectedDisplayHour = it }
-            )
+            // Hours Wheel (keyed on is24Hour so switching 12h/24h rebuilds list sizing cleanly)
+            key(is24Hour) {
+                WheelColumn(
+                    items = hoursList,
+                    selectedItem = selectedDisplayHour,
+                    formatItem = { if (is24Hour) "%02d".format(it) else "%d".format(it) },
+                    wheelTestTag = "wheel_hour",
+                    itemTestTagPrefix = "wheel_hour_item",
+                    wheelContentDescription = hourWheelDescription,
+                    onItemSelected = { newDisplayHour ->
+                        val nextValue = if (is24Hour) {
+                            TimePickerValue(newDisplayHour.coerceIn(0, 23), currentValue.minute)
+                        } else {
+                            TimePickerValue.from12Hour(newDisplayHour, currentValue.minute, currentValue.isPm)
+                        }
+                        emitTime(nextValue)
+                    }
+                )
+            }
 
             Text(
                 ":",
@@ -143,12 +234,17 @@ fun WheelTimePicker(
                 modifier = Modifier.padding(horizontal = 8.dp)
             )
 
-            // Minutes Wheel
+            // Minutes Wheel (independent of hour; no carry/borrow at 00<->59)
             WheelColumn(
                 items = minutesList,
-                initialItem = selectedMinute,
+                selectedItem = selectedMinute,
                 formatItem = { "%02d".format(it) },
-                onItemSelected = { selectedMinute = it }
+                wheelTestTag = "wheel_minute",
+                itemTestTagPrefix = "wheel_minute_item",
+                wheelContentDescription = minuteWheelDescription,
+                onItemSelected = { newMinute ->
+                    emitTime(TimePickerValue(currentValue.hour, newMinute.coerceIn(0, 59)))
+                }
             )
 
             // AM / PM Selector for 12h format
@@ -156,7 +252,15 @@ fun WheelTimePicker(
                 Box(modifier = Modifier.width(16.dp))
                 AmPmSelector(
                     isPm = selectedIsPm,
-                    onAmPmChange = { selectedIsPm = it }
+                    onAmPmChange = { newIsPm ->
+                        emitTime(
+                            TimePickerValue.from12Hour(
+                                displayHour = currentValue.displayHour(is24Hour = false),
+                                minute = currentValue.minute,
+                                isPm = newIsPm
+                            )
+                        )
+                    }
                 )
             }
         }
@@ -167,62 +271,151 @@ fun WheelTimePicker(
 @Composable
 private fun <T> WheelColumn(
     items: List<T>,
-    initialItem: T,
+    selectedItem: T,
     formatItem: (T) -> String,
+    wheelTestTag: String,
+    itemTestTagPrefix: String,
+    wheelContentDescription: String,
     onItemSelected: (T) -> Unit
 ) {
-    val itemHeight = 44.dp
-    val initialIndex = remember(items, initialItem) {
-        items.indexOf(initialItem).coerceAtLeast(0)
+    val itemHeight = 48.dp
+    val totalCount = remember(items.size) { CyclicWheelMath.totalCount(items.size) }
+    val initialItemIndex = remember(items, selectedItem) {
+        items.indexOf(selectedItem).coerceAtLeast(0)
     }
-    val listState = rememberLazyListState(initialFirstVisibleItemIndex = initialIndex)
+    val initialCenterIndex = remember(items.size) {
+        CyclicWheelMath.initialCenterIndex(initialItemIndex, items.size)
+    }
+    val listState = rememberLazyListState(
+        initialFirstVisibleItemIndex = (initialCenterIndex - 1).coerceAtLeast(0)
+    )
     val snapFlingBehavior = rememberSnapFlingBehavior(lazyListState = listState)
+    val coroutineScope = rememberCoroutineScope()
+    val currentOnItemSelected by rememberUpdatedState(onItemSelected)
 
-    LaunchedEffect(initialIndex) {
-        if (listState.firstVisibleItemIndex != initialIndex) {
-            listState.scrollToItem(initialIndex)
+    var lastKnownCenterVirtualIndex by remember(items.size) {
+        mutableIntStateOf(initialCenterIndex)
+    }
+    var lastEmittedItem by remember(items.size) {
+        mutableStateOf(selectedItem)
+    }
+    var isProgrammaticScroll by remember { mutableStateOf(false) }
+
+    val nestedScrollConnection = remember {
+        object : NestedScrollConnection {
+            override fun onPostScroll(
+                consumed: Offset,
+                available: Offset,
+                source: NestedScrollSource
+            ): Offset = Offset(0f, available.y)
+
+            override suspend fun onPostFling(
+                consumed: Velocity,
+                available: Velocity
+            ): Velocity = Velocity(0f, available.y)
         }
     }
 
-    val selectedIndex by remember {
+    val centeredVirtualIndex by remember(items.size) {
         derivedStateOf {
             val layoutInfo = listState.layoutInfo
             val visibleItems = layoutInfo.visibleItemsInfo
-            if (visibleItems.isEmpty()) initialIndex
-            else {
-                val centerOffset = layoutInfo.viewportStartOffset + layoutInfo.viewportEndOffset / 2
-                visibleItems.minByOrNull { kotlin.math.abs((it.offset + it.size / 2) - centerOffset) }?.index
-                    ?: initialIndex
+            if (visibleItems.isEmpty()) {
+                lastKnownCenterVirtualIndex
+            } else {
+                val viewportCenter = (layoutInfo.viewportStartOffset + layoutInfo.viewportEndOffset) / 2
+                visibleItems.minByOrNull { itemInfo ->
+                    abs((itemInfo.offset + itemInfo.size / 2) - viewportCenter)
+                }?.index ?: lastKnownCenterVirtualIndex
             }
         }
     }
 
-    LaunchedEffect(selectedIndex) {
-        val safeIndex = selectedIndex.coerceIn(0, items.lastIndex)
-        onItemSelected(items[safeIndex])
+    LaunchedEffect(centeredVirtualIndex, isProgrammaticScroll) {
+        if (!isProgrammaticScroll && listState.layoutInfo.visibleItemsInfo.isNotEmpty()) {
+            lastKnownCenterVirtualIndex = centeredVirtualIndex
+            val item = items[CyclicWheelMath.wrapIndex(centeredVirtualIndex, items.size)]
+            if (item != lastEmittedItem) {
+                lastEmittedItem = item
+                currentOnItemSelected(item)
+            }
+        }
     }
+
+    LaunchedEffect(selectedItem) {
+        val targetModIndex = items.indexOf(selectedItem).coerceAtLeast(0)
+        val currentModIndex = CyclicWheelMath.wrapIndex(centeredVirtualIndex, items.size)
+        if (targetModIndex != currentModIndex && !listState.isScrollInProgress && !isProgrammaticScroll) {
+            isProgrammaticScroll = true
+            try {
+                val targetCenter = CyclicWheelMath.nearestVirtualCenterIndex(
+                    currentCenterVirtualIndex = lastKnownCenterVirtualIndex,
+                    targetItemIndex = targetModIndex,
+                    size = items.size
+                )
+                val targetFirstVisible = (targetCenter - 1).coerceIn(0, (totalCount - 1).coerceAtLeast(0))
+                listState.scrollToItem(targetFirstVisible)
+                lastKnownCenterVirtualIndex = targetCenter
+                lastEmittedItem = selectedItem
+            } finally {
+                isProgrammaticScroll = false
+            }
+        } else {
+            lastEmittedItem = selectedItem
+        }
+    }
+
+    val selectedFormatted = formatItem(selectedItem)
 
     LazyColumn(
         state = listState,
         flingBehavior = snapFlingBehavior,
-        contentPadding = PaddingValues(vertical = itemHeight),
+        contentPadding = PaddingValues(0.dp),
         modifier = Modifier
             .width(64.dp)
-            .height(itemHeight * 3),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center
+            .height(itemHeight * 3)
+            .nestedScroll(nestedScrollConnection)
+            .testTag(wheelTestTag)
+            .semantics {
+                contentDescription = wheelContentDescription
+                stateDescription = selectedFormatted
+            },
+        horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        items(items.size) { index ->
-            val item = items[index]
-            val isSelected = index == selectedIndex
+        items(count = totalCount) { index ->
+            val item = items[CyclicWheelMath.wrapIndex(index, items.size)]
+            val formatted = formatItem(item)
+            val isSelected = index == centeredVirtualIndex
             Box(
                 modifier = Modifier
                     .height(itemHeight)
-                    .fillMaxWidth(),
+                    .fillMaxWidth()
+                    .testTag("${itemTestTagPrefix}_$formatted")
+                    .selectable(
+                        selected = isSelected,
+                        role = Role.Button,
+                        onClick = {
+                            if (index != centeredVirtualIndex) {
+                                coroutineScope.launch {
+                                    isProgrammaticScroll = true
+                                    try {
+                                        val targetFirstVisible = (index - 1).coerceIn(0, (totalCount - 1).coerceAtLeast(0))
+                                        listState.animateScrollToItem(targetFirstVisible)
+                                        lastKnownCenterVirtualIndex = index
+                                        val clickedItem = items[CyclicWheelMath.wrapIndex(index, items.size)]
+                                        lastEmittedItem = clickedItem
+                                        currentOnItemSelected(clickedItem)
+                                    } finally {
+                                        isProgrammaticScroll = false
+                                    }
+                                }
+                            }
+                        }
+                    ),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = formatItem(item),
+                    text = formatted,
                     style = MaterialTheme.typography.titleLarge.copy(
                         fontSize = if (isSelected) 24.sp else 18.sp,
                         fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
@@ -254,6 +447,8 @@ private fun AmPmSelector(
                 .height(36.dp)
                 .clip(RoundedCornerShape(6.dp))
                 .background(if (!isPm) MaterialTheme.colorScheme.primary else SurfaceCard)
+                .testTag("wheel_ampm_am")
+                .semantics { selected = !isPm }
         ) {
             Text(
                 "AM",
@@ -267,6 +462,8 @@ private fun AmPmSelector(
                 .height(36.dp)
                 .clip(RoundedCornerShape(6.dp))
                 .background(if (isPm) MaterialTheme.colorScheme.primary else SurfaceCard)
+                .testTag("wheel_ampm_pm")
+                .semantics { selected = isPm }
         ) {
             Text(
                 "PM",

@@ -9,16 +9,26 @@ import com.sysadmindoc.alarmclock.data.local.AlarmDatabase
 import com.sysadmindoc.alarmclock.data.local.AlarmEventDao
 import com.sysadmindoc.alarmclock.data.local.AlarmGroupDao
 import com.sysadmindoc.alarmclock.data.local.AlarmIncidentEventDao
+import com.sysadmindoc.alarmclock.data.local.AlarmSessionDao
 import com.sysadmindoc.alarmclock.data.local.DirectBootOccurrenceReceiptDao
 import com.sysadmindoc.alarmclock.data.local.DurableOperationIntentDao
 import com.sysadmindoc.alarmclock.data.local.NewsSourceDao
 import com.sysadmindoc.alarmclock.data.local.PreSleepTagDao
 import com.sysadmindoc.alarmclock.data.local.ScheduleAuthorityDao
 import com.sysadmindoc.alarmclock.data.local.SnoreEventDao
+import com.sysadmindoc.alarmclock.data.repository.AlarmSessionRepository
 import com.sysadmindoc.alarmclock.domain.MainSlotApplier
 import com.sysadmindoc.alarmclock.domain.RealMainSlotApplier
+import com.sysadmindoc.alarmclock.domain.SessionDeadlineEvaluator
+import com.sysadmindoc.alarmclock.domain.session.AlarmSessionInactiveAdapter
+import com.sysadmindoc.alarmclock.domain.session.AlarmSessionRuntimeBridge
+import com.sysadmindoc.alarmclock.domain.session.AlarmSessionTransitionEngine
+import com.sysadmindoc.alarmclock.domain.session.NormalAlarmAdmissionFactory
+import com.sysadmindoc.alarmclock.domain.session.PureSessionTransitionEvaluator
+import com.sysadmindoc.alarmclock.domain.session.SessionRuntimeBridgeAuthority
 import dagger.Module
 import dagger.Provides
+import dagger.hilt.EntryPoint
 import dagger.hilt.InstallIn
 import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.components.SingletonComponent
@@ -121,12 +131,27 @@ object DatabaseModule {
     fun provideDurableOneTimeOverrideAdapter(
         database: AlarmDatabase,
         coordinator: com.sysadmindoc.alarmclock.domain.projection.UpcomingScheduleReconcileCoordinator,
+        alarmScheduler: com.sysadmindoc.alarmclock.domain.AlarmScheduler,
+        sessionBridgeAuthority: com.sysadmindoc.alarmclock.domain.session.SessionRuntimeBridgeAuthority
+    ): com.sysadmindoc.alarmclock.domain.evaluator.DurableOneTimeOverrideAdapter {
+        return com.sysadmindoc.alarmclock.domain.evaluator.DurableOneTimeOverrideAdapter(
+            database = database,
+            coordinator = coordinator,
+            alarmScheduler = alarmScheduler,
+            sessionBridgeAuthority = sessionBridgeAuthority
+        )
+    }
+
+    fun provideDurableOneTimeOverrideAdapter(
+        database: AlarmDatabase,
+        coordinator: com.sysadmindoc.alarmclock.domain.projection.UpcomingScheduleReconcileCoordinator,
         alarmScheduler: com.sysadmindoc.alarmclock.domain.AlarmScheduler
     ): com.sysadmindoc.alarmclock.domain.evaluator.DurableOneTimeOverrideAdapter {
         return com.sysadmindoc.alarmclock.domain.evaluator.DurableOneTimeOverrideAdapter(
             database = database,
             coordinator = coordinator,
-            alarmScheduler = alarmScheduler
+            alarmScheduler = alarmScheduler,
+            sessionBridgeAuthority = null
         )
     }
 
@@ -166,4 +191,63 @@ object DatabaseModule {
     fun provideManualHolidayOverrideSource(store: ManualHolidayOverrideStore): ManualHolidayOverrideSource {
         return store
     }
+
+    @Provides
+    @Singleton
+    fun provideAlarmSessionDao(database: AlarmDatabase): AlarmSessionDao {
+        return database.alarmSessionDao()
+    }
+
+    @Provides
+    @Singleton
+    fun provideNormalAlarmAdmissionFactory(): NormalAlarmAdmissionFactory {
+        return NormalAlarmAdmissionFactory()
+    }
+
+    @Provides
+    fun provideSessionDeadlineEvaluator(): SessionDeadlineEvaluator {
+        return SessionDeadlineEvaluator
+    }
+
+    @Provides
+    fun providePureSessionTransitionEvaluator(): PureSessionTransitionEvaluator {
+        return PureSessionTransitionEvaluator
+    }
+
+    @Provides
+    fun provideAlarmSessionInactiveAdapter(): AlarmSessionInactiveAdapter {
+        return AlarmSessionInactiveAdapter
+    }
+
+    @Provides
+    @Singleton
+    fun provideAlarmSessionTransitionEngine(
+        repository: AlarmSessionRepository,
+        deadlineEvaluator: SessionDeadlineEvaluator,
+        admissionFactory: NormalAlarmAdmissionFactory
+    ): AlarmSessionTransitionEngine {
+        return AlarmSessionTransitionEngine(
+            repository = repository,
+            deadlineEvaluator = deadlineEvaluator,
+            admissionFactory = admissionFactory
+        )
+    }
+}
+
+/**
+ * Passive Hilt EntryPoint exposing the canonical Session graph from [SingletonComponent]
+ * for verification without activating or coupling to production runtime services (KNO-162 R3-P0).
+ */
+@EntryPoint
+@InstallIn(SingletonComponent::class)
+interface CanonicalSessionEntryPoint {
+    fun alarmSessionDao(): AlarmSessionDao
+    fun alarmSessionRepository(): AlarmSessionRepository
+    fun normalAlarmAdmissionFactory(): NormalAlarmAdmissionFactory
+    fun alarmSessionTransitionEngine(): AlarmSessionTransitionEngine
+    fun alarmSessionInactiveAdapter(): AlarmSessionInactiveAdapter
+    fun pureSessionTransitionEvaluator(): PureSessionTransitionEvaluator
+    fun sessionDeadlineEvaluator(): SessionDeadlineEvaluator
+    fun sessionRuntimeBridgeAuthority(): SessionRuntimeBridgeAuthority
+    fun alarmSessionRuntimeBridge(): AlarmSessionRuntimeBridge
 }

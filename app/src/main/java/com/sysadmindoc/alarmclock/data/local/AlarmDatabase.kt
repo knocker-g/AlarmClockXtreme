@@ -66,7 +66,7 @@ abstract class AlarmDatabase : RoomDatabase() {
     abstract fun directBootOccurrenceReceiptDao(): DirectBootOccurrenceReceiptDao
 
     companion object {
-        const val VERSION = 38
+        const val VERSION = 39
 
         val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
@@ -817,6 +817,18 @@ abstract class AlarmDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_38_39 = object : Migration(38, 39) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `alarm_sessions` ADD COLUMN `fgAccumulatedElapsedMs` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `alarm_sessions` ADD COLUMN `fgSegmentStartElapsedMs` INTEGER NOT NULL DEFAULT -1")
+                db.execSQL("ALTER TABLE `alarm_sessions` ADD COLUMN `fgSegmentBootCount` INTEGER NOT NULL DEFAULT -1")
+                db.execSQL("ALTER TABLE `alarm_sessions` ADD COLUMN `fgTimerState` TEXT NOT NULL DEFAULT 'UNINITIALIZED'")
+                db.execSQL("ALTER TABLE `alarm_sessions` ADD COLUMN `wakeCheckDeadlineElapsedMs` INTEGER NOT NULL DEFAULT -1")
+                db.execSQL("ALTER TABLE `alarm_sessions` ADD COLUMN `wakeCheckDeadlineEpochMs` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `alarm_sessions` ADD COLUMN `wakeCheckBootCount` INTEGER NOT NULL DEFAULT -1")
+            }
+        }
+
         val ALL_MIGRATIONS = arrayOf(
             MIGRATION_1_2,
             MIGRATION_2_3,
@@ -854,7 +866,8 @@ abstract class AlarmDatabase : RoomDatabase() {
             MIGRATION_34_35,
             MIGRATION_35_36,
             MIGRATION_36_37,
-            MIGRATION_37_38
+            MIGRATION_37_38,
+            MIGRATION_38_39
         )
     }
 }

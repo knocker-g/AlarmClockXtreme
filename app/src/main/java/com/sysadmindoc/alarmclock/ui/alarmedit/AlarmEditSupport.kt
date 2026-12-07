@@ -22,7 +22,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.Backspace
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.*
@@ -36,10 +35,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -73,112 +70,6 @@ import com.sysadmindoc.alarmclock.worker.GuardianReadiness
 import com.sysadmindoc.alarmclock.worker.GuardianSmsPath
 import java.time.DayOfWeek
 import java.util.Locale
-
-@Composable
-internal fun AlarmTimeNumpad(
-    digits: String,
-    is24Hour: Boolean,
-    isPm: Boolean,
-    onPeriodChange: (Boolean) -> Unit,
-    onDigit: (Char) -> Unit,
-    onDelete: () -> Unit,
-    onClear: () -> Unit
-) {
-    val displayDigits = digits.padEnd(4, '–')
-    val parsedTime = parseAlarmNumpadTime(digits, is24Hour, isPm)
-    val keys = listOf('1', '2', '3', '4', '5', '6', '7', '8', '9', 'C', '0', '⌫')
-    // v1.13.15: TalkBack reads the en-dash placeholder as dash fragments — describe
-    // the entry state explicitly and announce updates politely.
-    val entryDescription = if (digits.isEmpty()) {
-        stringResource(R.string.alarm_edit_numpad_entry_empty_desc)
-    } else {
-        stringResource(
-            R.string.alarm_edit_numpad_entry_desc,
-            if (digits.length > 2) "${digits.take(2)}:${digits.drop(2)}" else digits
-        )
-    }
-
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text(
-            text = "${displayDigits.take(2)}:${displayDigits.takeLast(2)}",
-            style = ClockTimeLarge,
-            color = if (digits.length == 4 && parsedTime == null) AccentRed else TextPrimary,
-            modifier = Modifier
-                .align(Alignment.CenterHorizontally)
-                .semantics {
-                    contentDescription = entryDescription
-                    liveRegion = LiveRegionMode.Polite
-                }
-        )
-        Text(
-            text = if (digits.length == 4 && parsedTime == null) {
-                stringResource(
-                    if (is24Hour) R.string.alarm_edit_numpad_invalid_24
-                    else R.string.alarm_edit_numpad_invalid_12
-                )
-            } else {
-                stringResource(R.string.alarm_edit_numpad_hint)
-            },
-            color = if (digits.length == 4 && parsedTime == null) AccentRed else TextSecondary,
-            style = MaterialTheme.typography.bodySmall,
-            textAlign = TextAlign.Center,
-            modifier = Modifier
-                .fillMaxWidth()
-                .semantics { liveRegion = LiveRegionMode.Polite }
-        )
-        if (!is24Hour) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                AppFilterChip(
-                    label = stringResource(R.string.alarm_edit_am),
-                    selected = !isPm,
-                    onClick = { onPeriodChange(false) },
-                    modifier = Modifier.weight(1f)
-                )
-                AppFilterChip(
-                    label = stringResource(R.string.alarm_edit_pm),
-                    selected = isPm,
-                    onClick = { onPeriodChange(true) },
-                    modifier = Modifier.weight(1f)
-                )
-            }
-        }
-        keys.chunked(3).forEach { rowKeys ->
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                rowKeys.forEach { key ->
-                    OutlinedButton(
-                        onClick = {
-                            when (key) {
-                                'C' -> onClear()
-                                '⌫' -> onDelete()
-                                else -> onDigit(key)
-                            }
-                        },
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(52.dp),
-                        shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(0.dp)
-                    ) {
-                        when (key) {
-                            'C' -> Text(stringResource(R.string.alarm_edit_clear_short))
-                            '⌫' -> Icon(
-                                Icons.AutoMirrored.Filled.Backspace,
-                                contentDescription = stringResource(R.string.alarm_edit_delete_digit)
-                            )
-                            else -> Text(key.toString(), fontSize = 22.sp)
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
 
 @Composable
 internal fun DaySelector(

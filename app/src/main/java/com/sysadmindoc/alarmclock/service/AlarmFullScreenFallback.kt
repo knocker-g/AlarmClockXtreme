@@ -257,4 +257,89 @@ object AlarmFullScreenFallback {
             false
         }
     }
+
+    /**
+     * F61: Canonical full-screen fallback. Carries [canonicalEnvelope] so
+     * [com.sysadmindoc.alarmclock.ui.alarmfiring.AlarmFiringActivity] admits the screen
+     * in canonical mode, and verifies [preNotifyCanonicalVerifier] immediately before
+     * posting the notification so stale/non-FG owners never emit side effects.
+     */
+    @android.annotation.SuppressLint("MissingPermission")
+    suspend fun postCanonical(
+        context: Context,
+        alarmId: Long,
+        scheduledAt: Long,
+        fireId: String,
+        hideLabel: Boolean,
+        label: String,
+        canonicalEnvelope: AlarmFireDismissContract.CanonicalEnvelope,
+        alarmState: String = "FIRING",
+        preNotifyCanonicalVerifier: suspend () -> Boolean
+    ): Boolean {
+        if (!canonicalEnvelope.isValid) {
+            Log.w(TAG, "Canonical fallback rejected: invalid envelope for $alarmId")
+            return false
+        }
+        if (
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) return false
+        if (!preNotifyCanonicalVerifier()) {
+            Log.w(TAG, "Canonical fallback aborted before build: FG/lease/cycle no longer current for $alarmId")
+            return false
+        }
+        return try {
+            val fullScreenPi = AlarmFireDismissContract.firingFullScreenPendingIntent(
+                context = context,
+                alarmId = alarmId,
+                scheduledAt = scheduledAt,
+                fireId = fireId,
+                kind = "fallback-fsi",
+                canonicalEnvelope = canonicalEnvelope,
+                alarmState = alarmState
+            )
+            val builder = NotificationCompat.Builder(context, AlarmService.CHANNEL_ALARM)
+                .setSmallIcon(R.drawable.ic_alarm)
+                .setContentTitle(context.getString(R.string.notif_alarm_title))
+                .setContentText(label.ifBlank { context.getString(R.string.notif_alarm_title) })
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_ALARM)
+                .setFullScreenIntent(fullScreenPi, true)
+                .setContentIntent(fullScreenPi)
+                .setAutoCancel(true)
+                .setOngoing(false)
+                .setSilent(true)
+            if (hideLabel || label.isBlank()) {
+                val publicVersion = NotificationCompat.Builder(context, AlarmService.CHANNEL_ALARM)
+                    .setSmallIcon(R.drawable.ic_alarm)
+                    .setContentTitle(context.getString(R.string.notif_alarm_title))
+                    .setContentText(context.getString(R.string.notif_alarm_ringing))
+                    .setPriority(NotificationCompat.PRIORITY_HIGH)
+                    .setCategory(NotificationCompat.CATEGORY_ALARM)
+                    .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                    .setContentIntent(fullScreenPi)
+                    .setAutoCancel(true)
+                    .setOngoing(false)
+                    .setSilent(true)
+                    .build()
+                builder
+                    .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                    .setPublicVersion(publicVersion)
+            } else {
+                builder.setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            }
+            if (!preNotifyCanonicalVerifier()) {
+                Log.w(TAG, "Canonical fallback aborted before notify: FG/lease/cycle changed for $alarmId")
+                return false
+            }
+            NotificationManagerCompat.from(context)
+                .notify(AlarmService.NOTIFICATION_ID, builder.build())
+            AlarmService.markFallbackPosted(AlarmGeneration(alarmId, scheduledAt, fireId))
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "Canonical full-screen fallback failed for $alarmId", e)
+            false
+        }
+    }
 }

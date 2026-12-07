@@ -12,10 +12,12 @@ import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import com.sysadmindoc.alarmclock.MainActivity
 import com.sysadmindoc.alarmclock.R
+import com.sysadmindoc.alarmclock.data.local.entity.IssuedOccurrence
 import com.sysadmindoc.alarmclock.data.model.Alarm
 import com.sysadmindoc.alarmclock.data.preferences.PreferencesManager
 import com.sysadmindoc.alarmclock.data.repository.AlarmRepository
 import com.sysadmindoc.alarmclock.domain.NextAlarmCalculator
+import com.sysadmindoc.alarmclock.receiver.SkipNextReceiver
 import com.sysadmindoc.alarmclock.util.AlarmPublicText
 import com.sysadmindoc.alarmclock.util.AlarmTimeFormatter
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -24,9 +26,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -75,6 +79,29 @@ class NextAlarmNotifier @Inject constructor(
         notificationManager.createNotificationChannel(channel)
     }
 
+    private fun observeNextNormalAlarm(): Flow<Alarm?> = combine(
+        repository.observeEnabled(),
+        repository.database.alarmSessionDao().observeActiveAlarmIds(),
+        flow {
+            emit(Unit)
+            while (true) {
+                delay(30_000L)
+                emit(Unit)
+            }
+        }
+    ) { list, activeAlarmIds, _ ->
+        val now = System.currentTimeMillis()
+        list.filter { it.isNormalAlarm && it.nextTriggerTime > now && !activeAlarmIds.contains(it.id) }
+            .minByOrNull { it.nextTriggerTime }
+    }.distinctUntilChanged()
+
+    private suspend fun getNextNormalAlarm(now: Long, activeAlarmId: Long?): Alarm? {
+        val activeIds = repository.database.alarmSessionDao().getActiveSessions().map { it.alarmId }.toSet()
+        return repository.getEnabledNormalAlarms()
+            .filter { it.nextTriggerTime > now && it.id != activeAlarmId && !activeIds.contains(it.id) }
+            .minByOrNull { it.nextTriggerTime }
+    }
+
     /**
      * Start observing the next alarm and update notification reactively.
      * Called once from Application.onCreate().
@@ -82,7 +109,7 @@ class NextAlarmNotifier @Inject constructor(
     fun startObserving() {
         observeJob?.cancel()
         observeJob = scope.launch {
-            repository.observeNextAlarm()
+            observeNextNormalAlarm()
                 .combine(
                     preferencesManager.settings
                         .map {
@@ -97,7 +124,8 @@ class NextAlarmNotifier @Inject constructor(
                     alarm to settings
                 }
                 .collectLatest { (alarm, settings) ->
-                    val isSessionActive = alarm != null && alarm.id == settings.activeAlarmId
+                    val activeSessionIds = repository.database.alarmSessionDao().getActiveSessions().map { it.alarmId }.toSet()
+                    val isSessionActive = alarm != null && (alarm.id == settings.activeAlarmId || activeSessionIds.contains(alarm.id))
                     if (alarm != null && alarm.nextTriggerTime > System.currentTimeMillis() && !isSessionActive) {
                         refreshNotificationUntilInvalid(alarm, settings)
                     } else {
@@ -122,9 +150,9 @@ class NextAlarmNotifier @Inject constructor(
         var alarm = initialAlarm
         while (true) {
             val now = System.currentTimeMillis()
-            if (!alarm.isEnabled || alarm.nextTriggerTime <= now || alarm.id == settings.activeAlarmId) {
-                val nextAlarm = repository.getNextAlarm()
-                if (nextAlarm != null && nextAlarm.nextTriggerTime > now && nextAlarm.id != settings.activeAlarmId) {
+            if (!alarm.isEnabled || !alarm.isNormalAlarm || alarm.nextTriggerTime <= now || alarm.id == settings.activeAlarmId) {
+                val nextAlarm = getNextNormalAlarm(now, settings.activeAlarmId)
+                if (nextAlarm != null) {
                     alarm = nextAlarm
                     continue
                 } else {
@@ -135,14 +163,16 @@ class NextAlarmNotifier @Inject constructor(
 
             showNotification(alarm, settings)
             delay(NextAlarmNotificationTiming.millisUntilNextRefresh(now, alarm.nextTriggerTime))
-            alarm = repository.getById(alarm.id) ?: repository.getNextAlarm() ?: run {
-                dismiss()
-                return
-            }
+            val nowAfterDelay = System.currentTimeMillis()
+            alarm = repository.getById(alarm.id)?.takeIf { it.isNormalAlarm && it.isEnabled && it.id != settings.activeAlarmId && it.nextTriggerTime > nowAfterDelay }
+                ?: getNextNormalAlarm(nowAfterDelay, settings.activeAlarmId) ?: run {
+                    dismiss()
+                    return
+                }
         }
     }
 
-    private fun showNotification(alarm: Alarm, settings: NextAlarmNotificationSettings) {
+    private suspend fun showNotification(alarm: Alarm, settings: NextAlarmNotificationSettings) {
         val intent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP
         }
@@ -151,23 +181,50 @@ class NextAlarmNotifier @Inject constructor(
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        // v1.2.0: Skip next occurrence action — routes through SkipNextReceiver so it
-        // does NOT trigger the post-fire flow (TTS, morning briefing, wake confirmation).
-        val skipIntent = Intent(context, com.sysadmindoc.alarmclock.receiver.SkipNextReceiver::class.java).apply {
-            data = android.net.Uri.parse("acx://skip_alarm/${alarm.id}/${alarm.nextTriggerTime}")
-            putExtra(com.sysadmindoc.alarmclock.domain.AlarmScheduler.EXTRA_ALARM_ID, alarm.id)
-            putExtra(com.sysadmindoc.alarmclock.domain.AlarmScheduler.EXTRA_SCHEDULED_AT, alarm.nextTriggerTime)
-        }
-        val requestCode = (alarm.id xor alarm.nextTriggerTime).toInt() and 0x7FFFFFFF
-        val skipPi = PendingIntent.getBroadcast(
-            context, requestCode, skipIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
+        val isEligibleForSkip = alarm.isNormalAlarm &&
+            alarm.repeatDays.isNotEmpty() &&
+            alarm.scheduleKind != Alarm.SCHEDULE_KIND_ONE_TIME &&
+            alarm.isRecurringSchedule
 
-        val showsSkip = NextAlarmNotificationTiming.showsSkipAction(
+        val baseTriggerTime = runCatching {
+            repository.database.scheduleExceptionDao()
+                .getExceptionsForAlarmGeneration(alarm.id, alarm.generation)
+                .firstOrNull { it.overrideTriggerTime == alarm.nextTriggerTime }
+                ?.baseTriggerTime
+        }.getOrNull() ?: alarm.nextTriggerTime
+
+        val isUnhandedOff = runCatching {
+            val issued = repository.database.issuedOccurrenceDao()
+                .getOccurrencesByAlarmAndScheduledAt(alarm.id, alarm.nextTriggerTime)
+            issued.none { it.status == IssuedOccurrence.STATUS_ADMITTED || it.activatedAt != null }
+        }.getOrDefault(false)
+
+        val showsSkip = isEligibleForSkip && isUnhandedOff && NextAlarmNotificationTiming.showsSkipAction(
             earlyDismissMinutes = alarm.earlyDismissMinutes,
             nowMillis = System.currentTimeMillis(),
             triggerTimeMillis = alarm.nextTriggerTime
+        )
+
+        val restoreEpoch = runCatching {
+            repository.database.scheduleAuthorityDao().getAuthorityByAlarmId(alarm.id)?.restoreEpoch
+                ?: repository.database.scheduleAuthorityDao().getMetaById(1)?.restoreEpoch
+        }.getOrNull() ?: 0L
+
+        // Skip next occurrence action — routes through SkipNextReceiver
+        // F64: Bind full occurrence identity (base occurrence, generation, revision, restore epoch) to PI data and extras
+        val skipIntent = Intent(context, SkipNextReceiver::class.java).apply {
+            data = android.net.Uri.parse("acx://skip_alarm/${alarm.id}/$baseTriggerTime?gen=${alarm.generation}&rev=${alarm.revision}&epoch=$restoreEpoch")
+            putExtra(com.sysadmindoc.alarmclock.domain.AlarmScheduler.EXTRA_ALARM_ID, alarm.id)
+            putExtra(com.sysadmindoc.alarmclock.domain.AlarmScheduler.EXTRA_SCHEDULED_AT, alarm.nextTriggerTime)
+            putExtra(SkipNextReceiver.EXTRA_BASE_TRIGGER_TIME, baseTriggerTime)
+            putExtra(SkipNextReceiver.EXTRA_GENERATION, alarm.generation)
+            putExtra(SkipNextReceiver.EXTRA_REVISION, alarm.revision)
+            putExtra(SkipNextReceiver.EXTRA_RESTORE_EPOCH, restoreEpoch)
+        }
+        val requestCode = (java.util.Objects.hash(alarm.id, baseTriggerTime, alarm.generation, alarm.revision, restoreEpoch) and 0x7FFFFFFF)
+        val skipPi = PendingIntent.getBroadcast(
+            context, requestCode, skipIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
         // Format time
@@ -216,6 +273,15 @@ class NextAlarmNotifier @Inject constructor(
         pendingIntent: PendingIntent,
         skipPi: PendingIntent?
     ): Notification {
+        val publicNotification = NotificationCompat.Builder(context, CHANNEL_PERSISTENT)
+            .setSmallIcon(R.drawable.ic_alarm)
+            .setContentTitle(AlarmPublicText.GENERIC_ALARM_LABEL)
+            .setContentText(AlarmPublicText.GENERIC_ALARM_LABEL)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .build()
+
         return NotificationCompat.Builder(context, CHANNEL_PERSISTENT)
             .setSmallIcon(R.drawable.ic_alarm)
             .setContentTitle(context.getString(R.string.notif_next_alarm_title, timeStr))
@@ -227,7 +293,8 @@ class NextAlarmNotifier @Inject constructor(
             .setShowWhen(false)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setCategory(NotificationCompat.CATEGORY_STATUS)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicNotification)
             .setContentIntent(pendingIntent)
             .apply {
                 if (skipPi != null) {
@@ -263,6 +330,14 @@ class NextAlarmNotifier @Inject constructor(
             )
             .setProgressTrackerIcon(Icon.createWithResource(context, R.drawable.ic_alarm))
 
+        val publicNotification = Notification.Builder(context, CHANNEL_PERSISTENT)
+            .setSmallIcon(R.drawable.ic_alarm)
+            .setContentTitle(AlarmPublicText.GENERIC_ALARM_LABEL)
+            .setContentText(AlarmPublicText.GENERIC_ALARM_LABEL)
+            .setCategory(Notification.CATEGORY_STATUS)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .build()
+
         val notification = Notification.Builder(context, CHANNEL_PERSISTENT)
             .setSmallIcon(R.drawable.ic_alarm)
             .setContentTitle(context.getString(R.string.notif_next_alarm_title, timeStr))
@@ -276,7 +351,8 @@ class NextAlarmNotifier @Inject constructor(
             .setUsesChronometer(true)
             .setChronometerCountDown(true)
             .setCategory(Notification.CATEGORY_STATUS)
-            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicNotification)
             .setContentIntent(pendingIntent)
             .setStyle(progressStyle)
             .apply {

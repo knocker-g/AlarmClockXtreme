@@ -15,60 +15,27 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.Backspace
-import androidx.compose.material.icons.automirrored.filled.VolumeOff
-import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.liveRegion
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import androidx.core.content.ContextCompat
-import androidx.hilt.navigation.compose.hiltViewModel
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.sysadmindoc.alarmclock.BuildConfig
 import com.sysadmindoc.alarmclock.R
-import com.sysadmindoc.alarmclock.data.model.Alarm
-import com.sysadmindoc.alarmclock.data.model.ShiftPattern
-import com.sysadmindoc.alarmclock.domain.LocationDismissPolicy
 import com.sysadmindoc.alarmclock.domain.NextAlarmCalculator
-import com.sysadmindoc.alarmclock.ui.components.AppFilterChip
+import com.sysadmindoc.alarmclock.ui.components.AppInputShape
 import com.sysadmindoc.alarmclock.ui.components.AppSectionTitle
 import com.sysadmindoc.alarmclock.ui.components.AppStatusChip
 import com.sysadmindoc.alarmclock.ui.components.AppSurfaceCard
-import com.sysadmindoc.alarmclock.ui.components.AppInputShape
+import com.sysadmindoc.alarmclock.ui.components.WheelTimePicker
 import com.sysadmindoc.alarmclock.ui.components.appOutlinedTextFieldColors
-import com.sysadmindoc.alarmclock.ui.components.appSwitchColors
-import com.sysadmindoc.alarmclock.ui.ringtone.RingtonePickerSheet
 import com.sysadmindoc.alarmclock.ui.theme.*
 import com.sysadmindoc.alarmclock.util.AlarmTimeFormatter
 import com.sysadmindoc.alarmclock.util.LocationHelper
@@ -84,7 +51,6 @@ internal fun LazyListScope.alarmEditOverviewSections(
     editorPage: AlarmEditorPage,
     state: AlarmEditUiState,
     viewModel: AlarmEditViewModel,
-    onEditTime: () -> Unit,
     onSelectPage: (AlarmEditorPage) -> Unit
 ) {
     if (editorPage == AlarmEditorPage.OVERVIEW) {
@@ -108,37 +74,22 @@ internal fun LazyListScope.alarmEditOverviewSections(
             color = MaterialTheme.colorScheme.primary
         )
 
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable(role = Role.Button, onClick = onEditTime)
-                .padding(vertical = 8.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            if (state.is24HourFormat) {
-                Text(
-                    text = AlarmTimeFormatter.format(state.hour, state.minute, is24Hour = true),
-                    style = ClockTimeLarge,
-                    color = TextPrimary
-                )
-            } else {
-                Row(verticalAlignment = Alignment.Bottom) {
-                    val hour12 = if (state.hour % 12 == 0) 12 else state.hour % 12
-                    val locale = LocalConfiguration.current.locales[0]
-                    val amPm = java.time.LocalTime.of(state.hour, state.minute)
-                        .format(java.time.format.DateTimeFormatter.ofPattern("a"))
-                    Text(
-                        text = String.format(locale, "%d:%02d", hour12, state.minute),
-                        style = ClockTimeLarge,
-                        color = TextPrimary
-                    )
-                    Text(
-                        text = " $amPm",
-                        fontSize = 24.sp,
-                        color = TextSecondary,
-                        modifier = Modifier.padding(bottom = 12.dp)
-                    )
-                }
+        if (state.isLoaded) {
+            WheelTimePicker(
+                initialHour = state.hour,
+                initialMinute = state.minute,
+                is24Hour = state.is24HourFormat,
+                onTimeChange = viewModel::updateTime,
+                modifier = Modifier.padding(vertical = 8.dp)
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(176.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                CircularProgressIndicator(modifier = Modifier.size(28.dp))
             }
         }
 
