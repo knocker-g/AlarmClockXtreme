@@ -1330,7 +1330,11 @@ object DirectBootAlarmCache {
         val launch = DirectBootAlarmActivity.intent(
             context = context,
             alarmId = snapshot.alarmId,
-            timeLabel = snapshot.timeLabel
+            timeLabel = snapshot.timeLabel,
+            generation = 0,
+            instanceToken = "",
+            restoreEpoch = 0L,
+            triggerTime = snapshot.triggerTime
         )
         return PendingIntent.getActivity(
             context,
