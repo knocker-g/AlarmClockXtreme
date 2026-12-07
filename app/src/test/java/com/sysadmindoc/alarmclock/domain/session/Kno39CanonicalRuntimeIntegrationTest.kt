@@ -16,6 +16,7 @@ import com.sysadmindoc.alarmclock.MainActivity
 import com.sysadmindoc.alarmclock.data.local.AlarmDatabase
 import com.sysadmindoc.alarmclock.data.local.DurableOperationIntentDao
 import com.sysadmindoc.alarmclock.data.local.IssuedOccurrenceDao
+import com.sysadmindoc.alarmclock.data.local.entity.AlarmEvent
 import com.sysadmindoc.alarmclock.data.local.entity.AlarmSessionEntity
 import com.sysadmindoc.alarmclock.data.local.entity.DurableOperationIntent
 import com.sysadmindoc.alarmclock.data.local.entity.IssuedOccurrence
@@ -2549,6 +2550,280 @@ class Kno39CanonicalRuntimeIntegrationTest {
             assertEquals(AlarmSessionState.FIRING.name, sessionRepository.getSessionById(sessionA.sessionId)!!.sessionState)
         } finally {
             controller.destroy()
+        }
+    }
+
+    @Test
+    fun canonicalHistory_normalDismiss_snoozeRefireDismiss_andMultiSnoozeAnchorAtCanonicalBaseTriggerMs() = runBlocking {
+        // 1. Normal dismissal (START -> DISMISS) anchors DISMISSED at canonicalBaseTriggerMs
+        var nowWall = baseWallMs
+        var nowElapsed = baseElapsedMs
+        val alarmNormal = saveTestAlarm(39_301L, nextTriggerTime = nowWall)
+        val fireNormal = AlarmFireDismissContract.fireId(alarmNormal.id, nowWall)
+        val (ctrlNormal, svcNormal) = buildService(clockProvider = { Triple(nowWall, nowElapsed, baseBootCount) })
+        try {
+            val lStart = CompletableDeferred<Unit>()
+            svcNormal.testStartAlarmCompletionLatch = lStart
+            svcNormal.onStartCommand(
+                AlarmFireDismissContract.startServiceIntent(context, alarmNormal.id, nowWall, fireNormal, expectedGeneration = 1),
+                0,
+                1
+            )
+            awaitLatch(lStart)
+
+            val sessionNormal = sessionRepository.getActiveSessionsForAlarm(alarmNormal.id).single()
+            val envNormal = AlarmFireDismissContract.CanonicalEnvelope.fromSession(
+                sessionNormal,
+                activeBridge.currentOwnerLeaseOrNull()
+            )
+            nowWall += 1_000L
+            nowElapsed += 1_000L
+            val lDismiss = CompletableDeferred<Unit>()
+            svcNormal.testOnDismissActionCompletionLatch = lDismiss
+            svcNormal.onStartCommand(
+                AlarmFireDismissContract.dismissServiceIntent(
+                    context = context,
+                    alarmId = alarmNormal.id,
+                    scheduledAt = sessionNormal.canonicalBaseTriggerMs,
+                    fireId = fireNormal,
+                    canonicalEnvelope = envNormal
+                ),
+                0,
+                2
+            )
+            awaitLatch(lDismiss)
+
+            val eventDao = db.alarmEventDao()
+            assertEquals(1, eventDao.countDismissedByOccurrence(alarmNormal.id, sessionNormal.canonicalBaseTriggerMs))
+            assertEquals(0, eventDao.missedCountForAlarm(alarmNormal.id, 0L))
+            val dismissedRow = eventDao.getRecent(10).single { it.alarmId == alarmNormal.id && it.action == AlarmEvent.ACTION_DISMISSED }
+            assertEquals(sessionNormal.canonicalBaseTriggerMs, dismissedRow.scheduledTime)
+            assertEquals(baseWallMs, dismissedRow.firedAt)
+            assertEquals(baseWallMs + 1_000L, dismissedRow.actionAt)
+        } finally {
+            ctrlNormal.destroy()
+        }
+
+        // 2. Snooze + OS Refire + Dismissal anchors DISMISSED at canonicalBaseTriggerMs (0 at refire time)
+        clearAllCanonicalTables()
+        val tSnoozeBase = baseWallMs + 10_000L
+        nowWall = tSnoozeBase
+        nowElapsed = baseElapsedMs + 10_000L
+        val alarmSnooze = saveTestAlarm(39_302L, nextTriggerTime = tSnoozeBase, snoozeDurationMinutes = 5, maxSnoozeCount = 3)
+        val fireSnoozeBase = AlarmFireDismissContract.fireId(alarmSnooze.id, tSnoozeBase)
+        val (ctrlSnooze, svcSnooze) = buildService(clockProvider = { Triple(nowWall, nowElapsed, baseBootCount) })
+        try {
+            val lStart = CompletableDeferred<Unit>()
+            svcSnooze.testStartAlarmCompletionLatch = lStart
+            svcSnooze.onStartCommand(
+                AlarmFireDismissContract.startServiceIntent(context, alarmSnooze.id, tSnoozeBase, fireSnoozeBase, expectedGeneration = 1),
+                0,
+                1
+            )
+            awaitLatch(lStart)
+            val s1 = sessionRepository.getActiveSessionsForAlarm(alarmSnooze.id).single()
+            val env1 = AlarmFireDismissContract.CanonicalEnvelope.fromSession(s1, activeBridge.currentOwnerLeaseOrNull())
+
+            nowWall += 500L
+            nowElapsed += 500L
+            val lSnooze = CompletableDeferred<Unit>()
+            svcSnooze.testOnSnoozeActionCompletionLatch = lSnooze
+            svcSnooze.onStartCommand(
+                AlarmFireDismissContract.snoozeServiceIntent(
+                    context = context,
+                    alarmId = alarmSnooze.id,
+                    scheduledAt = tSnoozeBase,
+                    fireId = fireSnoozeBase,
+                    canonicalEnvelope = env1
+                ),
+                0,
+                2
+            )
+            awaitLatch(lSnooze)
+
+            val snoozed = sessionRepository.getSessionById(s1.sessionId)!!
+            val refireAt = snoozed.refireEpochMs
+            val snoozeIssueToken = issuedOccurrenceDao
+                .getOccurrencesByAlarmAndScheduledAt(alarmSnooze.id, refireAt)
+                .firstOrNull { it.status == IssuedOccurrence.STATUS_ISSUED }
+                ?.issueToken
+            assertNotNull(snoozeIssueToken)
+
+            nowWall = refireAt
+            nowElapsed += 5 * 60_000L
+            val refireFireId = AlarmFireDismissContract.fireId(alarmSnooze.id, refireAt)
+            val lRefire = CompletableDeferred<Unit>()
+            svcSnooze.testStartAlarmCompletionLatch = lRefire
+            svcSnooze.onStartCommand(
+                AlarmFireDismissContract.startServiceIntent(
+                    context = context,
+                    alarmId = alarmSnooze.id,
+                    scheduledAt = refireAt,
+                    fireId = refireFireId,
+                    expectedGeneration = 1
+                ).apply { putExtra(AlarmScheduler.EXTRA_ISSUE_TOKEN, snoozeIssueToken) },
+                0,
+                3
+            )
+            awaitLatch(lRefire)
+
+            val refired = sessionRepository.getSessionById(s1.sessionId)!!
+            val envRefired = AlarmFireDismissContract.CanonicalEnvelope.fromSession(refired, activeBridge.currentOwnerLeaseOrNull())
+            nowWall = refireAt + 2_000L
+            nowElapsed += 2_000L
+            val lDismiss = CompletableDeferred<Unit>()
+            svcSnooze.testOnDismissActionCompletionLatch = lDismiss
+            svcSnooze.onStartCommand(
+                AlarmFireDismissContract.dismissServiceIntent(
+                    context = context,
+                    alarmId = alarmSnooze.id,
+                    scheduledAt = refireAt,
+                    fireId = refireFireId,
+                    canonicalEnvelope = envRefired
+                ),
+                0,
+                4
+            )
+            awaitLatch(lDismiss)
+
+            val eventDao = db.alarmEventDao()
+            withTimeout(5_000L) {
+                while (eventDao.getRecent(20).count { it.alarmId == alarmSnooze.id } < 2) {
+                    ShadowLooper.idleMainLooper()
+                    delay(15L)
+                }
+            }
+            assertEquals(1, eventDao.countDismissedByOccurrence(alarmSnooze.id, tSnoozeBase))
+            assertEquals(0, eventDao.countDismissedByOccurrence(alarmSnooze.id, refireAt))
+            assertEquals(0, eventDao.missedCountForAlarm(alarmSnooze.id, 0L))
+
+            val events = eventDao.getRecent(20).filter { it.alarmId == alarmSnooze.id }
+            val snoozeRow = events.single { it.action == AlarmEvent.ACTION_SNOOZED }
+            val dismissRow = events.single { it.action == AlarmEvent.ACTION_DISMISSED }
+            assertEquals(tSnoozeBase, snoozeRow.scheduledTime)
+            assertEquals(tSnoozeBase, dismissRow.scheduledTime)
+            assertEquals(tSnoozeBase, dismissRow.firedAt)
+            assertEquals(refireAt + 2_000L, dismissRow.actionAt)
+        } finally {
+            ctrlSnooze.destroy()
+        }
+
+        // 3. Multi-snooze (SNOOZE1 -> REFIRE1 -> SNOOZE2 -> REFIRE2 -> DISMISS) anchors all rows at canonicalBaseTriggerMs
+        clearAllCanonicalTables()
+        val tMultiBase = baseWallMs + 20_000L
+        nowWall = tMultiBase
+        nowElapsed = baseElapsedMs + 20_000L
+        val alarmMulti = saveTestAlarm(39_303L, nextTriggerTime = tMultiBase, snoozeDurationMinutes = 5, maxSnoozeCount = 3)
+        val fireMultiBase = AlarmFireDismissContract.fireId(alarmMulti.id, tMultiBase)
+        val (ctrlMulti, svcMulti) = buildService(clockProvider = { Triple(nowWall, nowElapsed, baseBootCount) })
+        try {
+            val lStart = CompletableDeferred<Unit>()
+            svcMulti.testStartAlarmCompletionLatch = lStart
+            svcMulti.onStartCommand(
+                AlarmFireDismissContract.startServiceIntent(context, alarmMulti.id, tMultiBase, fireMultiBase, expectedGeneration = 1),
+                0,
+                1
+            )
+            awaitLatch(lStart)
+            val s0 = sessionRepository.getActiveSessionsForAlarm(alarmMulti.id).single()
+            val env0 = AlarmFireDismissContract.CanonicalEnvelope.fromSession(s0, activeBridge.currentOwnerLeaseOrNull())
+
+            // Snooze 1
+            nowWall += 500L
+            nowElapsed += 500L
+            val lSnooze1 = CompletableDeferred<Unit>()
+            svcMulti.testOnSnoozeActionCompletionLatch = lSnooze1
+            svcMulti.onStartCommand(
+                AlarmFireDismissContract.snoozeServiceIntent(context, alarmMulti.id, tMultiBase, fireMultiBase, canonicalEnvelope = env0),
+                0,
+                2
+            )
+            awaitLatch(lSnooze1)
+            val snoozed1 = sessionRepository.getSessionById(s0.sessionId)!!
+            val refire1 = snoozed1.refireEpochMs
+            val token1 = issuedOccurrenceDao.getOccurrencesByAlarmAndScheduledAt(alarmMulti.id, refire1)
+                .first { it.status == IssuedOccurrence.STATUS_ISSUED }.issueToken
+
+            // Refire 1
+            nowWall = refire1
+            nowElapsed += 5 * 60_000L
+            val fireRefire1 = AlarmFireDismissContract.fireId(alarmMulti.id, refire1)
+            val lRefire1 = CompletableDeferred<Unit>()
+            svcMulti.testStartAlarmCompletionLatch = lRefire1
+            svcMulti.onStartCommand(
+                AlarmFireDismissContract.startServiceIntent(context, alarmMulti.id, refire1, fireRefire1, expectedGeneration = 1)
+                    .apply { putExtra(AlarmScheduler.EXTRA_ISSUE_TOKEN, token1) },
+                0,
+                3
+            )
+            awaitLatch(lRefire1)
+            val firing1 = sessionRepository.getSessionById(s0.sessionId)!!
+            val env1 = AlarmFireDismissContract.CanonicalEnvelope.fromSession(firing1, activeBridge.currentOwnerLeaseOrNull())
+
+            // Snooze 2
+            nowWall += 500L
+            nowElapsed += 500L
+            val lSnooze2 = CompletableDeferred<Unit>()
+            svcMulti.testOnSnoozeActionCompletionLatch = lSnooze2
+            svcMulti.onStartCommand(
+                AlarmFireDismissContract.snoozeServiceIntent(context, alarmMulti.id, refire1, fireRefire1, canonicalEnvelope = env1),
+                0,
+                4
+            )
+            awaitLatch(lSnooze2)
+            val snoozed2 = sessionRepository.getSessionById(s0.sessionId)!!
+            val refire2 = snoozed2.refireEpochMs
+            val token2 = issuedOccurrenceDao.getOccurrencesByAlarmAndScheduledAt(alarmMulti.id, refire2)
+                .first { it.status == IssuedOccurrence.STATUS_ISSUED }.issueToken
+
+            // Refire 2
+            nowWall = refire2
+            nowElapsed += 5 * 60_000L
+            val fireRefire2 = AlarmFireDismissContract.fireId(alarmMulti.id, refire2)
+            val lRefire2 = CompletableDeferred<Unit>()
+            svcMulti.testStartAlarmCompletionLatch = lRefire2
+            svcMulti.onStartCommand(
+                AlarmFireDismissContract.startServiceIntent(context, alarmMulti.id, refire2, fireRefire2, expectedGeneration = 1)
+                    .apply { putExtra(AlarmScheduler.EXTRA_ISSUE_TOKEN, token2) },
+                0,
+                5
+            )
+            awaitLatch(lRefire2)
+            val firing2 = sessionRepository.getSessionById(s0.sessionId)!!
+            val env2 = AlarmFireDismissContract.CanonicalEnvelope.fromSession(firing2, activeBridge.currentOwnerLeaseOrNull())
+
+            // Dismiss
+            nowWall = refire2 + 1_500L
+            nowElapsed += 1_500L
+            val lDismiss = CompletableDeferred<Unit>()
+            svcMulti.testOnDismissActionCompletionLatch = lDismiss
+            svcMulti.onStartCommand(
+                AlarmFireDismissContract.dismissServiceIntent(context, alarmMulti.id, refire2, fireRefire2, canonicalEnvelope = env2),
+                0,
+                6
+            )
+            awaitLatch(lDismiss)
+
+            val eventDao = db.alarmEventDao()
+            withTimeout(5_000L) {
+                while (eventDao.getRecent(20).count { it.alarmId == alarmMulti.id } < 3) {
+                    ShadowLooper.idleMainLooper()
+                    delay(15L)
+                }
+            }
+            assertEquals(1, eventDao.countDismissedByOccurrence(alarmMulti.id, tMultiBase))
+            assertEquals(0, eventDao.countDismissedByOccurrence(alarmMulti.id, refire1))
+            assertEquals(0, eventDao.countDismissedByOccurrence(alarmMulti.id, refire2))
+            assertEquals(0, eventDao.missedCountForAlarm(alarmMulti.id, 0L))
+            val events = eventDao.getRecent(20).filter { it.alarmId == alarmMulti.id }
+            val snoozeRows = events.filter { it.action == AlarmEvent.ACTION_SNOOZED }
+            assertEquals(2, snoozeRows.size)
+            assertTrue(snoozeRows.all { it.scheduledTime == tMultiBase })
+            val dismissRow = events.single { it.action == AlarmEvent.ACTION_DISMISSED }
+            assertEquals(tMultiBase, dismissRow.scheduledTime)
+            assertEquals(tMultiBase, dismissRow.firedAt)
+        } finally {
+            ctrlMulti.destroy()
         }
     }
 }

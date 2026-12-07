@@ -542,48 +542,67 @@ class Kno43StopSwipeSnoozeTest {
         assertEquals(0, dispatched.size)
         assertEquals(AlarmSessionState.FIRING.name, sessionRepository.getSessionById(session.sessionId)!!.sessionState)
         assertFalse("Activity must remain running", act.isFinishing)
+        actCtrl.destroy()
 
-        // F62: Test hardware SNOOZE action suppression in canonical mode
-        val updatedAlarm = alarm.copy(hardwareButtonAction = "SNOOZE")
-        db.openHelper.writableDatabase.execSQL(
-            "UPDATE alarms SET hardwareButtonAction = 'SNOOZE' WHERE id = ?",
-            arrayOf<Any>(updatedAlarm.id)
-        )
-        alarmRepository.save(updatedAlarm)
-        val uiStateField = AlarmFiringViewModel::class.java.getDeclaredField("_uiState").apply { isAccessible = true }
-        @Suppress("UNCHECKED_CAST")
-        val flow = uiStateField.get(vm) as MutableStateFlow<com.sysadmindoc.alarmclock.ui.alarmfiring.FiringUiState>
-        flow.value = flow.value.copy(alarm = updatedAlarm)
+        // F62: Test hardware SNOOZE action suppression in canonical mode using an independent pre-admission session
+        val snoozeTriggerMs = baseWallMs + 10_000L
+        val alarmSnooze = saveTestAlarm(43_012L, label = "HW Snooze Alarm", hardwareButtonAction = "SNOOZE")
+        val (snoozeSession, snoozeEnvelope) = admitFiringSession(alarmSnooze, snoozeTriggerMs)
+        val snoozeFireId = AlarmFireDismissContract.fireId(alarmSnooze.id, snoozeTriggerMs)
+        val snoozeFiringIntent = Intent(context, AlarmFiringActivity::class.java).apply {
+            putExtra(AlarmScheduler.EXTRA_ALARM_ID, alarmSnooze.id)
+            putExtra(AlarmScheduler.EXTRA_SCHEDULED_AT, snoozeTriggerMs)
+            putExtra(AlarmScheduler.EXTRA_ALARM_FIRE_ID, snoozeFireId)
+            putExtra(AlarmService.EXTRA_ALARM_STATE, AlarmSessionState.FIRING.name)
+            snoozeEnvelope.writeTo(this)
+        }
+        val dispatchedSnooze = mutableListOf<Intent>()
+        val actCtrlSnooze = Robolectric.buildActivity(AlarmFiringActivity::class.java, snoozeFiringIntent)
+        val actSnooze = actCtrlSnooze.get()
+        actSnooze.testCanonicalBridgeProvider = { activeBridge }
+        actSnooze.testClockAndBootProvider = { Triple(snoozeTriggerMs, baseElapsedMs + 10_000L, baseBootCount) }
+        actSnooze.testStartForegroundServiceOverride = { intent -> dispatchedSnooze.add(intent) }
+        actCtrlSnooze.create().start().resume()
+        val vmSnooze = ViewModelProvider(actSnooze)[AlarmFiringViewModel::class.java]
+
+        withTimeout(5_000L) {
+            while (!vmSnooze.uiState.value.alarmLoaded || vmSnooze.uiState.value.leaseToken.isBlank()) {
+                ShadowLooper.idleMainLooper()
+                delay(10L)
+            }
+        }
         ShadowLooper.idleMainLooper()
 
         // Press volume up hardware key with SNOOZE action -> consumed, NO snooze
-        val consumedSnooze = act.onKeyDown(
+        val consumedSnooze = actSnooze.onKeyDown(
             KeyEvent.KEYCODE_VOLUME_UP,
             KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_VOLUME_UP)
         )
         ShadowLooper.idleMainLooper()
         assertTrue("Key event must be consumed", consumedSnooze)
-        assertFalse("Hardware button must NOT trigger snooze in canonical mode", vm.uiState.value.actionInFlight)
-        assertEquals(0, dispatched.size)
+        assertFalse("Hardware button must NOT trigger snooze in canonical mode", vmSnooze.uiState.value.actionInFlight)
+        assertEquals(0, dispatchedSnooze.size)
 
         // Press headset hook hardware key -> consumed, NO action
-        val consumedHeadset = act.onKeyDown(
+        val consumedHeadset = actSnooze.onKeyDown(
             KeyEvent.KEYCODE_HEADSETHOOK,
             KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_HEADSETHOOK)
         )
         ShadowLooper.idleMainLooper()
         assertTrue(consumedHeadset)
-        assertEquals(0, dispatched.size)
+        assertEquals(0, dispatchedSnooze.size)
 
         // Press media play/pause key -> consumed, NO action
-        val consumedMedia = act.onKeyDown(
+        val consumedMedia = actSnooze.onKeyDown(
             KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
             KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
         )
         ShadowLooper.idleMainLooper()
         assertTrue(consumedMedia)
-        assertEquals(0, dispatched.size)
-        actCtrl.destroy()
+        assertEquals(0, dispatchedSnooze.size)
+        assertEquals(AlarmSessionState.FIRING.name, sessionRepository.getSessionById(snoozeSession.sessionId)!!.sessionState)
+        assertFalse("Activity must remain running", actSnooze.isFinishing)
+        actCtrlSnooze.destroy()
     }
 
     @Test

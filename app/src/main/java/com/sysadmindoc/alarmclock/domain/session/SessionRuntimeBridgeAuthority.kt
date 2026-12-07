@@ -18,7 +18,7 @@ class SessionRuntimeBridgeAuthority private constructor(
     private val active: Boolean
 ) {
     @Inject
-    constructor() : this(active = false)
+    constructor() : this(active = true)
 
     fun isBridgeActive(): Boolean = active
 

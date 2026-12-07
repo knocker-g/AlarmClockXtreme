@@ -6,6 +6,7 @@ import com.squareup.moshi.Moshi
 import com.sysadmindoc.alarmclock.data.local.AlarmDao
 import com.sysadmindoc.alarmclock.data.local.AlarmDatabase
 import com.sysadmindoc.alarmclock.data.local.DurableOperationIntentDao
+import com.sysadmindoc.alarmclock.data.local.ForegroundCasUpdateStatus
 import com.sysadmindoc.alarmclock.data.local.IssuedOccurrenceDao
 import com.sysadmindoc.alarmclock.data.local.ReconcileForegroundSegmentResult
 import com.sysadmindoc.alarmclock.data.local.ScheduleAuthorityDao
@@ -20,6 +21,7 @@ import com.sysadmindoc.alarmclock.data.repository.AlarmSessionRepository
 import com.sysadmindoc.alarmclock.di.CanonicalSessionEntryPoint
 import dagger.hilt.android.EntryPointAccessors
 import dagger.hilt.internal.GeneratedComponentManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import javax.inject.Inject
@@ -264,14 +266,42 @@ class AlarmSessionRuntimeBridge(
     private val leasedSessionIds = HashSet<String>()
     private var ownerLeaseCounter: Long = 0L
 
+    private data class ActiveOwnerLeaseState(
+        val lease: ForegroundOwnerLease,
+        val serviceInstanceToken: String? = null
+    )
+
+    internal sealed class DestroyCompensationOutcome {
+        data object NotNeeded : DestroyCompensationOutcome()
+        data class Compensated(
+            val status: ForegroundCasUpdateStatus = ForegroundCasUpdateStatus.UPDATED
+        ) : DestroyCompensationOutcome()
+
+        data class SkippedNewerOwnerOrWatermark(
+            val reason: String,
+            val casStatus: ForegroundCasUpdateStatus? = null
+        ) : DestroyCompensationOutcome()
+
+        data class UnresolvedRunningSegment(
+            val reason: String,
+            val casStatus: ForegroundCasUpdateStatus? = null
+        ) : DestroyCompensationOutcome()
+    }
+
     @VisibleForTesting
     internal var testBeforeReconcileHook: (suspend () -> Unit)? = null
 
     @VisibleForTesting
     internal var testAfterReconcileBeforeLeaseHook: (suspend () -> Unit)? = null
 
-    @Volatile
-    private var currentOwnerLease: ForegroundOwnerLease? = null
+    @VisibleForTesting
+    internal var testBeforeReleaseOwnerLeaseCasHook: (() -> Unit)? = null
+
+    @VisibleForTesting
+    internal var testBeforeCompensationCasHook: (suspend () -> Unit)? = null
+
+    private val currentOwnerLeaseState =
+        java.util.concurrent.atomic.AtomicReference<ActiveOwnerLeaseState?>(null)
 
     fun isBridgeActive(): Boolean = authority.isBridgeActive()
 
@@ -283,21 +313,129 @@ class AlarmSessionRuntimeBridge(
 
     fun currentOwnerLeaseOrNull(): ForegroundOwnerLease? {
         if (!authority.isBridgeActive()) return null
-        return currentOwnerLease
+        return currentOwnerLeaseState.get()?.lease
     }
 
-    internal fun releaseOwnerLeaseOnServiceDestroy(expectedLease: ForegroundOwnerLease?) {
-        if (expectedLease == null) return
-        if (currentOwnerLease == expectedLease &&
-            expectedLease.bridgeInstanceToken == bridgeInstanceToken
-        ) {
-            currentOwnerLease = null
+    internal fun releaseOwnerLeaseOnServiceDestroy(
+        expectedLease: ForegroundOwnerLease?,
+        serviceInstanceToken: String? = null
+    ): Boolean {
+        if (expectedLease == null || expectedLease.bridgeInstanceToken != bridgeInstanceToken) {
+            return false
+        }
+        while (true) {
+            val current = currentOwnerLeaseState.get() ?: return false
+            if (current.lease != expectedLease) {
+                return false
+            }
+            if (serviceInstanceToken != null &&
+                current.serviceInstanceToken != null &&
+                current.serviceInstanceToken != serviceInstanceToken
+            ) {
+                return false
+            }
+            testBeforeReleaseOwnerLeaseCasHook?.invoke()
+            if (currentOwnerLeaseState.compareAndSet(current, null)) {
+                return true
+            }
+        }
+    }
+
+    internal suspend fun releaseOwnerLeaseAndPauseUnstartedForegroundOnDestroy(
+        expectedLease: ForegroundOwnerLease?,
+        serviceInstanceToken: String? = null,
+        nowWallClockMs: Long,
+        elapsedRealtimeMs: Long,
+        bootCount: Long
+    ): DestroyCompensationOutcome {
+        if (expectedLease == null || !authority.isBridgeActive()) {
+            return DestroyCompensationOutcome.NotNeeded
+        }
+        return bridgeMutex.withLock {
+            if (expectedLease.bridgeInstanceToken != bridgeInstanceToken) {
+                return@withLock DestroyCompensationOutcome.SkippedNewerOwnerOrWatermark(
+                    reason = "BRIDGE_INSTANCE_MISMATCH"
+                )
+            }
+            while (true) {
+                val current = currentOwnerLeaseState.get() ?: break
+                if (current.lease != expectedLease ||
+                    (serviceInstanceToken != null &&
+                        current.serviceInstanceToken != null &&
+                        current.serviceInstanceToken != serviceInstanceToken)
+                ) {
+                    return@withLock DestroyCompensationOutcome.SkippedNewerOwnerOrWatermark(
+                        reason = "OWNER_LEASE_SUPERSEDED"
+                    )
+                }
+                if (currentOwnerLeaseState.compareAndSet(current, null)) {
+                    break
+                }
+            }
+            if (nowWallClockMs <= 0L || elapsedRealtimeMs < 0L || bootCount <= 0L) {
+                return@withLock DestroyCompensationOutcome.UnresolvedRunningSegment(
+                    reason = "UNKNOWN_CLOCK_OR_BOOT"
+                )
+            }
+            val postWatermark = repository.getObservedSequenceWatermark()
+            if (postWatermark != expectedLease.observedSequenceWatermark) {
+                return@withLock DestroyCompensationOutcome.SkippedNewerOwnerOrWatermark(
+                    reason = "WATERMARK_MISMATCH"
+                )
+            }
+            val currentFg = repository.getNonCompletedSessionsDesc().firstOrNull()
+            if (currentFg == null) {
+                val existing = repository.getSessionById(expectedLease.sessionId)
+                return@withLock if (existing?.sessionState == AlarmSessionState.COMPLETED.name) {
+                    DestroyCompensationOutcome.SkippedNewerOwnerOrWatermark("TERMINAL_IMMUTABLE")
+                } else {
+                    DestroyCompensationOutcome.SkippedNewerOwnerOrWatermark("SESSION_NOT_FOUND")
+                }
+            }
+            if (currentFg.sessionId != expectedLease.sessionId) {
+                return@withLock DestroyCompensationOutcome.SkippedNewerOwnerOrWatermark(
+                    reason = "NON_FOREGROUND_OWNER_REJECTED"
+                )
+            }
+            if (currentFg.sessionVersion != expectedLease.sessionVersion ||
+                currentFg.creationSequence != expectedLease.creationSequence ||
+                currentFg.admissionKey != expectedLease.admissionKey ||
+                currentFg.generation != expectedLease.generation ||
+                currentFg.revision != expectedLease.revision
+            ) {
+                return@withLock DestroyCompensationOutcome.SkippedNewerOwnerOrWatermark(
+                    reason = "VERSION_OR_IDENTITY_ADVANCED"
+                )
+            }
+            if (currentFg.sessionState != AlarmSessionState.FIRING.name ||
+                currentFg.fgTimerState != "RUNNING"
+            ) {
+                return@withLock DestroyCompensationOutcome.NotNeeded
+            }
+            val segmentValid = currentFg.fgSegmentStartElapsedMs >= 0L &&
+                currentFg.fgSegmentBootCount == bootCount &&
+                elapsedRealtimeMs >= currentFg.fgSegmentStartElapsedMs
+            val targetAccumulated = if (segmentValid) {
+                currentFg.fgAccumulatedElapsedMs +
+                    (elapsedRealtimeMs - currentFg.fgSegmentStartElapsedMs).coerceAtLeast(0L)
+            } else {
+                currentFg.fgAccumulatedElapsedMs
+            }
+            val targetFgState = if (segmentValid) "PAUSED_BG" else "UNCERTAIN"
+            compensateUnstartedForegroundTimerLocked(
+                reconciledSession = currentFg,
+                targetFgTimerState = targetFgState,
+                targetAccumulatedElapsedMs = targetAccumulated,
+                nowWallClockMs = nowWallClockMs,
+                expectedWatermark = expectedLease.observedSequenceWatermark
+            )
         }
     }
 
     fun isOwnerLeaseCurrent(lease: ForegroundOwnerLease?): Boolean {
         if (!authority.isBridgeActive() || lease == null) return false
-        return lease.bridgeInstanceToken == bridgeInstanceToken && currentOwnerLease == lease
+        return lease.bridgeInstanceToken == bridgeInstanceToken &&
+            currentOwnerLeaseState.get()?.lease == lease
     }
 
     suspend fun observedSequenceWatermark(): Long = repository.getObservedSequenceWatermark()
@@ -310,26 +448,27 @@ class AlarmSessionRuntimeBridge(
     ): Boolean {
         if (!authority.isBridgeActive()) return false
         return bridgeMutex.withLock {
+            val currentState = currentOwnerLeaseState.get()
             if (expectedLease.bridgeInstanceToken != bridgeInstanceToken ||
-                currentOwnerLease != expectedLease ||
+                currentState?.lease != expectedLease ||
                 expectedLease.sessionId != expectedSessionId
             ) {
                 return@withLock false
             }
             val observedWatermark = repository.getObservedSequenceWatermark()
             if (observedWatermark != expectedLease.observedSequenceWatermark) {
-                currentOwnerLease = null
+                currentOwnerLeaseState.compareAndSet(currentState, null)
                 return@withLock false
             }
             val nonCompleted = repository.getNonCompletedSessionsDesc()
             if (nonCompleted.isEmpty()) {
-                currentOwnerLease = null
+                currentOwnerLeaseState.compareAndSet(currentState, null)
                 return@withLock false
             }
             val seenSequences = HashSet<Long>(nonCompleted.size)
             for (session in nonCompleted) {
                 if (validateNonCompletedSessionIntegrity(session, seenSequences) != null) {
-                    currentOwnerLease = null
+                    currentOwnerLeaseState.compareAndSet(currentState, null)
                     return@withLock false
                 }
             }
@@ -347,7 +486,7 @@ class AlarmSessionRuntimeBridge(
                 foreground.generation == expectedLease.generation &&
                 foreground.revision == expectedLease.revision
             if (!matches) {
-                currentOwnerLease = null
+                currentOwnerLeaseState.compareAndSet(currentState, null)
             }
             matches
         }
@@ -370,6 +509,36 @@ class AlarmSessionRuntimeBridge(
                 bootCount = bootCount,
                 externalOutputUnknownReason = externalOutputUnknownReason,
                 resumePausedChallenge = resumePausedChallenge
+            )
+        }
+    }
+
+    internal suspend fun electForegroundOwnerForService(
+        nowWallClockMs: Long,
+        elapsedRealtimeMs: Long,
+        bootCount: Long,
+        externalOutputUnknownReason: String? = null,
+        resumePausedChallenge: Boolean = false,
+        serviceInstanceToken: String,
+        isServiceAlive: () -> Boolean
+    ): LifoForegroundElectionResult {
+        if (!authority.isBridgeActive()) {
+            return LifoForegroundElectionResult.InactiveBridge
+        }
+        if (!isServiceAlive()) {
+            return LifoForegroundElectionResult.BlockedByUnknownOrQuarantine(
+                reason = "SERVICE_DESTROYED_BEFORE_ELECTION"
+            )
+        }
+        return bridgeMutex.withLock {
+            electForegroundOwnerLocked(
+                nowWallClockMs = nowWallClockMs,
+                elapsedRealtimeMs = elapsedRealtimeMs,
+                bootCount = bootCount,
+                externalOutputUnknownReason = externalOutputUnknownReason,
+                resumePausedChallenge = resumePausedChallenge,
+                serviceInstanceToken = serviceInstanceToken,
+                isServiceAlive = isServiceAlive
             )
         }
     }
@@ -544,7 +713,7 @@ class AlarmSessionRuntimeBridge(
             if (outcome is SessionTransitionOutcome.Success) {
                 // F29: Immediately invalidate any prior cached owner lease on admission
                 // BEFORE electForegroundOwner runs so old owner operations fail closed.
-                currentOwnerLease = null
+                currentOwnerLeaseState.set(null)
             }
 
             SessionBridgeOutcome.CanonicalResult(BridgeAction.ADMIT, outcome)
@@ -743,16 +912,17 @@ class AlarmSessionRuntimeBridge(
                     )
                 }
             }
+            val currentState = currentOwnerLeaseState.get()
             if (outcome is SessionTransitionOutcome.Success &&
-                currentOwnerLease?.sessionId == request.sessionId &&
+                currentState?.lease?.sessionId == request.sessionId &&
                 outcome.session.sessionState != AlarmSessionState.FIRING.name
             ) {
-                currentOwnerLease = null
+                currentOwnerLeaseState.compareAndSet(currentState, null)
             } else if (outcome is SessionTransitionOutcome.StaleEventRejected &&
                 outcome.reason in FOREGROUND_REJECTION_REASONS &&
-                currentOwnerLease?.sessionId == request.sessionId
+                currentState?.lease?.sessionId == request.sessionId
             ) {
-                currentOwnerLease = null
+                currentOwnerLeaseState.compareAndSet(currentState, null)
             }
             SessionBridgeOutcome.CanonicalResult(BridgeAction.SNOOZE, outcome)
         }
@@ -909,24 +1079,29 @@ class AlarmSessionRuntimeBridge(
                     null
                 }
             )
+            val currentState = currentOwnerLeaseState.get()
             if (outcome is SessionTransitionOutcome.Success &&
-                currentOwnerLease?.sessionId == request.sessionId &&
-                currentOwnerLease?.bridgeInstanceToken == bridgeInstanceToken
+                currentState?.lease?.sessionId == request.sessionId &&
+                currentState.lease.bridgeInstanceToken == bridgeInstanceToken
             ) {
                 if (outcome.session.sessionState == AlarmSessionState.FIRING.name) {
                     val refreshedWatermark = repository.getObservedSequenceWatermark()
-                    currentOwnerLease = currentOwnerLease?.copy(
+                    val updatedLease = currentState.lease.copy(
                         sessionVersion = outcome.session.sessionVersion,
                         observedSequenceWatermark = refreshedWatermark
                     )
+                    currentOwnerLeaseState.compareAndSet(
+                        currentState,
+                        currentState.copy(lease = updatedLease)
+                    )
                 } else {
-                    currentOwnerLease = null
+                    currentOwnerLeaseState.compareAndSet(currentState, null)
                 }
             } else if (outcome is SessionTransitionOutcome.StaleEventRejected &&
                 outcome.reason in FOREGROUND_REJECTION_REASONS &&
-                currentOwnerLease?.sessionId == request.sessionId
+                currentState?.lease?.sessionId == request.sessionId
             ) {
-                currentOwnerLease = null
+                currentOwnerLeaseState.compareAndSet(currentState, null)
             }
             SessionBridgeOutcome.CanonicalResult(action, outcome)
         }
@@ -961,8 +1136,9 @@ class AlarmSessionRuntimeBridge(
         if (outcome is SessionTransitionOutcome.Success &&
             outcome.session.sessionState == AlarmSessionState.FIRING.name
         ) {
-            if (currentOwnerLease?.sessionId == targetSession.sessionId) {
-                currentOwnerLease = null
+            val currentState = currentOwnerLeaseState.get()
+            if (currentState?.lease?.sessionId == targetSession.sessionId) {
+                currentOwnerLeaseState.compareAndSet(currentState, null)
             }
             if (incomingIssueToken != null && issuedOccurrenceDao != null) {
                 issuedOccurrenceDao.casUpdateOccurrenceStatus(
@@ -1113,16 +1289,23 @@ class AlarmSessionRuntimeBridge(
         elapsedRealtimeMs: Long,
         bootCount: Long,
         externalOutputUnknownReason: String?,
-        resumePausedChallenge: Boolean = false
+        resumePausedChallenge: Boolean = false,
+        serviceInstanceToken: String? = null,
+        isServiceAlive: (() -> Boolean)? = null
     ): LifoForegroundElectionResult {
+        if (isServiceAlive != null && !isServiceAlive()) {
+            return LifoForegroundElectionResult.BlockedByUnknownOrQuarantine(
+                reason = "SERVICE_DESTROYED_BEFORE_ELECTION"
+            )
+        }
         if (nowWallClockMs <= 0L || elapsedRealtimeMs < 0L || bootCount <= 0L) {
-            currentOwnerLease = null
+            currentOwnerLeaseState.set(null)
             return LifoForegroundElectionResult.BlockedByUnknownOrQuarantine(
                 reason = "UNKNOWN_CLOCK_OR_BOOT"
             )
         }
         if (!externalOutputUnknownReason.isNullOrBlank()) {
-            currentOwnerLease = null
+            currentOwnerLeaseState.set(null)
             return LifoForegroundElectionResult.BlockedByUnknownOrQuarantine(
                 reason = externalOutputUnknownReason
             )
@@ -1131,7 +1314,7 @@ class AlarmSessionRuntimeBridge(
         val preElectionWatermark = repository.getObservedSequenceWatermark()
         val nonCompleted = repository.getNonCompletedSessionsDesc()
         if (nonCompleted.isEmpty()) {
-            currentOwnerLease = null
+            currentOwnerLeaseState.set(null)
             return LifoForegroundElectionResult.NoForegroundOwner
         }
 
@@ -1139,7 +1322,7 @@ class AlarmSessionRuntimeBridge(
         for (session in nonCompleted) {
             val integrityFailure = validateNonCompletedSessionIntegrity(session, seenSequences)
             if (integrityFailure != null) {
-                currentOwnerLease = null
+                currentOwnerLeaseState.set(null)
                 return LifoForegroundElectionResult.BlockedByUnknownOrQuarantine(
                     reason = integrityFailure,
                     blockingSessionId = session.sessionId
@@ -1152,7 +1335,7 @@ class AlarmSessionRuntimeBridge(
 
         for (candidate in nonCompleted) {
             if (bootCount < candidate.bootCount) {
-                currentOwnerLease = null
+                currentOwnerLeaseState.set(null)
                 return LifoForegroundElectionResult.BlockedByUnknownOrQuarantine(
                     reason = "REBOOT_BOOT_COUNT_INVALID_OR_MISMATCHED",
                     blockingSessionId = candidate.sessionId
@@ -1168,7 +1351,7 @@ class AlarmSessionRuntimeBridge(
 
             when (classification) {
                 is PureSessionReconcileClassification.Quarantine -> {
-                    currentOwnerLease = null
+                    currentOwnerLeaseState.set(null)
                     return LifoForegroundElectionResult.BlockedByUnknownOrQuarantine(
                         reason = classification.reason,
                         blockingSessionId = candidate.sessionId
@@ -1177,7 +1360,7 @@ class AlarmSessionRuntimeBridge(
 
                 is PureSessionReconcileClassification.TerminalRequired -> {
                     if (classification.reason in UNKNOWN_OR_CLOCK_GLITCH_REASONS) {
-                        currentOwnerLease = null
+                        currentOwnerLeaseState.set(null)
                         return LifoForegroundElectionResult.BlockedByUnknownOrQuarantine(
                             reason = classification.reason,
                             blockingSessionId = candidate.sessionId
@@ -1196,7 +1379,7 @@ class AlarmSessionRuntimeBridge(
 
                 is PureSessionReconcileClassification.PolicyUnresolved,
                 is PureSessionReconcileClassification.CurrentEvaluatorExpiredProductConflict -> {
-                    currentOwnerLease = null
+                    currentOwnerLeaseState.set(null)
                     return LifoForegroundElectionResult.BlockedByUnknownOrQuarantine(
                         reason = "UNRESOLVED_CLASSIFICATION",
                         blockingSessionId = candidate.sessionId
@@ -1217,19 +1400,21 @@ class AlarmSessionRuntimeBridge(
             if (expireOutcome !is SessionTransitionOutcome.Success &&
                 expireOutcome !is SessionTransitionOutcome.TerminalImmutable
             ) {
-                currentOwnerLease = null
+                currentOwnerLeaseState.set(null)
                 return LifoForegroundElectionResult.BlockedByUnknownOrQuarantine(
                     reason = "EXPIRED_SESSION_TERMINATION_CONFLICT",
                     blockingSessionId = expired.sessionId
                 )
             }
-            if (currentOwnerLease?.sessionId == expired.sessionId) {
-                currentOwnerLease = null
+            val currentState = currentOwnerLeaseState.get()
+            if (currentState?.lease?.sessionId == expired.sessionId) {
+                currentOwnerLeaseState.compareAndSet(currentState, null)
             }
         }
 
         if (firstValidCandidate != null) {
-            val hasLiveOwnerLease = currentOwnerLease?.let { lease ->
+            val preReconcileCandidate = firstValidCandidate
+            val hasLiveOwnerLease = currentOwnerLeaseState.get()?.lease?.let { lease ->
                 lease.bridgeInstanceToken == bridgeInstanceToken &&
                     lease.sessionId == firstValidCandidate.sessionId &&
                     lease.sessionVersion == firstValidCandidate.sessionVersion &&
@@ -1240,6 +1425,12 @@ class AlarmSessionRuntimeBridge(
                 (firstValidCandidate.fgTimerState == "PAUSED_CHALLENGE" &&
                     (firstValidCandidate.sessionId !in leasedSessionIds || !hasLiveOwnerLease))
             testBeforeReconcileHook?.invoke()
+            if (isServiceAlive != null && !isServiceAlive()) {
+                return LifoForegroundElectionResult.BlockedByUnknownOrQuarantine(
+                    reason = "SERVICE_DESTROYED_BEFORE_RECONCILE",
+                    blockingSessionId = preReconcileCandidate.sessionId
+                )
+            }
             when (
                 val reconcileResult = repository.reconcileForegroundSegmentOnElection(
                     electedSessionId = firstValidCandidate.sessionId,
@@ -1260,7 +1451,7 @@ class AlarmSessionRuntimeBridge(
                     firstValidCandidate = reconcileResult.session
                 }
                 is ReconcileForegroundSegmentResult.Rejected -> {
-                    currentOwnerLease = null
+                    currentOwnerLeaseState.set(null)
                     return LifoForegroundElectionResult.BlockedByUnknownOrQuarantine(
                         reason = "STALE_ELECTION_${reconcileResult.reason}",
                         blockingSessionId = firstValidCandidate.sessionId
@@ -1268,9 +1459,28 @@ class AlarmSessionRuntimeBridge(
                 }
             }
             testAfterReconcileBeforeLeaseHook?.invoke()
+            if (isServiceAlive != null && !isServiceAlive()) {
+                val compOutcome = compensateDestroyedServiceAfterReconcileLocked(
+                    preReconcileCandidate = preReconcileCandidate,
+                    reconciledCandidate = firstValidCandidate,
+                    nowWallClockMs = nowWallClockMs,
+                    elapsedRealtimeMs = elapsedRealtimeMs,
+                    bootCount = bootCount,
+                    expectedWatermark = preElectionWatermark
+                )
+                val reason = if (compOutcome is DestroyCompensationOutcome.UnresolvedRunningSegment) {
+                    "SERVICE_DESTROYED_AFTER_RECONCILE_UNRESOLVED_COMPENSATION_${compOutcome.reason}"
+                } else {
+                    "SERVICE_DESTROYED_AFTER_RECONCILE_BEFORE_LEASE"
+                }
+                return LifoForegroundElectionResult.BlockedByUnknownOrQuarantine(
+                    reason = reason,
+                    blockingSessionId = firstValidCandidate.sessionId
+                )
+            }
             val postReconcileWatermark = repository.getObservedSequenceWatermark()
             if (postReconcileWatermark != preElectionWatermark) {
-                currentOwnerLease = null
+                currentOwnerLeaseState.set(null)
                 return LifoForegroundElectionResult.BlockedByUnknownOrQuarantine(
                     reason = "POST_RECONCILE_WATERMARK_ABA_DRIFT",
                     blockingSessionId = firstValidCandidate.sessionId
@@ -1286,15 +1496,39 @@ class AlarmSessionRuntimeBridge(
                 postReconcileFg.generation != firstValidCandidate.generation ||
                 postReconcileFg.revision != firstValidCandidate.revision
             ) {
-                currentOwnerLease = null
+                currentOwnerLeaseState.set(null)
                 return LifoForegroundElectionResult.BlockedByUnknownOrQuarantine(
                     reason = "POST_RECONCILE_FG_CHANGED",
                     blockingSessionId = firstValidCandidate.sessionId
                 )
             }
+            if (isServiceAlive != null && !isServiceAlive()) {
+                val compOutcome = compensateDestroyedServiceAfterReconcileLocked(
+                    preReconcileCandidate = preReconcileCandidate,
+                    reconciledCandidate = firstValidCandidate,
+                    nowWallClockMs = nowWallClockMs,
+                    elapsedRealtimeMs = elapsedRealtimeMs,
+                    bootCount = bootCount,
+                    expectedWatermark = preElectionWatermark
+                )
+                val reason = if (compOutcome is DestroyCompensationOutcome.UnresolvedRunningSegment) {
+                    "SERVICE_DESTROYED_BEFORE_LEASE_UNRESOLVED_COMPENSATION_${compOutcome.reason}"
+                } else {
+                    "SERVICE_DESTROYED_BEFORE_LEASE"
+                }
+                return LifoForegroundElectionResult.BlockedByUnknownOrQuarantine(
+                    reason = reason,
+                    blockingSessionId = firstValidCandidate.sessionId
+                )
+            }
             leasedSessionIds.add(firstValidCandidate.sessionId)
-            val existingLease = currentOwnerLease
+            val existingState = currentOwnerLeaseState.get()
+            val existingLease = existingState?.lease
+            val sameServiceInstance = serviceInstanceToken == null ||
+                existingState?.serviceInstanceToken == null ||
+                existingState.serviceInstanceToken == serviceInstanceToken
             val effectiveLease = if (existingLease != null &&
+                sameServiceInstance &&
                 existingLease.bridgeInstanceToken == bridgeInstanceToken &&
                 existingLease.sessionId == firstValidCandidate.sessionId &&
                 existingLease.sessionVersion == firstValidCandidate.sessionVersion &&
@@ -1304,7 +1538,50 @@ class AlarmSessionRuntimeBridge(
                 existingLease.revision == firstValidCandidate.revision &&
                 existingLease.observedSequenceWatermark == preElectionWatermark
             ) {
-                existingLease
+                if (serviceInstanceToken != null && existingState.serviceInstanceToken == null) {
+                    val upgradedState = existingState.copy(serviceInstanceToken = serviceInstanceToken)
+                    if (currentOwnerLeaseState.compareAndSet(existingState, upgradedState)) {
+                        existingLease
+                    } else {
+                        if (isServiceAlive != null && !isServiceAlive()) {
+                            val compOutcome = compensateDestroyedServiceAfterReconcileLocked(
+                                preReconcileCandidate = preReconcileCandidate,
+                                reconciledCandidate = firstValidCandidate,
+                                nowWallClockMs = nowWallClockMs,
+                                elapsedRealtimeMs = elapsedRealtimeMs,
+                                bootCount = bootCount,
+                                expectedWatermark = preElectionWatermark
+                            )
+                            val reason = if (compOutcome is DestroyCompensationOutcome.UnresolvedRunningSegment) {
+                                "SERVICE_DESTROYED_BEFORE_LEASE_UNRESOLVED_COMPENSATION_${compOutcome.reason}"
+                            } else {
+                                "SERVICE_DESTROYED_BEFORE_LEASE"
+                            }
+                            return LifoForegroundElectionResult.BlockedByUnknownOrQuarantine(
+                                reason = reason,
+                                blockingSessionId = firstValidCandidate.sessionId
+                            )
+                        }
+                        ownerLeaseCounter += 1L
+                        ForegroundOwnerLease(
+                            ownerEpoch = ownerLeaseCounter,
+                            sessionId = firstValidCandidate.sessionId,
+                            sessionVersion = firstValidCandidate.sessionVersion,
+                            creationSequence = firstValidCandidate.creationSequence,
+                            admissionKey = firstValidCandidate.admissionKey,
+                            generation = firstValidCandidate.generation,
+                            revision = firstValidCandidate.revision,
+                            bridgeInstanceToken = bridgeInstanceToken,
+                            observedSequenceWatermark = preElectionWatermark
+                        ).also {
+                            currentOwnerLeaseState.set(
+                                ActiveOwnerLeaseState(lease = it, serviceInstanceToken = serviceInstanceToken)
+                            )
+                        }
+                    }
+                } else {
+                    existingLease
+                }
             } else {
                 ownerLeaseCounter += 1L
                 ForegroundOwnerLease(
@@ -1317,7 +1594,11 @@ class AlarmSessionRuntimeBridge(
                     revision = firstValidCandidate.revision,
                     bridgeInstanceToken = bridgeInstanceToken,
                     observedSequenceWatermark = preElectionWatermark
-                ).also { currentOwnerLease = it }
+                ).also {
+                    currentOwnerLeaseState.set(
+                        ActiveOwnerLeaseState(lease = it, serviceInstanceToken = serviceInstanceToken)
+                    )
+                }
             }
             return LifoForegroundElectionResult.ForegroundOwner(
                 session = firstValidCandidate,
@@ -1327,8 +1608,205 @@ class AlarmSessionRuntimeBridge(
             )
         }
 
-        currentOwnerLease = null
+        currentOwnerLeaseState.set(null)
         return LifoForegroundElectionResult.NoForegroundOwner
+    }
+
+    private suspend fun compensateDestroyedServiceAfterReconcileLocked(
+        preReconcileCandidate: AlarmSessionEntity,
+        reconciledCandidate: AlarmSessionEntity,
+        nowWallClockMs: Long,
+        elapsedRealtimeMs: Long,
+        bootCount: Long,
+        expectedWatermark: Long
+    ): DestroyCompensationOutcome {
+        if (reconciledCandidate.sessionState != AlarmSessionState.FIRING.name ||
+            reconciledCandidate.fgTimerState != "RUNNING"
+        ) {
+            return DestroyCompensationOutcome.NotNeeded
+        }
+        val (targetFgTimerState, targetAccumulatedElapsedMs) = when (preReconcileCandidate.fgTimerState) {
+            "PAUSED_CHALLENGE" -> "PAUSED_CHALLENGE" to preReconcileCandidate.fgAccumulatedElapsedMs
+            "PAUSED_BG", "PAUSED_SNOOZED" -> "PAUSED_BG" to preReconcileCandidate.fgAccumulatedElapsedMs
+            else -> {
+                val segmentValid = reconciledCandidate.fgSegmentStartElapsedMs >= 0L &&
+                    reconciledCandidate.fgSegmentBootCount == bootCount &&
+                    elapsedRealtimeMs >= reconciledCandidate.fgSegmentStartElapsedMs
+                if (segmentValid) {
+                    val delta = (elapsedRealtimeMs - reconciledCandidate.fgSegmentStartElapsedMs).coerceAtLeast(0L)
+                    "PAUSED_BG" to (reconciledCandidate.fgAccumulatedElapsedMs + delta)
+                } else {
+                    "UNCERTAIN" to reconciledCandidate.fgAccumulatedElapsedMs
+                }
+            }
+        }
+        return compensateUnstartedForegroundTimerLocked(
+            reconciledSession = reconciledCandidate,
+            targetFgTimerState = targetFgTimerState,
+            targetAccumulatedElapsedMs = targetAccumulatedElapsedMs,
+            nowWallClockMs = nowWallClockMs,
+            expectedWatermark = expectedWatermark
+        )
+    }
+
+    private suspend fun compensateUnstartedForegroundTimerLocked(
+        reconciledSession: AlarmSessionEntity,
+        targetFgTimerState: String,
+        targetAccumulatedElapsedMs: Long,
+        nowWallClockMs: Long,
+        expectedWatermark: Long
+    ): DestroyCompensationOutcome {
+        if (reconciledSession.sessionState != AlarmSessionState.FIRING.name ||
+            reconciledSession.fgTimerState != "RUNNING"
+        ) {
+            return DestroyCompensationOutcome.NotNeeded
+        }
+        val postWatermark = repository.getObservedSequenceWatermark()
+        if (postWatermark != expectedWatermark) {
+            return DestroyCompensationOutcome.SkippedNewerOwnerOrWatermark("WATERMARK_MISMATCH")
+        }
+        val currentFg = repository.getNonCompletedSessionsDesc().firstOrNull()
+        if (currentFg == null) {
+            val latest = repository.getSessionById(reconciledSession.sessionId)
+            return if (latest?.sessionState == AlarmSessionState.COMPLETED.name) {
+                DestroyCompensationOutcome.SkippedNewerOwnerOrWatermark("TERMINAL_IMMUTABLE")
+            } else {
+                DestroyCompensationOutcome.SkippedNewerOwnerOrWatermark("SESSION_NOT_FOUND")
+            }
+        }
+        if (currentFg.sessionId != reconciledSession.sessionId) {
+            return DestroyCompensationOutcome.SkippedNewerOwnerOrWatermark("NON_FOREGROUND_OWNER_REJECTED")
+        }
+        if (currentFg.sessionState != reconciledSession.sessionState) {
+            return DestroyCompensationOutcome.SkippedNewerOwnerOrWatermark("STATE_ADVANCED")
+        }
+        if (currentFg.fgTimerState != "RUNNING") {
+            return DestroyCompensationOutcome.NotNeeded
+        }
+        if (currentFg.sessionVersion != reconciledSession.sessionVersion ||
+            currentFg.creationSequence != reconciledSession.creationSequence ||
+            currentFg.admissionKey != reconciledSession.admissionKey ||
+            currentFg.generation != reconciledSession.generation ||
+            currentFg.revision != reconciledSession.revision ||
+            currentFg.fgAccumulatedElapsedMs != reconciledSession.fgAccumulatedElapsedMs ||
+            currentFg.fgSegmentStartElapsedMs != reconciledSession.fgSegmentStartElapsedMs ||
+            currentFg.fgSegmentBootCount != reconciledSession.fgSegmentBootCount
+        ) {
+            return DestroyCompensationOutcome.SkippedNewerOwnerOrWatermark("SEGMENT_OR_VERSION_ADVANCED")
+        }
+        testBeforeCompensationCasHook?.invoke()
+        val status = try {
+            repository.casUpdateSessionStateIfForegroundOwner(
+                sessionId = reconciledSession.sessionId,
+                expectedVersion = reconciledSession.sessionVersion,
+                expectedState = reconciledSession.sessionState,
+                expectedAdmissionKey = reconciledSession.admissionKey,
+                expectedGeneration = reconciledSession.generation,
+                expectedRevision = reconciledSession.revision,
+                expectedFgTimerState = reconciledSession.fgTimerState,
+                expectedFgAccumulatedElapsedMs = reconciledSession.fgAccumulatedElapsedMs,
+                expectedFgSegmentStartElapsedMs = reconciledSession.fgSegmentStartElapsedMs,
+                expectedFgSegmentBootCount = reconciledSession.fgSegmentBootCount,
+                newState = reconciledSession.sessionState,
+                snoozeCount = reconciledSession.snoozeCount,
+                refireEpochMs = reconciledSession.refireEpochMs,
+                challengeUnlocked = reconciledSession.challengeUnlocked,
+                updatedAtEpochMs = nowWallClockMs,
+                completedAtEpochMs = reconciledSession.completedAtEpochMs,
+                terminalReason = reconciledSession.terminalReason,
+                fgAccumulatedElapsedMs = targetAccumulatedElapsedMs,
+                fgSegmentStartElapsedMs = -1L,
+                fgSegmentBootCount = -1L,
+                fgTimerState = targetFgTimerState,
+                wakeCheckDeadlineElapsedMs = reconciledSession.wakeCheckDeadlineElapsedMs,
+                wakeCheckDeadlineEpochMs = reconciledSession.wakeCheckDeadlineEpochMs,
+                wakeCheckBootCount = reconciledSession.wakeCheckBootCount,
+                expectedWatermark = expectedWatermark
+            )
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            return DestroyCompensationOutcome.UnresolvedRunningSegment(
+                reason = "DB_EXCEPTION_${t.javaClass.simpleName}"
+            )
+        }
+        return when (status) {
+            ForegroundCasUpdateStatus.UPDATED ->
+                DestroyCompensationOutcome.Compensated(status)
+
+            ForegroundCasUpdateStatus.WATERMARK_MISMATCH,
+            ForegroundCasUpdateStatus.NON_FOREGROUND_OWNER_REJECTED,
+            ForegroundCasUpdateStatus.TERMINAL_IMMUTABLE,
+            ForegroundCasUpdateStatus.SESSION_NOT_FOUND ->
+                DestroyCompensationOutcome.SkippedNewerOwnerOrWatermark(status.name, status)
+
+            ForegroundCasUpdateStatus.UPPER_SESSION_UNKNOWN_OR_QUARANTINE ->
+                DestroyCompensationOutcome.UnresolvedRunningSegment(status.name, status)
+
+            ForegroundCasUpdateStatus.CAS_CONFLICT -> {
+                val freshWatermark = try {
+                    repository.getObservedSequenceWatermark()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    return DestroyCompensationOutcome.UnresolvedRunningSegment(
+                        reason = "CAS_CONFLICT_WM_READ_${t.javaClass.simpleName}",
+                        casStatus = status
+                    )
+                }
+                if (freshWatermark != expectedWatermark) {
+                    DestroyCompensationOutcome.SkippedNewerOwnerOrWatermark(
+                        reason = "CAS_CONFLICT_WATERMARK_ADVANCED",
+                        casStatus = status
+                    )
+                } else {
+                    val freshFg = try {
+                        repository.getNonCompletedSessionsDesc().firstOrNull()
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        return DestroyCompensationOutcome.UnresolvedRunningSegment(
+                            reason = "CAS_CONFLICT_FG_READ_${t.javaClass.simpleName}",
+                            casStatus = status
+                        )
+                    }
+                    if (freshFg == null) {
+                        DestroyCompensationOutcome.SkippedNewerOwnerOrWatermark(
+                            reason = "CAS_CONFLICT_TARGET_GONE",
+                            casStatus = status
+                        )
+                    } else {
+                        val originalRunningStillRemains =
+                            freshFg.sessionId == reconciledSession.sessionId &&
+                            freshFg.sessionVersion == reconciledSession.sessionVersion &&
+                            freshFg.creationSequence == reconciledSession.creationSequence &&
+                            freshFg.admissionKey == reconciledSession.admissionKey &&
+                            freshFg.generation == reconciledSession.generation &&
+                            freshFg.revision == reconciledSession.revision &&
+                            freshFg.sessionState == AlarmSessionState.FIRING.name &&
+                            freshFg.fgTimerState == "RUNNING" &&
+                            freshFg.fgAccumulatedElapsedMs == reconciledSession.fgAccumulatedElapsedMs &&
+                            freshFg.fgSegmentStartElapsedMs == reconciledSession.fgSegmentStartElapsedMs &&
+                            freshFg.fgSegmentBootCount == reconciledSession.fgSegmentBootCount
+                        if (originalRunningStillRemains) {
+                            DestroyCompensationOutcome.UnresolvedRunningSegment(
+                                reason = "CAS_CONFLICT_RUNNING_SEGMENT_REMAINS",
+                                casStatus = status
+                            )
+                        } else if (freshFg.sessionId != reconciledSession.sessionId) {
+                            DestroyCompensationOutcome.SkippedNewerOwnerOrWatermark(
+                                reason = "CAS_CONFLICT_NEWER_OWNER",
+                                casStatus = status
+                            )
+                        } else {
+                            DestroyCompensationOutcome.SkippedNewerOwnerOrWatermark(
+                                reason = "CAS_CONFLICT_SUPERSEDED",
+                                casStatus = status
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private suspend fun projectForegroundOwnerReadOnlyLocked(
@@ -1415,7 +1893,7 @@ class AlarmSessionRuntimeBridge(
 
         if (firstValidCandidate != null) {
             val observedWatermark = repository.getObservedSequenceWatermark()
-            val existingLease = currentOwnerLease
+            val existingLease = currentOwnerLeaseState.get()?.lease
             val projectedLease = if (existingLease != null &&
                 existingLease.bridgeInstanceToken == bridgeInstanceToken &&
                 existingLease.sessionId == firstValidCandidate.sessionId &&
@@ -1477,8 +1955,9 @@ class AlarmSessionRuntimeBridge(
         expectedGeneration: Int,
         expectedRevision: Int
     ): SessionBridgeOutcome.FailClosedRejected? {
+        val currentState = currentOwnerLeaseState.get()
         if (expectedLease == null) {
-            if (currentOwnerLease != null || sessionId in leasedSessionIds) {
+            if (currentState != null || sessionId in leasedSessionIds) {
                 return SessionBridgeOutcome.FailClosedRejected("MISSING_OR_NULL_OWNER_LEASE")
             }
             return null
@@ -1491,12 +1970,12 @@ class AlarmSessionRuntimeBridge(
         ) {
             return SessionBridgeOutcome.FailClosedRejected("OWNER_LEASE_REQUEST_MISMATCH")
         }
-        if (expectedLease.bridgeInstanceToken != bridgeInstanceToken || currentOwnerLease != expectedLease) {
+        if (expectedLease.bridgeInstanceToken != bridgeInstanceToken || currentState?.lease != expectedLease) {
             return SessionBridgeOutcome.FailClosedRejected("STALE_OR_INVALID_OWNER_LEASE")
         }
         val observedWatermark = repository.getObservedSequenceWatermark()
         if (observedWatermark != expectedLease.observedSequenceWatermark) {
-            currentOwnerLease = null
+            currentOwnerLeaseState.compareAndSet(currentState, null)
             val currentFgInRoom = repository.getNonCompletedSessionsDesc().firstOrNull()
             if (currentFgInRoom?.sessionId == sessionId) {
                 return SessionBridgeOutcome.FailClosedRejected("STALE_OR_INVALID_OWNER_LEASE")

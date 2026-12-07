@@ -1328,10 +1328,116 @@ class Kno40SessionOperationRuntimeTest {
             assertEquals("ABSOLUTE_TIMEOUT", completed.terminalReason)
 
             val events = eventRepository.observeRecent(20).first()
-            assertTrue(events.any { it.alarmId == alarm.id && it.action == AlarmEvent.ACTION_MISSED })
+            val missedEvent = events.single { it.alarmId == alarm.id && it.action == AlarmEvent.ACTION_MISSED }
+            assertEquals(t0, missedEvent.scheduledTime)
+            assertTrue(missedEvent.scheduledTime != refireAt)
+            assertTrue(events.any { it.alarmId == alarm.id && it.action == AlarmEvent.ACTION_SNOOZED && it.scheduledTime == t0 })
 
             val missedPrefs = context.getSharedPreferences("missed_alarm_state", Context.MODE_PRIVATE)
             assertEquals(-1L, missedPrefs.getLong("last_missed_id", -1L))
+        } finally {
+            ctrl.destroy()
+        }
+    }
+
+    @Test
+    fun canonicalAutoEndAfterSnoozeRefire_anchorsMissedHistoryAtCanonicalBaseTriggerMs() = runBlocking {
+        val t0 = baseWallMs
+        var nowWall = t0
+        var nowElapsed = baseElapsedMs
+        val alarm = saveTestAlarm(
+            alarmId = 40_075L,
+            nextTriggerTime = t0,
+            snoozeDurationMinutes = 5,
+            maxSnoozeCount = 3,
+            challengeType = "MATH_EASY"
+        )
+        val fireId = AlarmFireDismissContract.fireId(alarm.id, t0)
+        val (ctrl, svc) = buildService(
+            clockProvider = { Triple(nowWall, nowElapsed, baseBootCount) },
+            prefsOverride = buildPreferencesMock(autoSilenceMinutes = 1, repeatMissedAlarms = false)
+        )
+        try {
+            startAlarmAndAwait(svc, alarm.id, t0, fireId, startId = 1)
+            val env1 = latestEnvelope(alarm.id)
+
+            val snoozeLatch = CompletableDeferred<Unit>()
+            svc.testOnSnoozeActionCompletionLatch = snoozeLatch
+            svc.onStartCommand(
+                AlarmFireDismissContract.snoozeServiceIntent(
+                    context = context,
+                    alarmId = alarm.id,
+                    scheduledAt = t0,
+                    fireId = fireId,
+                    canonicalEnvelope = env1
+                ),
+                0,
+                2
+            )
+            awaitLatch(snoozeLatch)
+            val refireAt = sessionRepository.getSessionById(env1.sessionId)!!.refireEpochMs
+
+            nowWall = refireAt
+            nowElapsed += 5 * 60_000L
+            val refireFireId = AlarmFireDismissContract.fireId(alarm.id, refireAt)
+            refireSnoozeAndAwait(svc, alarm.id, refireAt, refireFireId, startId = 3)
+
+            // Pause at 59_950ms, resume with 50ms remaining, then expire AutoEnd
+            nowWall += 59_950L
+            nowElapsed += 59_950L
+            val pauseLatch = CompletableDeferred<Unit>()
+            svc.testOnChallengeActionCompletionLatch = pauseLatch
+            svc.onStartCommand(
+                AlarmFireDismissContract.challengeAttemptPauseServiceIntent(
+                    context = context,
+                    alarmId = alarm.id,
+                    scheduledAt = refireAt,
+                    fireId = refireFireId,
+                    canonicalEnvelope = latestEnvelope(alarm.id)
+                ),
+                0,
+                4
+            )
+            awaitLatch(pauseLatch)
+
+            nowWall += 500L
+            nowElapsed += 500L
+            val resumeLatch = CompletableDeferred<Unit>()
+            svc.testOnChallengeActionCompletionLatch = resumeLatch
+            svc.onStartCommand(
+                AlarmFireDismissContract.challengeAttemptResumeServiceIntent(
+                    context = context,
+                    alarmId = alarm.id,
+                    scheduledAt = refireAt,
+                    fireId = refireFireId,
+                    canonicalEnvelope = latestEnvelope(alarm.id)
+                ),
+                0,
+                5
+            )
+            awaitLatch(resumeLatch)
+
+            nowWall += 1_000L
+            nowElapsed += 1_000L
+            withTimeout(5_000L) {
+                while (
+                    sessionRepository.getSessionById(env1.sessionId)?.sessionState != AlarmSessionState.COMPLETED.name ||
+                    eventRepository.observeRecent(20).first().none {
+                        it.alarmId == alarm.id && it.action == AlarmEvent.ACTION_MISSED
+                    }
+                ) {
+                    ShadowLooper.idleMainLooper()
+                    delay(20L)
+                }
+            }
+            ShadowLooper.idleMainLooper()
+
+            val events = eventRepository.observeRecent(20).first().filter { it.alarmId == alarm.id }
+            val missedEvent = events.single { it.action == AlarmEvent.ACTION_MISSED }
+            assertEquals(t0, missedEvent.scheduledTime)
+            assertTrue(missedEvent.scheduledTime != refireAt)
+            assertEquals(refireAt, missedEvent.firedAt)
+            assertTrue(events.any { it.action == AlarmEvent.ACTION_SNOOZED && it.scheduledTime == t0 })
         } finally {
             ctrl.destroy()
         }
@@ -1541,8 +1647,15 @@ class Kno40SessionOperationRuntimeTest {
             startAlarmAndAwait(svc, alarmQuick.id, tQuick1, fireQuick, startId = 1)
             val env = latestEnvelope(alarmQuick.id)
 
-            // Re-purpose / re-schedule same alarmId with newer Quick identity before terminal dismiss of tQuick1
-            alarmRepository.save(alarmQuick.copy(quickTriggerEpochMs = tQuick2, nextTriggerTime = tQuick2))
+            // F57 Active Definition Lock blocks mutating alarmQuick while FIRING.
+            // Once terminal dismiss commits COMPLETED, F57 unlocks; simulate re-scheduling the
+            // same alarmId with newer Quick identity (tQuick2) after OS cancel and before
+            // identity-checked DB deletion.
+            quickSpy.onAfterCleanupOsCancelForTesting = { id, _ ->
+                if (id == alarmQuick.id) {
+                    alarmRepository.save(alarmQuick.copy(quickTriggerEpochMs = tQuick2, nextTriggerTime = tQuick2))
+                }
+            }
 
             val dismissLatch = CompletableDeferred<Unit>()
             svc.testOnDismissActionCompletionLatch = dismissLatch
@@ -1567,6 +1680,7 @@ class Kno40SessionOperationRuntimeTest {
             val incidents = incidentRepository.getRecent(10)
             assertTrue(incidents.any { it.alarmId == alarmQuick.id && it.reasonCode == "QUICK_COMPLETED_CLEANUP_FAILED" })
         } finally {
+            quickSpy.onAfterCleanupOsCancelForTesting = null
             ctrl.destroy()
         }
     }

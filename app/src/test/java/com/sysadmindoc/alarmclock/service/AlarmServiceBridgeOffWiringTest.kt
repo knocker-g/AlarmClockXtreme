@@ -8,6 +8,7 @@ import androidx.test.core.app.ApplicationProvider
 import com.sysadmindoc.alarmclock.AlarmClockApp
 import com.sysadmindoc.alarmclock.MainActivity
 import com.sysadmindoc.alarmclock.data.local.AlarmDatabase
+import com.sysadmindoc.alarmclock.data.local.entity.AlarmEvent
 import com.sysadmindoc.alarmclock.data.model.Alarm
 import com.sysadmindoc.alarmclock.data.preferences.AppSettings
 import com.sysadmindoc.alarmclock.data.preferences.PreferencesManager
@@ -822,6 +823,16 @@ class AlarmServiceBridgeOffWiringTest {
         assertNull(AlarmService.activeAlarm.get())
         assertEquals(0, countTableRows("alarm_sessions"))
         assertEquals(0, countTableRows("alarm_admission_tombstones"))
+        waitUntil {
+            val events = db.alarmEventDao().getRecent(20).filter { it.alarmId == alarm.id }
+            events.any { it.action == AlarmEvent.ACTION_SNOOZED } &&
+                events.any { it.action == AlarmEvent.ACTION_DISMISSED }
+        }
+        val legacyEvents = db.alarmEventDao().getRecent(20).filter { it.alarmId == alarm.id }
+        assertEquals(t1, legacyEvents.single { it.action == AlarmEvent.ACTION_SNOOZED }.scheduledTime)
+        assertEquals(tSnooze, legacyEvents.single { it.action == AlarmEvent.ACTION_DISMISSED }.scheduledTime)
+        assertEquals(1, db.alarmEventDao().countDismissedByOccurrence(alarm.id, tSnooze))
+        assertEquals(0, db.alarmEventDao().countDismissedByOccurrence(alarm.id, t1))
         db.openHelper.readableDatabase.query("PRAGMA user_version").use { cursor ->
             assertTrue(cursor.moveToFirst())
             assertEquals(AlarmDatabase.VERSION, cursor.getInt(0))

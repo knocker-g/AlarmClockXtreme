@@ -1,4 +1,4 @@
-package com.sysadmindoc.alarmclock.service
+﻿package com.sysadmindoc.alarmclock.service
 
 import android.Manifest
 import android.app.AlarmManager
@@ -39,6 +39,7 @@ import com.sysadmindoc.alarmclock.domain.session.BridgeTerminalRequest
 import com.sysadmindoc.alarmclock.domain.session.SessionBridgeOutcome
 import com.sysadmindoc.alarmclock.domain.session.SessionRuntimeBridgeAuthority
 import com.sysadmindoc.alarmclock.domain.session.SessionTransitionOutcome
+import com.sysadmindoc.alarmclock.domain.session.BridgeAction
 import com.sysadmindoc.alarmclock.receiver.SnoozeCountdownReceiver
 import dagger.hilt.android.EntryPointAccessors
 import io.mockk.coEvery
@@ -46,16 +47,21 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkObject
 import io.mockk.mockkStatic
+import io.mockk.spyk
 import io.mockk.unmockkObject
 import io.mockk.unmockkStatic
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -400,7 +406,19 @@ class AlarmSessionDeadlinePrecedenceTest {
 
             // 1ms later A hits its 5h cap -> electForegroundOwner/recovery terminates A as ABSOLUTE_TIMEOUT
             currentClock = Triple(t1 + fiveHoursMs, baseElapsedMs + fiveHoursMs, baseBootCount)
-            assertFalse(s2.recoverCanonicalForegroundState())
+            val recoveryResult = CompletableDeferred<Boolean>()
+            val recoveryLatch = CompletableDeferred<Unit>()
+            CoroutineScope(Dispatchers.Default).launch {
+                try {
+                    recoveryResult.complete(s2.recoverCanonicalForegroundState())
+                } catch (t: Throwable) {
+                    recoveryResult.completeExceptionally(t)
+                } finally {
+                    recoveryLatch.complete(Unit)
+                }
+            }
+            awaitLatch(recoveryLatch)
+            assertFalse(recoveryResult.await())
             val sAAfterTimeout = sessionRepository.getSessionById(sessionAId)!!
             assertEquals(AlarmSessionState.COMPLETED.name, sAAfterTimeout.sessionState)
             assertEquals("ABSOLUTE_TIMEOUT", sAAfterTimeout.terminalReason)
@@ -1109,6 +1127,2275 @@ class AlarmSessionDeadlinePrecedenceTest {
             assertTrue(service.testAudioStarted.get())
         } finally {
             controller.destroy()
+        }
+    }
+
+    @Test
+    fun T01_liveAutoEndWorkerCompletesOnMain() = runBlocking {
+        val alarm = saveTestAlarm(
+            alarmId = 97_101L,
+            nextTriggerTime = baseWallMs,
+            repeating = false
+        )
+
+        val clock =
+            java.util.concurrent.atomic.AtomicReference(
+                Triple(
+                    baseWallMs,
+                    baseElapsedMs,
+                    baseBootCount
+                )
+            )
+
+        val (controller, service) =
+            buildService(useActiveBridgeHooks = true)
+
+        val audioStartHookReached =
+            CompletableDeferred<Unit>()
+
+        val timeoutBoundaryReached =
+            CompletableDeferred<Boolean>()
+
+        val teardownBoundaryReached =
+            CompletableDeferred<
+                Triple<Boolean, Boolean, Boolean>
+            >()
+
+        val admittedSessionId =
+            CompletableDeferred<String>()
+
+        try {
+            setFieldIfPresent(
+                service,
+                "testClockAndBootProvider",
+                { clock.get() }
+            )
+
+            service.testBeforeAudioStartHook = {
+                val session =
+                    sessionRepository
+                        .getActiveSessionsForAlarm(alarm.id)
+                        .single()
+
+                assertEquals(
+                    "FIRING",
+                    session.sessionState
+                )
+
+                assertEquals(
+                    "RUNNING",
+                    session.fgTimerState
+                )
+
+                assertEquals(
+                    baseBootCount,
+                    session.fgSegmentBootCount
+                )
+
+                assertTrue(
+                    session.fgSegmentStartElapsedMs >= 0L
+                )
+
+                val snapshot =
+                    com.squareup.moshi.Moshi.Builder()
+                        .build()
+                        .adapter(
+                            com.sysadmindoc.alarmclock
+                                .data.local.entity
+                                .AlarmConfigurationSnapshot::class.java
+                        )
+                        .fromJson(
+                            session.configurationSnapshotJson
+                        )
+
+                val actualSnapshot =
+                    checkNotNull(snapshot)
+
+                assertEquals(
+                    "Existing fixture AutoEnd budget MUST be 10 minutes",
+                    10,
+                    actualSnapshot.autoSilenceMinutes
+                )
+
+                val budgetMs =
+                    actualSnapshot.autoSilenceMinutes.toLong() *
+                        60_000L
+
+                val consumedMs =
+                    session.fgAccumulatedElapsedMs
+
+                assertTrue(consumedMs >= 0L)
+                assertTrue(consumedMs < budgetMs)
+
+                val targetElapsed =
+                    session.fgSegmentStartElapsedMs +
+                        (budgetMs - consumedMs)
+
+                val priorClock = clock.get()
+
+                assertTrue(
+                    targetElapsed >= priorClock.second
+                )
+
+                val delta =
+                    targetElapsed - priorClock.second
+
+                clock.set(
+                    Triple(
+                        priorClock.first + delta,
+                        targetElapsed,
+                        priorClock.third
+                    )
+                )
+
+                println(
+                    "ACX_E22: CLOCK_ADVANCED" +
+                        " budgetMs=$budgetMs" +
+                        " consumedMs=$consumedMs" +
+                        " targetElapsed=$targetElapsed" +
+                        " delta=$delta"
+                )
+
+                admittedSessionId.complete(
+                    session.sessionId
+                )
+
+                audioStartHookReached.complete(Unit)
+            }
+
+            service.testOnBridgeBoundaryChecked =
+                { action, active ->
+                    if (
+                        action == BridgeAction.AUTO_END_TIMEOUT &&
+                        active
+                    ) {
+                        val isMain =
+                            android.os.Looper.myLooper() ==
+                                android.os.Looper.getMainLooper()
+
+                        println(
+                            "ACX_E22: LIVE_TIMEOUT_BOUNDARY" +
+                                " thread=${Thread.currentThread().name}" +
+                                " isMain=$isMain"
+                        )
+
+                        timeoutBoundaryReached.complete(
+                            isMain
+                        )
+                    }
+                }
+
+            service.testBeforeLifoPromotionHook = {
+                val isMain =
+                    android.os.Looper.myLooper() ==
+                        android.os.Looper.getMainLooper()
+
+                val audioStarted =
+                    service.testAudioStarted.get()
+
+                val vibrationStarted =
+                    service.testVibrationStarted.get()
+
+                println(
+                    "ACX_E22: TEARDOWN_BOUNDARY" +
+                        " isMain=$isMain" +
+                        " audioStarted=$audioStarted" +
+                        " vibrationStarted=$vibrationStarted"
+                )
+
+                teardownBoundaryReached.complete(
+                    Triple(
+                        isMain,
+                        audioStarted,
+                        vibrationStarted
+                    )
+                )
+            }
+
+            val startLatch =
+                CompletableDeferred<Unit>()
+
+            service.testStartAlarmCompletionLatch =
+                startLatch
+
+            service.onStartCommand(
+                AlarmFireDismissContract.startServiceIntent(
+                    context,
+                    alarm.id,
+                    baseWallMs,
+                    expectedGeneration = alarm.generation
+                ),
+                0,
+                1
+            )
+
+            awaitLatch(startLatch)
+
+            assertTrue(
+                "Audio start hook MUST be reached",
+                audioStartHookReached.isCompleted
+            )
+
+            kotlinx.coroutines.withTimeout(10_000L) {
+                while (
+                    !timeoutBoundaryReached.isCompleted ||
+                    !teardownBoundaryReached.isCompleted
+                ) {
+                    org.robolectric.shadows.ShadowLooper
+                        .idleMainLooper()
+
+                    kotlinx.coroutines.delay(10L)
+                }
+            }
+
+            assertTrue(
+                "Actual live timeout boundary MUST be reached",
+                timeoutBoundaryReached.isCompleted
+            )
+
+            assertTrue(
+                "Actual teardown boundary MUST be reached",
+                teardownBoundaryReached.isCompleted
+            )
+
+            assertFalse(
+                "Live timeout must originate on worker",
+                timeoutBoundaryReached.await()
+            )
+
+            val teardown =
+                teardownBoundaryReached.await()
+
+            assertTrue(
+                "Timeout teardown must reach promotion on Main",
+                teardown.first
+            )
+
+            assertFalse(
+                "Old audio must stop before promotion",
+                teardown.second
+            )
+
+            assertFalse(
+                "Old vibration must stop before promotion",
+                teardown.third
+            )
+
+            val completedSession =
+                checkNotNull(
+                    sessionRepository.getSessionById(
+                        admittedSessionId.await()
+                    )
+                )
+
+            assertEquals(
+                "COMPLETED",
+                completedSession.sessionState
+            )
+
+            val actualReason =
+                completedSession.terminalReason
+
+            assertEquals(
+                "AUTO_END",
+                actualReason
+            )
+
+            println(
+                "ACX_E22: TERMINAL_READBACK" +
+                    " sessionId=${completedSession.sessionId}" +
+                    " state=${completedSession.sessionState}" +
+                    " reason=$actualReason"
+            )
+
+        } finally {
+            controller.destroy()
+        }
+    }
+
+    @Test
+    fun T02_liveAbsoluteTimeoutWorkerCompletesOnMain() = runBlocking {
+        val alarm = saveTestAlarm(
+            alarmId = 97_102L,
+            nextTriggerTime = baseWallMs,
+            repeating = false
+        )
+
+        val clock =
+            java.util.concurrent.atomic.AtomicReference(
+                Triple(
+                    baseWallMs,
+                    baseElapsedMs,
+                    baseBootCount
+                )
+            )
+
+        val prefs = buildPreferencesMock(
+            autoSilenceMinutes = 0
+        )
+
+        val (controller, service) =
+            buildService(
+                useActiveBridgeHooks = true,
+                prefsOverride = prefs,
+                schedulerOverride = buildRealScheduler(
+                    prefs = prefs
+                )
+            )
+
+        val audioStartHookReached =
+            CompletableDeferred<Unit>()
+
+        val timeoutBoundaryReached =
+            CompletableDeferred<Boolean>()
+
+        val teardownBoundaryReached =
+            CompletableDeferred<
+                Triple<Boolean, Boolean, Boolean>
+            >()
+
+        val admittedSessionId =
+            CompletableDeferred<String>()
+
+        val unexpectedAutoEndReached =
+            java.util.concurrent.atomic.AtomicBoolean(false)
+
+        try {
+            setFieldIfPresent(
+                service,
+                "testClockAndBootProvider",
+                { clock.get() }
+            )
+
+            service.testBeforeAudioStartHook = {
+                val session =
+                    sessionRepository
+                        .getActiveSessionsForAlarm(alarm.id)
+                        .single()
+
+                assertEquals(
+                    "FIRING",
+                    session.sessionState
+                )
+
+                assertEquals(
+                    "RUNNING",
+                    session.fgTimerState
+                )
+
+                assertEquals(
+                    baseBootCount,
+                    session.fgSegmentBootCount
+                )
+
+                assertTrue(
+                    session.fgSegmentStartElapsedMs >= 0L
+                )
+
+                val snapshot =
+                    com.squareup.moshi.Moshi.Builder()
+                        .build()
+                        .adapter(
+                            com.sysadmindoc.alarmclock
+                                .data.local.entity
+                                .AlarmConfigurationSnapshot::class.java
+                        )
+                        .fromJson(
+                            session.configurationSnapshotJson
+                        )
+
+                val actualSnapshot =
+                    checkNotNull(snapshot)
+
+                assertEquals(
+                    "AutoEnd MUST be disabled for Absolute Timeout test",
+                    0,
+                    actualSnapshot.autoSilenceMinutes
+                )
+
+                val priorClock = clock.get()
+
+                val absoluteBudgetMs = 18_000_000L
+
+                assertEquals(
+                    baseBootCount,
+                    session.bootCount
+                )
+
+                assertTrue(
+                    session.createdElapsedRealtimeMs >= 0L
+                )
+
+                assertTrue(
+                    session.absoluteDeadlineEpochMs > priorClock.first
+                )
+
+                val elapsedDeadline =
+                    session.createdElapsedRealtimeMs + absoluteBudgetMs
+
+                val remainingElapsed =
+                    elapsedDeadline - priorClock.second
+
+                val remainingWall =
+                    session.absoluteDeadlineEpochMs - priorClock.first
+
+                assertTrue(remainingElapsed > 0L)
+                assertTrue(remainingWall > 0L)
+
+                assertEquals(
+                    "Same-boot fixture deadlines MUST agree",
+                    remainingElapsed,
+                    remainingWall
+                )
+
+                val delta =
+                    minOf(remainingElapsed, remainingWall)
+
+                clock.set(
+                    Triple(
+                        priorClock.first + delta,
+                        priorClock.second + delta,
+                        priorClock.third
+                    )
+                )
+
+                println(
+                    "ACX_E24: CLOCK_ADVANCED" +
+                        " absoluteBudgetMs=$absoluteBudgetMs" +
+                        " remainingElapsed=$remainingElapsed" +
+                        " remainingWall=$remainingWall" +
+                        " delta=$delta" +
+                        " autoEndMinutes=${actualSnapshot.autoSilenceMinutes}"
+                )
+
+                admittedSessionId.complete(
+                    session.sessionId
+                )
+
+                audioStartHookReached.complete(Unit)
+            }
+
+            service.testOnBridgeBoundaryChecked =
+                { action, active ->
+                    if (
+                        action == BridgeAction.AUTO_END_TIMEOUT &&
+                        active
+                    ) {
+                        unexpectedAutoEndReached.set(true)
+                    }
+
+                    if (
+                        action == BridgeAction.ABSOLUTE_TIMEOUT &&
+                        active
+                    ) {
+                        val isMain =
+                            android.os.Looper.myLooper() ==
+                                android.os.Looper.getMainLooper()
+
+                        println(
+                            "ACX_E24: LIVE_TIMEOUT_BOUNDARY" +
+                                " thread=${Thread.currentThread().name}" +
+                                " isMain=$isMain"
+                        )
+
+                        timeoutBoundaryReached.complete(
+                            isMain
+                        )
+                    }
+                }
+
+            service.testBeforeLifoPromotionHook = {
+                val isMain =
+                    android.os.Looper.myLooper() ==
+                        android.os.Looper.getMainLooper()
+
+                val audioStarted =
+                    service.testAudioStarted.get()
+
+                val vibrationStarted =
+                    service.testVibrationStarted.get()
+
+                println(
+                    "ACX_E24: TEARDOWN_BOUNDARY" +
+                        " isMain=$isMain" +
+                        " audioStarted=$audioStarted" +
+                        " vibrationStarted=$vibrationStarted"
+                )
+
+                teardownBoundaryReached.complete(
+                    Triple(
+                        isMain,
+                        audioStarted,
+                        vibrationStarted
+                    )
+                )
+            }
+
+            val startLatch =
+                CompletableDeferred<Unit>()
+
+            service.testStartAlarmCompletionLatch =
+                startLatch
+
+            service.onStartCommand(
+                AlarmFireDismissContract.startServiceIntent(
+                    context,
+                    alarm.id,
+                    baseWallMs,
+                    expectedGeneration = alarm.generation
+                ),
+                0,
+                1
+            )
+
+            awaitLatch(startLatch)
+
+            assertTrue(
+                "Audio start hook MUST be reached",
+                audioStartHookReached.isCompleted
+            )
+
+            kotlinx.coroutines.withTimeout(10_000L) {
+                while (
+                    !timeoutBoundaryReached.isCompleted ||
+                    !teardownBoundaryReached.isCompleted
+                ) {
+                    org.robolectric.shadows.ShadowLooper
+                        .idleMainLooper()
+
+                    kotlinx.coroutines.delay(10L)
+                }
+            }
+
+            assertTrue(
+                "Actual live timeout boundary MUST be reached",
+                timeoutBoundaryReached.isCompleted
+            )
+
+            assertTrue(
+                "Actual teardown boundary MUST be reached",
+                teardownBoundaryReached.isCompleted
+            )
+
+            assertFalse(
+                "AutoEnd MUST NOT fire in Absolute Timeout test",
+                unexpectedAutoEndReached.get()
+            )
+
+            assertFalse(
+                "Live timeout must originate on worker",
+                timeoutBoundaryReached.await()
+            )
+
+            val teardown =
+                teardownBoundaryReached.await()
+
+            assertTrue(
+                "Timeout teardown must reach promotion on Main",
+                teardown.first
+            )
+
+            assertFalse(
+                "Old audio must stop before promotion",
+                teardown.second
+            )
+
+            assertFalse(
+                "Old vibration must stop before promotion",
+                teardown.third
+            )
+
+            val completedSession =
+                checkNotNull(
+                    sessionRepository.getSessionById(
+                        admittedSessionId.await()
+                    )
+                )
+
+            assertEquals(
+                "COMPLETED",
+                completedSession.sessionState
+            )
+
+            val actualReason =
+                completedSession.terminalReason
+
+            assertEquals(
+                "ABSOLUTE_TIMEOUT",
+                actualReason
+            )
+
+            println(
+                "ACX_E24: TERMINAL_READBACK" +
+                    " sessionId=${completedSession.sessionId}" +
+                    " state=${completedSession.sessionState}" +
+                    " reason=$actualReason"
+            )
+
+        } finally {
+            controller.destroy()
+        }
+    }
+
+    @Test
+    fun T03_timeoutTeardownCompletesBeforeSuccessorPromotion() = runBlocking {
+        val alarmA = saveTestAlarm(
+            alarmId = 97_103L,
+            nextTriggerTime = baseWallMs,
+            repeating = false
+        )
+
+        val alarmB = saveTestAlarm(
+            alarmId = 97_104L,
+            nextTriggerTime = baseWallMs + 1000L,
+            repeating = false
+        )
+
+        val clock =
+            java.util.concurrent.atomic.AtomicReference(
+                Triple(
+                    baseWallMs,
+                    baseElapsedMs,
+                    baseBootCount
+                )
+            )
+
+        val (controller, service) =
+            buildService(useActiveBridgeHooks = true)
+
+        val startLatchA = CompletableDeferred<Unit>()
+        val startLatchB = CompletableDeferred<Unit>()
+
+        val bTimeoutBoundaryReached = CompletableDeferred<Boolean>()
+        val teardownBoundaryReached = CompletableDeferred<Triple<Boolean, Boolean, Boolean>>()
+        val aPromotionHookReached = CompletableDeferred<Unit>()
+
+        val bAdmittedSessionId = CompletableDeferred<String>()
+        val aSessionId = CompletableDeferred<String>()
+
+        val preemptionVerified =
+            CompletableDeferred<Unit>()
+
+        val capturedBTimeoutJob =
+            CompletableDeferred<kotlinx.coroutines.Job>()
+
+        val capturedBCompletionCause =
+            CompletableDeferred<Throwable?>()
+
+        val timeoutJobField =
+            AlarmService::class.java
+                .getDeclaredField("autoSilenceJob")
+                .apply {
+                    isAccessible = true
+                }
+
+        try {
+            setFieldIfPresent(
+                service,
+                "testClockAndBootProvider",
+                { clock.get() }
+            )
+
+            // Step 1: Admit Alarm A
+            service.testStartAlarmCompletionLatch = startLatchA
+            service.onStartCommand(
+                AlarmFireDismissContract.startServiceIntent(
+                    context,
+                    alarmA.id,
+                    baseWallMs,
+                    expectedGeneration = alarmA.generation
+                ),
+                0,
+                1
+            )
+            awaitLatch(startLatchA)
+
+            val sessionA = checkNotNull(
+                sessionRepository.getActiveSessionsForAlarm(alarmA.id).singleOrNull()
+            )
+            assertEquals("FIRING", sessionA.sessionState)
+            assertEquals("RUNNING", sessionA.fgTimerState)
+            assertNull(sessionA.terminalReason)
+            aSessionId.complete(sessionA.sessionId)
+            assertEquals(alarmA.id, AlarmService.activeAlarm.get()?.alarmId)
+
+            // Step 2: Advance clock by 1 second and Admit Alarm B (Preemption)
+            val priorClock1 = clock.get()
+            clock.set(
+                Triple(
+                    priorClock1.first + 1000L,
+                    priorClock1.second + 1000L,
+                    priorClock1.third
+                )
+            )
+
+            service.testBeforeAudioStartHook = {
+                val currentActive = AlarmService.activeAlarm.get()
+                if (currentActive?.alarmId == alarmB.id) {
+                    val sessionB = sessionRepository.getActiveSessionsForAlarm(alarmB.id).single()
+
+                    assertTrue(
+                        "A admission must already be recorded",
+                        aSessionId.isCompleted
+                    )
+
+                    val sessionAAtPreemption =
+                        checkNotNull(
+                            sessionRepository.getSessionById(
+                                aSessionId.await()
+                            )
+                        )
+
+                    assertEquals(
+                        "FIRING",
+                        sessionAAtPreemption.sessionState
+                    )
+
+                    assertEquals(
+                        "PAUSED_BG",
+                        sessionAAtPreemption.fgTimerState
+                    )
+
+                    assertNull(
+                        sessionAAtPreemption.terminalReason
+                    )
+
+                    assertEquals(
+                        "FIRING",
+                        sessionB.sessionState
+                    )
+
+                    assertEquals(
+                        "RUNNING",
+                        sessionB.fgTimerState
+                    )
+
+                    assertNull(
+                        sessionB.terminalReason
+                    )
+
+                    val envelopeAtPreemption =
+                        checkNotNull(
+                            AlarmService.activeCanonicalEnvelope.value
+                        )
+
+                    assertEquals(
+                        sessionB.sessionId,
+                        envelopeAtPreemption.sessionId
+                    )
+
+                    assertTrue(
+                        envelopeAtPreemption.hasOperationalLease
+                    )
+
+                    assertTrue(
+                        "Preemption must be verified exactly once",
+                        preemptionVerified.complete(Unit)
+                    )
+
+                    println(
+                        "ACX_E27: PREEMPTION_VERIFIED_BEFORE_CLOCK_ADVANCE" +
+                            " aSessionId=${sessionAAtPreemption.sessionId}" +
+                            " aState=${sessionAAtPreemption.sessionState}" +
+                            " aFgTimer=${sessionAAtPreemption.fgTimerState}" +
+                            " bSessionId=${sessionB.sessionId}" +
+                            " bState=${sessionB.sessionState}" +
+                            " bFgTimer=${sessionB.fgTimerState}"
+                    )
+
+                    val snapshot = com.squareup.moshi.Moshi.Builder()
+                        .build()
+                        .adapter(com.sysadmindoc.alarmclock.data.local.entity.AlarmConfigurationSnapshot::class.java)
+                        .fromJson(sessionB.configurationSnapshotJson)
+
+                    val actualSnapshot = checkNotNull(snapshot)
+                    assertEquals(10, actualSnapshot.autoSilenceMinutes)
+
+                    val budgetMs = 600_000L
+                    val consumedMs = sessionB.fgAccumulatedElapsedMs
+                    val targetElapsed = sessionB.fgSegmentStartElapsedMs + (budgetMs - consumedMs)
+                    val priorClock2 = clock.get()
+                    val delta = targetElapsed - priorClock2.second
+
+                    if (delta >= 0L) {
+                        clock.set(
+                            Triple(
+                                priorClock2.first + delta,
+                                targetElapsed,
+                                priorClock2.third
+                            )
+                        )
+
+                        println(
+                            "ACX_E25: B_CLOCK_ADVANCED" +
+                                " budgetMs=$budgetMs" +
+                                " consumedMs=$consumedMs" +
+                                " targetElapsed=$targetElapsed" +
+                                " delta=$delta"
+                        )
+                    }
+
+                    bAdmittedSessionId.complete(sessionB.sessionId)
+                } else if (currentActive?.alarmId == alarmA.id && bAdmittedSessionId.isCompleted) {
+                    aPromotionHookReached.complete(Unit)
+                }
+            }
+
+            service.testOnBridgeBoundaryChecked =
+                { action, active ->
+                    if (
+                        action == BridgeAction.AUTO_END_TIMEOUT &&
+                        active
+                    ) {
+                        val publishedAlarm =
+                            AlarmService.activeAlarm.get()
+
+                        val publishedEnvelope =
+                            AlarmService.activeCanonicalEnvelope.value
+
+                        assertEquals(
+                            "Timeout MUST belong to alarm B",
+                            alarmB.id,
+                            publishedAlarm?.alarmId
+                        )
+
+                        assertTrue(
+                            "B admission MUST already be recorded",
+                            bAdmittedSessionId.isCompleted
+                        )
+
+                        assertNotNull(
+                            "B published envelope MUST exist",
+                            publishedEnvelope
+                        )
+
+                        @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+                        assertEquals(
+                            "Captured timeout must belong to admitted B session",
+                            bAdmittedSessionId.getCompleted(),
+                            publishedEnvelope?.sessionId
+                        )
+
+                        assertTrue(
+                            publishedEnvelope?.hasOperationalLease == true
+                        )
+
+                        val currentJob =
+                            checkNotNull(
+                                timeoutJobField.get(service)
+                                    as? kotlinx.coroutines.Job
+                            )
+
+                        assertTrue(
+                            "B timeout job MUST not yet be completed",
+                            !currentJob.isCompleted
+                        )
+
+                        assertTrue(
+                            "B timeout job MUST be captured once",
+                            capturedBTimeoutJob.complete(currentJob)
+                        )
+
+                        currentJob.invokeOnCompletion { cause ->
+                            capturedBCompletionCause.complete(cause)
+                        }
+
+                        println(
+                            "ACX_E26: B_TIMEOUT_JOB_CAPTURED" +
+                                " alarmId=${publishedAlarm?.alarmId}" +
+                                " sessionId=${publishedEnvelope?.sessionId}" +
+                                " jobIdentity=${System.identityHashCode(currentJob)}"
+                        )
+
+                        val isMain =
+                            android.os.Looper.myLooper() ==
+                                android.os.Looper.getMainLooper()
+
+                        println(
+                            "ACX_E25: B_TIMEOUT_BOUNDARY" +
+                                " thread=${Thread.currentThread().name}" +
+                                " isMain=$isMain"
+                        )
+
+                        bTimeoutBoundaryReached.complete(
+                            isMain
+                        )
+                    }
+                }
+
+            service.testBeforeLifoPromotionHook = {
+                val isMain = android.os.Looper.myLooper() == android.os.Looper.getMainLooper()
+                val audioStarted = service.testAudioStarted.get()
+                val vibrationStarted = service.testVibrationStarted.get()
+
+                println(
+                    "ACX_E25: B_TEARDOWN_BOUNDARY" +
+                        " isMain=$isMain" +
+                        " audioStarted=$audioStarted" +
+                        " vibrationStarted=$vibrationStarted"
+                )
+
+                teardownBoundaryReached.complete(
+                    Triple(isMain, audioStarted, vibrationStarted)
+                )
+            }
+
+            service.testStartAlarmCompletionLatch = startLatchB
+            service.onStartCommand(
+                AlarmFireDismissContract.startServiceIntent(
+                    context,
+                    alarmB.id,
+                    baseWallMs + 1000L,
+                    expectedGeneration = alarmB.generation
+                ),
+                0,
+                2
+            )
+            awaitLatch(startLatchB)
+
+            // Step 3: Verify Preemption
+            // Preemption was verified before advancing
+            // the clock and scheduling B's timeout.
+            assertTrue(
+                "Preemption MUST have been verified before timeout",
+                preemptionVerified.isCompleted
+            )
+
+            preemptionVerified.await()
+
+            // Step 4: Bounded Wait for B Timeout, Teardown, and A Promotion
+            kotlinx.coroutines.withTimeout(10_000L) {
+                while (
+                    !bTimeoutBoundaryReached.isCompleted ||
+                    !teardownBoundaryReached.isCompleted ||
+                    !aPromotionHookReached.isCompleted
+                ) {
+                    org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                    kotlinx.coroutines.delay(10L)
+                }
+            }
+
+            assertTrue("B timeout boundary MUST be reached", bTimeoutBoundaryReached.isCompleted)
+            assertTrue("B teardown boundary MUST be reached", teardownBoundaryReached.isCompleted)
+            assertTrue("A promotion hook MUST be reached", aPromotionHookReached.isCompleted)
+
+            assertFalse("B timeout must originate on worker", bTimeoutBoundaryReached.await())
+
+            val teardown = teardownBoundaryReached.await()
+            assertTrue("B teardown must reach promotion on Main", teardown.first)
+            assertFalse("B audio must stop before promotion", teardown.second)
+            assertFalse("B vibration must stop before promotion", teardown.third)
+
+            // Step 5: Readback & Successor Verification
+            val completedSessionB = checkNotNull(sessionRepository.getSessionById(bAdmittedSessionId.await()))
+            assertEquals("COMPLETED", completedSessionB.sessionState)
+            assertEquals("AUTO_END", completedSessionB.terminalReason)
+
+            val promotedSessionA = checkNotNull(sessionRepository.getSessionById(aSessionId.await()))
+            assertEquals("FIRING", promotedSessionA.sessionState)
+            assertEquals("RUNNING", promotedSessionA.fgTimerState)
+            assertNull(promotedSessionA.terminalReason)
+
+            val publishedAlarm = AlarmService.activeAlarm.get()
+            val publishedEnvelope = AlarmService.activeCanonicalEnvelope.value
+
+            assertEquals(alarmA.id, publishedAlarm?.alarmId)
+            assertEquals(promotedSessionA.sessionId, publishedEnvelope?.sessionId)
+            assertTrue(publishedEnvelope?.hasOperationalLease == true)
+
+            println(
+                "ACX_E25: A_PROMOTED" +
+                    " sessionId=${promotedSessionA.sessionId}" +
+                    " state=${promotedSessionA.sessionState}"
+            )
+
+            // Step 6: Exact B Timeout Job Completion Verification
+            assertTrue(
+                "B timeout job MUST have been captured at its boundary",
+                capturedBTimeoutJob.isCompleted
+            )
+
+            val originalBJob =
+                capturedBTimeoutJob.await()
+
+            kotlinx.coroutines.withTimeout(10_000L) {
+                while (!originalBJob.isCompleted) {
+                    org.robolectric.shadows.ShadowLooper
+                        .idleMainLooper()
+
+                    kotlinx.coroutines.delay(10L)
+                }
+            }
+
+            assertTrue(
+                "Original B timeout job MUST be completed",
+                originalBJob.isCompleted
+            )
+
+            kotlinx.coroutines.withTimeout(5_000L) {
+                while (!capturedBCompletionCause.isCompleted) {
+                    org.robolectric.shadows.ShadowLooper
+                        .idleMainLooper()
+
+                    kotlinx.coroutines.delay(10L)
+                }
+            }
+
+            val completionCause =
+                capturedBCompletionCause.await()
+
+            if (completionCause == null) {
+                assertFalse(
+                    "Normally completed B job must not be cancelled",
+                    originalBJob.isCancelled
+                )
+            } else {
+                assertTrue(
+                    "Old B job must not terminate with an unexpected exception: $completionCause",
+                    completionCause is java.util.concurrent.CancellationException
+                )
+
+                val seenCauses =
+                    java.util.Collections.newSetFromMap(
+                        java.util.IdentityHashMap<Throwable, Boolean>()
+                    )
+
+                var nestedCause: Throwable? =
+                    completionCause
+
+                while (nestedCause != null) {
+                    val currentCause =
+                        checkNotNull(nestedCause)
+
+                    assertTrue(
+                        "Completion cause chain must not contain a cycle",
+                        seenCauses.add(currentCause)
+                    )
+
+                    assertTrue(
+                        "Cancellation chain must not conceal a non-cancellation failure: $currentCause",
+                        currentCause is java.util.concurrent.CancellationException
+                    )
+
+                    assertTrue(
+                        "Cancellation must not conceal suppressed failures",
+                        currentCause.suppressed.isEmpty()
+                    )
+
+                    nestedCause = currentCause.cause
+                }
+
+                assertTrue(
+                    "B job must expose cancelled state",
+                    originalBJob.isCancelled
+                )
+            }
+
+            println(
+                "ACX_E28: B_JOB_COMPLETION_CAUSE" +
+                    " completed=${originalBJob.isCompleted}" +
+                    " cancelled=${originalBJob.isCancelled}" +
+                    " causeType=${completionCause?.javaClass?.name ?: "NONE"}" +
+                    " causeMessage=${completionCause?.message ?: "NONE"}"
+            )
+
+            org.robolectric.shadows.ShadowLooper
+                .idleMainLooper()
+
+            val promotedAJob =
+                checkNotNull(
+                    timeoutJobField.get(service)
+                        as? kotlinx.coroutines.Job
+                )
+
+            assertTrue(
+                "Promoted A job MUST differ from original B job",
+                promotedAJob !== originalBJob
+            )
+
+            assertTrue(
+                "Promoted A timer MUST remain active",
+                promotedAJob.isActive
+            )
+
+            println(
+                "ACX_E26: B_TIMEOUT_JOB_COMPLETED" +
+                    " bJobIdentity=${System.identityHashCode(originalBJob)}" +
+                    " aJobIdentity=${System.identityHashCode(promotedAJob)}" +
+                    " bCompleted=${originalBJob.isCompleted}" +
+                    " aActive=${promotedAJob.isActive}"
+            )
+
+            val postCompletionSessionA = checkNotNull(sessionRepository.getSessionById(aSessionId.await()))
+            assertEquals("FIRING", postCompletionSessionA.sessionState)
+            assertEquals("RUNNING", postCompletionSessionA.fgTimerState)
+            assertEquals(alarmA.id, AlarmService.activeAlarm.get()?.alarmId)
+
+            assertNull(
+                postCompletionSessionA.terminalReason
+            )
+
+            val postCompletionEnvelope =
+                AlarmService.activeCanonicalEnvelope.value
+
+            assertEquals(
+                postCompletionSessionA.sessionId,
+                postCompletionEnvelope?.sessionId
+            )
+
+            assertEquals(
+                postCompletionSessionA.sessionVersion,
+                postCompletionEnvelope?.sessionVersion
+            )
+
+            assertEquals(
+                postCompletionSessionA.generation,
+                postCompletionEnvelope?.generation
+            )
+
+            assertEquals(
+                postCompletionSessionA.revision,
+                postCompletionEnvelope?.revision
+            )
+
+            assertTrue(
+                postCompletionEnvelope?.hasOperationalLease == true
+            )
+
+            assertTrue(
+                "Successor audio start flag MUST remain set",
+                service.testAudioStarted.get()
+            )
+
+            val postCompletionSessionB =
+                checkNotNull(
+                    sessionRepository.getSessionById(
+                        bAdmittedSessionId.await()
+                    )
+                )
+
+            assertEquals(
+                "COMPLETED",
+                postCompletionSessionB.sessionState
+            )
+
+            assertEquals(
+                "AUTO_END",
+                postCompletionSessionB.terminalReason
+            )
+
+            println(
+                "ACX_E26: A_POST_COMPLETION_OWNER_VERIFIED" +
+                    " sessionId=${postCompletionSessionA.sessionId}" +
+                    " version=${postCompletionSessionA.sessionVersion}" +
+                    " ownerEpoch=${postCompletionEnvelope?.ownerLeaseEpoch}"
+            )
+
+        } finally {
+            controller.destroy()
+        }
+    }
+    private fun runDestroyRaceBoundaryTest(
+        position: String,
+        setupHooks: (
+            service: AlarmService,
+            activeBridge: AlarmSessionRuntimeBridge,
+            destroyBoundaryReached: CompletableDeferred<Unit>,
+            allowContinuation: CompletableDeferred<Unit>,
+            destroyCompleted: CompletableDeferred<Unit>
+        ) -> Unit
+    ) = runBlocking {
+        require(
+            position in setOf(
+                "PRE_ELECTION",
+                "BEFORE_RECONCILE",
+                "AFTER_RECONCILE_BEFORE_LEASE"
+            )
+        )
+
+        val activeBridge =
+            this@AlarmSessionDeadlinePrecedenceTest.activeBridge
+
+        val alarmA = saveTestAlarm(
+            alarmId = if (position == "PRE_ELECTION") 97_105L else if (position == "BEFORE_RECONCILE") 97_107L else 97_109L,
+            nextTriggerTime = baseWallMs,
+            repeating = false
+        )
+
+        val alarmB = saveTestAlarm(
+            alarmId = if (position == "PRE_ELECTION") 97_106L else if (position == "BEFORE_RECONCILE") 97_108L else 97_110L,
+            nextTriggerTime = baseWallMs + 1000L,
+            repeating = false
+        )
+
+        val clock =
+            java.util.concurrent.atomic.AtomicReference(
+                Triple(
+                    baseWallMs,
+                    baseElapsedMs,
+                    baseBootCount
+                )
+            )
+
+        val (controller, service) =
+            buildService(
+                bridgeProvider = { activeBridge },
+                useActiveBridgeHooks = true
+            )
+
+        val startLatchA = CompletableDeferred<Unit>()
+        val startLatchB = CompletableDeferred<Unit>()
+
+        val bTimeoutBoundaryReached = CompletableDeferred<Boolean>()
+        val teardownBoundaryReached = CompletableDeferred<Triple<Boolean, Boolean, Boolean>>()
+        val aPromotionHookReached = CompletableDeferred<Unit>()
+
+        val bAdmittedSessionId = CompletableDeferred<String>()
+        val aSessionId = CompletableDeferred<String>()
+
+        val preemptionVerified = CompletableDeferred<Unit>()
+
+        val capturedBTimeoutJob = CompletableDeferred<kotlinx.coroutines.Job>()
+        val capturedBCompletionCause = CompletableDeferred<Throwable?>()
+
+        val destroyBoundaryReached = CompletableDeferred<Unit>()
+        val allowContinuation = CompletableDeferred<Unit>()
+        val destroyCompleted = CompletableDeferred<Unit>()
+        var controllerDestroyed = false
+
+        val timeoutJobField =
+            AlarmService::class.java
+                .getDeclaredField("autoSilenceJob")
+                .apply {
+                    isAccessible = true
+                }
+
+        val absoluteTimeoutJobField =
+            AlarmService::class.java
+                .getDeclaredField("absoluteTimeoutJob")
+                .apply {
+                    isAccessible = true
+                }
+
+        try {
+            setFieldIfPresent(
+                service,
+                "testClockAndBootProvider",
+                { clock.get() }
+            )
+
+            // Step 1: Admit Alarm A
+            service.testStartAlarmCompletionLatch = startLatchA
+            service.onStartCommand(
+                AlarmFireDismissContract.startServiceIntent(
+                    context,
+                    alarmA.id,
+                    baseWallMs,
+                    expectedGeneration = alarmA.generation
+                ),
+                0,
+                1
+            )
+            awaitLatch(startLatchA)
+
+            val sessionA = checkNotNull(
+                sessionRepository.getActiveSessionsForAlarm(alarmA.id).singleOrNull()
+            )
+            assertEquals("FIRING", sessionA.sessionState)
+            assertEquals("RUNNING", sessionA.fgTimerState)
+            assertNull(sessionA.terminalReason)
+            aSessionId.complete(sessionA.sessionId)
+            assertEquals(alarmA.id, AlarmService.activeAlarm.get()?.alarmId)
+
+            // Step 2: Advance clock by 1 second and Admit Alarm B (Preemption)
+            val priorClock1 = clock.get()
+            clock.set(
+                Triple(
+                    priorClock1.first + 1000L,
+                    priorClock1.second + 1000L,
+                    priorClock1.third
+                )
+            )
+
+            service.testBeforeAudioStartHook = {
+                val currentActive = AlarmService.activeAlarm.get()
+                if (currentActive?.alarmId == alarmB.id) {
+                    val sessionB = sessionRepository.getActiveSessionsForAlarm(alarmB.id).single()
+
+                    assertTrue(
+                        "A admission must already be recorded",
+                        aSessionId.isCompleted
+                    )
+
+                    val sessionAAtPreemption =
+                        checkNotNull(
+                            sessionRepository.getSessionById(
+                                aSessionId.await()
+                            )
+                        )
+
+                    assertEquals(
+                        "FIRING",
+                        sessionAAtPreemption.sessionState
+                    )
+
+                    assertEquals(
+                        "PAUSED_BG",
+                        sessionAAtPreemption.fgTimerState
+                    )
+
+                    assertNull(
+                        sessionAAtPreemption.terminalReason
+                    )
+
+                    assertEquals(
+                        "FIRING",
+                        sessionB.sessionState
+                    )
+
+                    assertEquals(
+                        "RUNNING",
+                        sessionB.fgTimerState
+                    )
+
+                    assertNull(
+                        sessionB.terminalReason
+                    )
+
+                    val envelopeAtPreemption =
+                        checkNotNull(
+                            AlarmService.activeCanonicalEnvelope.value
+                        )
+
+                    assertEquals(
+                        sessionB.sessionId,
+                        envelopeAtPreemption.sessionId
+                    )
+
+                    assertTrue(
+                        envelopeAtPreemption.hasOperationalLease
+                    )
+
+                    assertTrue(
+                        "Preemption must be verified exactly once",
+                        preemptionVerified.complete(Unit)
+                    )
+
+                    println(
+                        "ACX_E27: PREEMPTION_VERIFIED_BEFORE_CLOCK_ADVANCE" +
+                            " aSessionId=${sessionAAtPreemption.sessionId}" +
+                            " aState=${sessionAAtPreemption.sessionState}" +
+                            " aFgTimer=${sessionAAtPreemption.fgTimerState}" +
+                            " bSessionId=${sessionB.sessionId}" +
+                            " bState=${sessionB.sessionState}" +
+                            " bFgTimer=${sessionB.fgTimerState}"
+                    )
+
+                    val snapshot = com.squareup.moshi.Moshi.Builder()
+                        .build()
+                        .adapter(com.sysadmindoc.alarmclock.data.local.entity.AlarmConfigurationSnapshot::class.java)
+                        .fromJson(sessionB.configurationSnapshotJson)
+
+                    val actualSnapshot = checkNotNull(snapshot)
+                    assertEquals(10, actualSnapshot.autoSilenceMinutes)
+
+                    val budgetMs = 600_000L
+                    val consumedMs = sessionB.fgAccumulatedElapsedMs
+                    val targetElapsed = sessionB.fgSegmentStartElapsedMs + (budgetMs - consumedMs)
+                    val priorClock2 = clock.get()
+                    val delta = targetElapsed - priorClock2.second
+
+                    if (delta >= 0L) {
+                        clock.set(
+                            Triple(
+                                priorClock2.first + delta,
+                                targetElapsed,
+                                priorClock2.third
+                            )
+                        )
+
+                        println(
+                            "ACX_E25: B_CLOCK_ADVANCED" +
+                                " budgetMs=$budgetMs" +
+                                " consumedMs=$consumedMs" +
+                                " targetElapsed=$targetElapsed" +
+                                " delta=$delta"
+                        )
+                    }
+
+                    bAdmittedSessionId.complete(sessionB.sessionId)
+                } else if (currentActive?.alarmId == alarmA.id && bAdmittedSessionId.isCompleted) {
+                    aPromotionHookReached.complete(Unit)
+                }
+            }
+
+            service.testOnBridgeBoundaryChecked =
+                { action, active ->
+                    if (
+                        action == BridgeAction.AUTO_END_TIMEOUT &&
+                        active
+                    ) {
+                        val publishedAlarm =
+                            AlarmService.activeAlarm.get()
+
+                        val publishedEnvelope =
+                            AlarmService.activeCanonicalEnvelope.value
+
+                        assertEquals(
+                            "Timeout MUST belong to alarm B",
+                            alarmB.id,
+                            publishedAlarm?.alarmId
+                        )
+
+                        assertTrue(
+                            "B admission MUST already be recorded",
+                            bAdmittedSessionId.isCompleted
+                        )
+
+                        assertNotNull(
+                            "B published envelope MUST exist",
+                            publishedEnvelope
+                        )
+
+                        @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+                        assertEquals(
+                            "Captured timeout must belong to admitted B session",
+                            bAdmittedSessionId.getCompleted(),
+                            publishedEnvelope?.sessionId
+                        )
+
+                        assertTrue(
+                            publishedEnvelope?.hasOperationalLease == true
+                        )
+
+                        val actualBridgeLease =
+                            checkNotNull(
+                                activeBridge.currentOwnerLeaseOrNull()
+                            )
+
+                        assertEquals(
+                            publishedEnvelope?.sessionId,
+                            actualBridgeLease.sessionId
+                        )
+
+                        assertEquals(
+                            publishedEnvelope?.ownerLeaseEpoch,
+                            actualBridgeLease.ownerEpoch
+                        )
+
+                        assertTrue(
+                            activeBridge.isOwnerLeaseCurrent(
+                                actualBridgeLease
+                            )
+                        )
+
+                        println(
+                            "ACX_E33: EXACT_BRIDGE_OWNER_VERIFIED" +
+                                " position=$position" +
+                                " sessionId=${actualBridgeLease.sessionId}" +
+                                " ownerEpoch=${actualBridgeLease.ownerEpoch}" +
+                                " bridgeIdentity=${System.identityHashCode(activeBridge)}"
+                        )
+
+                        val currentJob =
+                            checkNotNull(
+                                timeoutJobField.get(service)
+                                    as? kotlinx.coroutines.Job
+                            )
+
+                        assertTrue(
+                            "B timeout job MUST not yet be completed",
+                            !currentJob.isCompleted
+                        )
+
+                        assertTrue(
+                            "B timeout job MUST be captured once",
+                            capturedBTimeoutJob.complete(currentJob)
+                        )
+
+                        currentJob.invokeOnCompletion { cause ->
+                            capturedBCompletionCause.complete(cause)
+                        }
+
+                        println(
+                            "ACX_E26: B_TIMEOUT_JOB_CAPTURED" +
+                                " alarmId=${publishedAlarm?.alarmId}" +
+                                " sessionId=${publishedEnvelope?.sessionId}" +
+                                " jobIdentity=${System.identityHashCode(currentJob)}"
+                        )
+
+                        val isMain =
+                            android.os.Looper.myLooper() ==
+                                android.os.Looper.getMainLooper()
+
+                        println(
+                            "ACX_E25: B_TIMEOUT_BOUNDARY" +
+                                " thread=${Thread.currentThread().name}" +
+                                " isMain=$isMain"
+                        )
+
+                        bTimeoutBoundaryReached.complete(
+                            isMain
+                        )
+                    }
+                }
+
+            setupHooks(
+                service,
+                activeBridge,
+                destroyBoundaryReached,
+                allowContinuation,
+                destroyCompleted
+            )
+
+            val configuredPromotionHook =
+                checkNotNull(
+                    service.testBeforeLifoPromotionHook
+                )
+
+            service.testBeforeLifoPromotionHook = {
+                val isMain =
+                    android.os.Looper.myLooper() ==
+                        android.os.Looper.getMainLooper()
+
+                val audioStarted =
+                    service.testAudioStarted.get()
+
+                val vibrationStarted =
+                    service.testVibrationStarted.get()
+
+                assertTrue(
+                    "Timeout teardown must reach promotion on Main",
+                    isMain
+                )
+
+                assertFalse(
+                    "Old audio must stop before promotion",
+                    audioStarted
+                )
+
+                assertFalse(
+                    "Old vibration must stop before promotion",
+                    vibrationStarted
+                )
+
+                assertTrue(
+                    "Teardown witness must complete exactly once",
+                    teardownBoundaryReached.complete(
+                        Triple(
+                            isMain,
+                            audioStarted,
+                            vibrationStarted
+                        )
+                    )
+                )
+
+                println(
+                    "ACX_E33: COMMON_TEARDOWN_VERIFIED" +
+                        " position=$position" +
+                        " isMain=$isMain" +
+                        " audioStarted=$audioStarted" +
+                        " vibrationStarted=$vibrationStarted"
+                )
+
+                configuredPromotionHook.invoke()
+            }
+
+            service.testStartAlarmCompletionLatch = startLatchB
+            service.onStartCommand(
+                AlarmFireDismissContract.startServiceIntent(
+                    context,
+                    alarmB.id,
+                    baseWallMs + 1000L,
+                    expectedGeneration = alarmB.generation
+                ),
+                0,
+                2
+            )
+            awaitLatch(startLatchB)
+
+            assertTrue(
+                "Preemption MUST have been verified before timeout",
+                preemptionVerified.isCompleted
+            )
+
+            preemptionVerified.await()
+
+            kotlinx.coroutines.withTimeout(10_000L) {
+                while (
+                    !bTimeoutBoundaryReached.isCompleted ||
+                    !teardownBoundaryReached.isCompleted ||
+                    !destroyBoundaryReached.isCompleted
+                ) {
+                    org.robolectric.shadows.ShadowLooper
+                        .idleMainLooper()
+
+                    kotlinx.coroutines.delay(10L)
+                }
+            }
+
+            assertFalse(
+                "B timeout must originate on worker",
+                bTimeoutBoundaryReached.await()
+            )
+
+            assertTrue(
+                "Original B job must be captured",
+                capturedBTimeoutJob.isCompleted
+            )
+
+            val originalBJob =
+                capturedBTimeoutJob.await()
+
+            val terminalBBeforeDestroy =
+                checkNotNull(
+                    sessionRepository.getSessionById(
+                        bAdmittedSessionId.await()
+                    )
+                )
+
+            assertEquals(
+                "COMPLETED",
+                terminalBBeforeDestroy.sessionState
+            )
+
+            assertEquals(
+                "AUTO_END",
+                terminalBBeforeDestroy.terminalReason
+            )
+
+            val backgroundABeforeDestroy =
+                checkNotNull(
+                    sessionRepository.getSessionById(
+                        aSessionId.await()
+                    )
+                )
+
+            assertEquals(
+                "FIRING",
+                backgroundABeforeDestroy.sessionState
+            )
+
+            assertNull(
+                backgroundABeforeDestroy.terminalReason
+            )
+
+            assertFalse(
+                "A must not have been promoted before destroy",
+                aPromotionHookReached.isCompleted
+            )
+
+            println(
+                "ACX_E29: PRE_DESTROY_WITNESS" +
+                    " position=$position" +
+                    " aState=${backgroundABeforeDestroy.sessionState}" +
+                    " aFgTimer=${backgroundABeforeDestroy.fgTimerState}" +
+                    " bState=${terminalBBeforeDestroy.sessionState}" +
+                    " bReason=${terminalBBeforeDestroy.terminalReason}"
+            )
+
+            assertEquals(
+                android.os.Looper.getMainLooper(),
+                android.os.Looper.myLooper()
+            )
+
+            controller.destroy()
+
+            controllerDestroyed = true
+
+            destroyCompleted.complete(Unit)
+
+            println(
+                "ACX_E29: SERVICE_DESTROY_COMPLETED"
+            )
+
+            val envelopeAfterDestroy =
+                AlarmService.activeCanonicalEnvelope.value
+
+            assertFalse(
+                "Destroyed service must not retain an operational envelope",
+                envelopeAfterDestroy?.hasOperationalLease == true
+            )
+
+            assertFalse(
+                service.testAudioStarted.get()
+            )
+
+            assertFalse(
+                service.testVibrationStarted.get()
+            )
+
+            allowContinuation.complete(Unit)
+
+            kotlinx.coroutines.withTimeout(5_000L) {
+                while (!capturedBCompletionCause.isCompleted) {
+                    org.robolectric.shadows.ShadowLooper
+                        .idleMainLooper()
+
+                    kotlinx.coroutines.delay(10L)
+                }
+            }
+
+            val completionCause =
+                capturedBCompletionCause.await()
+
+            assertTrue(
+                "Original B timeout job must be completed",
+                originalBJob.isCompleted
+            )
+
+            if (completionCause == null) {
+                assertFalse(
+                    "Normally completed B job must not be cancelled",
+                    originalBJob.isCancelled
+                )
+            } else {
+                assertTrue(
+                    "Old B job must not terminate with an unexpected exception: $completionCause",
+                    completionCause is java.util.concurrent.CancellationException
+                )
+
+                val seenCauses =
+                    java.util.Collections.newSetFromMap(
+                        java.util.IdentityHashMap<Throwable, Boolean>()
+                    )
+
+                var nestedCause: Throwable? =
+                    completionCause
+
+                while (nestedCause != null) {
+                    val currentCause =
+                        checkNotNull(nestedCause)
+
+                    assertTrue(
+                        "Completion cause chain must not contain a cycle",
+                        seenCauses.add(currentCause)
+                    )
+
+                    assertTrue(
+                        "Cancellation chain must not conceal a non-cancellation failure: $currentCause",
+                        currentCause is java.util.concurrent.CancellationException
+                    )
+
+                    assertTrue(
+                        "Cancellation must not conceal suppressed failures",
+                        currentCause.suppressed.isEmpty()
+                    )
+
+                    nestedCause = currentCause.cause
+                }
+
+                assertTrue(
+                    "B job must expose cancelled state",
+                    originalBJob.isCancelled
+                )
+            }
+
+            println(
+                "ACX_E28: B_JOB_COMPLETION_CAUSE" +
+                    " completed=${originalBJob.isCompleted}" +
+                    " cancelled=${originalBJob.isCancelled}" +
+                    " causeType=${completionCause?.javaClass?.name ?: "NONE"}" +
+                    " causeMessage=${completionCause?.message ?: "NONE"}"
+            )
+
+            org.robolectric.shadows.ShadowLooper
+                .idleMainLooper()
+
+            // COMMON FINAL WITNESS (READBACK BEFORE SAFETY ASSERTIONS)
+            val finalHookReached = aPromotionHookReached.isCompleted
+            val finalEnvelope = AlarmService.activeCanonicalEnvelope.value
+            val finalAlarm = AlarmService.activeAlarm.get()
+            val finalBridgeLease = activeBridge.currentOwnerLeaseOrNull()
+            val audioStarted = service.testAudioStarted.get()
+            val vibrationStarted = service.testVibrationStarted.get()
+            val postDestroyAutoEndJob = timeoutJobField.get(service) as? kotlinx.coroutines.Job
+            val postDestroyAbsoluteJob = absoluteTimeoutJobField.get(service) as? kotlinx.coroutines.Job
+            val preservedSessionA = checkNotNull(sessionRepository.getSessionById(aSessionId.await()))
+            val finalSessionB = checkNotNull(sessionRepository.getSessionById(bAdmittedSessionId.await()))
+
+            println(
+                "ACX_E31: FINAL_DESTROY_WITNESS" +
+                    " position=$position" +
+                    " fixtureBridgeIdentity=${System.identityHashCode(activeBridge)}" +
+                    " originalBJobCompleted=${originalBJob.isCompleted}" +
+                    " completionCauseType=${completionCause?.javaClass?.name ?: "NONE"}" +
+                    " promotionHookReached=$finalHookReached" +
+                    " activeAlarmId=${finalAlarm?.alarmId}" +
+                    " operationalEnvelope=${finalEnvelope?.hasOperationalLease}" +
+                    " bridgeOwnerSessionId=${finalBridgeLease?.sessionId}" +
+                    " bridgeOwnerEpoch=${finalBridgeLease?.ownerEpoch}" +
+                    " audioStarted=$audioStarted" +
+                    " vibrationStarted=$vibrationStarted" +
+                    " autoEndActive=${postDestroyAutoEndJob?.isActive}" +
+                    " absoluteTimeoutActive=${postDestroyAbsoluteJob?.isActive}" +
+                    " aState=${preservedSessionA.sessionState}" +
+                    " aFgTimer=${preservedSessionA.fgTimerState}" +
+                    " aTerminalReason=${preservedSessionA.terminalReason}" +
+                    " aFgAccumulatedElapsedMs=${preservedSessionA.fgAccumulatedElapsedMs}" +
+                    " aFgSegmentStartElapsedMs=${preservedSessionA.fgSegmentStartElapsedMs}" +
+                    " bState=${finalSessionB.sessionState}" +
+                    " bTerminalReason=${finalSessionB.terminalReason}"
+            )
+
+            // COMMON SAFETY ASSERTIONS
+            assertFalse(
+                "Destroyed service must not reach A firing effects",
+                finalHookReached
+            )
+
+            assertFalse(
+                "Destroyed service must not publish an operational envelope",
+                finalEnvelope?.hasOperationalLease == true
+            )
+
+            assertNull(
+                "Destroyed service must not retain a bridge owner",
+                activeBridge.currentOwnerLeaseOrNull()
+            )
+
+            assertNull(
+                "Destroyed service must not publish successor active alarm",
+                finalAlarm
+            )
+
+            assertFalse(
+                "Destroyed service must not restart audio",
+                audioStarted
+            )
+
+            assertFalse(
+                "Destroyed service must not restart vibration",
+                vibrationStarted
+            )
+
+            assertFalse(
+                "Destroyed service must not retain AutoEnd job",
+                postDestroyAutoEndJob?.isActive == true
+            )
+
+            assertFalse(
+                "Destroyed service must not retain Absolute job",
+                postDestroyAbsoluteJob?.isActive == true
+            )
+
+            assertEquals(
+                "A same session must remain preserved",
+                aSessionId.await(),
+                preservedSessionA.sessionId
+            )
+
+            assertEquals(
+                "FIRING",
+                preservedSessionA.sessionState
+            )
+
+            assertNull(
+                preservedSessionA.terminalReason
+            )
+
+            assertEquals(
+                "COMPLETED",
+                finalSessionB.sessionState
+            )
+
+            assertEquals(
+                "AUTO_END",
+                finalSessionB.terminalReason
+            )
+
+            assertEquals(
+                "Destroyed service must leave A FG timer paused without dead-service accumulation",
+                "PAUSED_BG",
+                preservedSessionA.fgTimerState
+            )
+
+            assertEquals(
+                1_000L,
+                preservedSessionA.fgAccumulatedElapsedMs
+            )
+
+            assertEquals(
+                -1L,
+                preservedSessionA.fgSegmentStartElapsedMs
+            )
+
+            assertEquals(
+                -1L,
+                preservedSessionA.fgSegmentBootCount
+            )
+
+            if (position == "BEFORE_RECONCILE") {
+                assertEquals(
+                    "Pre-reconcile fence must leave A sessionVersion untouched",
+                    1L,
+                    preservedSessionA.sessionVersion
+                )
+            }
+
+            val recoveryProjection =
+                activeBridge.projectForegroundOwnerReadOnly(
+                    nowWallClockMs = clock.get().first + 900_000L,
+                    elapsedRealtimeMs = clock.get().second + 900_000L,
+                    bootCount = clock.get().third
+                )
+
+            assertTrue(
+                "Dead-service elapsed time must not falsely expire A during recovery: $recoveryProjection",
+                recoveryProjection is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.ForegroundOwner &&
+                    recoveryProjection.session.sessionId == preservedSessionA.sessionId &&
+                    recoveryProjection.isRingingEligible &&
+                    recoveryProjection.session.fgTimerState == "PAUSED_BG" &&
+                    recoveryProjection.session.fgAccumulatedElapsedMs == 1_000L &&
+                    recoveryProjection.session.fgSegmentStartElapsedMs == -1L
+            )
+
+        } finally {
+            activeBridge.testBeforeReconcileHook = null
+            activeBridge.testAfterReconcileBeforeLeaseHook = null
+            allowContinuation.complete(Unit)
+
+            if (!controllerDestroyed) {
+                controller.destroy()
+            }
+        }
+    }
+
+    @Test
+    fun T05_destroyDuringTimeoutDoesNotPromoteNewOwner() {
+        runDestroyRaceBoundaryTest("PRE_ELECTION") { service, _, destroyBoundaryReached, allowContinuation, destroyCompleted ->
+            service.testBeforeLifoPromotionHook = {
+                val isMain = android.os.Looper.myLooper() == android.os.Looper.getMainLooper()
+                val audioStarted = service.testAudioStarted.get()
+                val vibrationStarted = service.testVibrationStarted.get()
+
+                assertTrue("Timeout teardown must reach promotion on Main", isMain)
+                assertFalse("B audio must stop before promotion", audioStarted)
+                assertFalse("B vibration must stop before promotion", vibrationStarted)
+
+                assertTrue("Destroy boundary must be reached once", destroyBoundaryReached.complete(Unit))
+                println("ACX_E31: DESTROY_BOUNDARY position=PRE_ELECTION")
+
+                allowContinuation.await()
+                assertTrue("Service destroy must complete before release", destroyCompleted.isCompleted)
+            }
+        }
+    }
+
+    @Test
+    fun T05B_destroyBeforeElectionReconcileDoesNotAcquireOwner() {
+        runDestroyRaceBoundaryTest("BEFORE_RECONCILE") { service, activeBridge, destroyBoundaryReached, allowContinuation, destroyCompleted ->
+            service.testBeforeLifoPromotionHook = {
+                activeBridge.testBeforeReconcileHook = {
+                    assertTrue("Destroy boundary must be reached once", destroyBoundaryReached.complete(Unit))
+                    println("ACX_E31: DESTROY_BOUNDARY position=BEFORE_RECONCILE")
+                    allowContinuation.await()
+                    assertTrue("Service destroy must complete before release", destroyCompleted.isCompleted)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun T05C_destroyAfterElectionReconcileDoesNotAcquireOwner() {
+        runDestroyRaceBoundaryTest("AFTER_RECONCILE_BEFORE_LEASE") { service, activeBridge, destroyBoundaryReached, allowContinuation, destroyCompleted ->
+            service.testBeforeLifoPromotionHook = {
+                activeBridge.testAfterReconcileBeforeLeaseHook = {
+                    assertTrue("Destroy boundary must be reached once", destroyBoundaryReached.complete(Unit))
+                    println("ACX_E31: DESTROY_BOUNDARY position=AFTER_RECONCILE_BEFORE_LEASE")
+                    allowContinuation.await()
+                    assertTrue("Service destroy must complete before release", destroyCompleted.isCompleted)
+                }
+            }
+        }
+    }
+
+    // E36 T04: Stale AutoEnd timeout from old Owner A resumes after B acquires Owner, reaches real Bridge guard,
+    // is rejected as FailClosedRejected(STALE_OR_INVALID_OWNER_LEASE), and preserves B's session/lease/timer/output
+    @Test
+    fun T04_delayedAutoEndTimeoutHitsRealGuardAndPreservesSuccessorOwnerB() = runBlocking {
+        val tA = baseWallMs
+        val tB = tA + 61_000L
+        val alarmA = saveTestAlarm(alarmId = 97_120L, generation = 1, revision = 1, nextTriggerTime = tA, repeating = false)
+        val alarmB = saveTestAlarm(alarmId = 97_121L, generation = 1, revision = 1, nextTriggerTime = tB, repeating = false)
+        val fireIdA = AlarmFireDismissContract.fireId(alarmA.id, tA)
+        val fireIdB = AlarmFireDismissContract.fireId(alarmB.id, tB)
+
+        val bridgeSpy = spyk(activeBridge)
+        val recordedTimeoutOutcomes = java.util.Collections.synchronizedList(mutableListOf<SessionBridgeOutcome>())
+        val timeoutOutcomeObserved = CompletableDeferred<Unit>()
+        coEvery { bridgeSpy.onAutoEndTimeout(any()) } coAnswers {
+            val outcome = callOriginal()
+            recordedTimeoutOutcomes.add(outcome)
+            timeoutOutcomeObserved.complete(Unit)
+            outcome
+        }
+
+        val clock1 = java.util.concurrent.atomic.AtomicReference(Triple(tA, baseElapsedMs, baseBootCount))
+        val clock2 = java.util.concurrent.atomic.AtomicReference(Triple(tB, baseElapsedMs + 61_000L, baseBootCount))
+        val prefs1Min = buildPreferencesMock(autoSilenceMinutes = 1)
+        val prefs10Min = buildPreferencesMock(autoSilenceMinutes = 10)
+
+        val (controller1, service1) = buildService(
+            bridgeProvider = { bridgeSpy },
+            prefsOverride = prefs1Min,
+            schedulerOverride = buildRealScheduler(prefs = prefs1Min)
+        )
+        setFieldIfPresent(service1, "testClockAndBootProvider", { clock1.get() })
+
+        val (controller2, service2) = buildService(
+            bridgeProvider = { bridgeSpy },
+            prefsOverride = prefs10Min,
+            schedulerOverride = buildRealScheduler(prefs = prefs10Min)
+        )
+        setFieldIfPresent(service2, "testClockAndBootProvider", { clock2.get() })
+
+        val timeoutJobField = AlarmService::class.java.getDeclaredField("autoSilenceJob").apply { isAccessible = true }
+        val allowOldTimeoutToCallBridge = CompletableDeferred<Unit>()
+        val oldTimeoutBoundaryReached = CompletableDeferred<Unit>()
+
+        try {
+            // Step 1: Service 1 admits A (ownerEpoch = 1); advance clock1 right before autoSilenceJob schedules so it hits AUTO_END_TIMEOUT immediately
+            service1.testBeforeAudioStartHook = {
+                clock1.set(Triple(tA + 60_000L, baseElapsedMs + 60_000L, baseBootCount))
+            }
+            service1.testOnBridgeBoundaryChecked = { action, active ->
+                if (action == BridgeAction.AUTO_END_TIMEOUT && active && !oldTimeoutBoundaryReached.isCompleted) {
+                    oldTimeoutBoundaryReached.complete(Unit)
+                    runBlocking { allowOldTimeoutToCallBridge.await() }
+                }
+            }
+            val startLatchA = CompletableDeferred<Unit>()
+            service1.testStartAlarmCompletionLatch = startLatchA
+            service1.onStartCommand(
+                AlarmFireDismissContract.startServiceIntent(context, alarmA.id, tA, fireIdA, expectedGeneration = alarmA.generation),
+                0,
+                1
+            )
+            awaitLatch(startLatchA)
+            awaitLatch(oldTimeoutBoundaryReached)
+
+            val sessionABefore = sessionRepository.getActiveSessionsForAlarm(alarmA.id).single()
+            val leaseA = service1.currentCanonicalOwnerLeaseForTesting()!!
+            val oldJobA = timeoutJobField.get(service1) as kotlinx.coroutines.Job
+            assertEquals(1L, leaseA.ownerEpoch)
+
+            // Step 2: While A's timeout worker is paused right before bridge.onAutoEndTimeout, Service 2 legitimately acquires Owner B
+            val startLatchB = CompletableDeferred<Unit>()
+            service2.testStartAlarmCompletionLatch = startLatchB
+            service2.onStartCommand(
+                AlarmFireDismissContract.startServiceIntent(context, alarmB.id, tB, fireIdB, expectedGeneration = alarmB.generation),
+                0,
+                2
+            )
+            awaitLatch(startLatchB)
+
+            val sessionBBefore = sessionRepository.getActiveSessionsForAlarm(alarmB.id).single()
+            val leaseB = service2.currentCanonicalOwnerLeaseForTesting()!!
+            val jobB = timeoutJobField.get(service2) as kotlinx.coroutines.Job
+            assertTrue("Owner B must receive higher ownerEpoch than A", leaseB.ownerEpoch > leaseA.ownerEpoch)
+            assertTrue("B autoSilenceJob must be active", jobB.isActive)
+
+            // Step 3: Resume A's delayed timeout -> hits real Bridge guard and MUST fail closed without harming B
+            allowOldTimeoutToCallBridge.complete(Unit)
+            awaitLatch(timeoutOutcomeObserved)
+            repeat(5) {
+                ShadowLooper.idleMainLooper()
+                delay(10L)
+            }
+
+            // Mandatory 9-field readback BEFORE teardown
+            val sessionAAfter = checkNotNull(sessionRepository.getSessionById(sessionABefore.sessionId))
+            val sessionBAfter = checkNotNull(sessionRepository.getSessionById(sessionBBefore.sessionId))
+            val currentBridgeLease = checkNotNull(bridgeSpy.currentOwnerLeaseOrNull())
+            val currentEnvelope = checkNotNull(AlarmService.activeCanonicalEnvelope.value)
+            val currentActiveAlarm = checkNotNull(AlarmService.activeAlarm.get())
+            val oldTimeoutOutcome = recordedTimeoutOutcomes.single()
+            val currentJobB = checkNotNull(timeoutJobField.get(service2) as? kotlinx.coroutines.Job)
+
+            println(
+                "ACX_E36_T04_READBACK:" +
+                    " oldSessionId=${sessionAAfter.sessionId}" +
+                    " currentSessionId=${sessionBAfter.sessionId}" +
+                    " oldOwnerEpoch=${leaseA.ownerEpoch}" +
+                    " currentOwnerEpoch=${currentBridgeLease.ownerEpoch}" +
+                    " oldSessionVersion=${sessionAAfter.sessionVersion}" +
+                    " currentSessionVersion=${sessionBAfter.sessionVersion}" +
+                    " oldGenRev=${sessionAAfter.generation}/${sessionAAfter.revision}" +
+                    " currentGenRev=${sessionBAfter.generation}/${sessionBAfter.revision}" +
+                    " envelopeSessionId=${currentEnvelope.sessionId}" +
+                    " envelopeEpoch=${currentEnvelope.ownerLeaseEpoch}" +
+                    " activeAlarmId=${currentActiveAlarm.alarmId}" +
+                    " oldTimeoutOutcome=$oldTimeoutOutcome" +
+                    " currentTimerJobId=${System.identityHashCode(currentJobB)}" +
+                    " currentTimerActive=${currentJobB.isActive}"
+            )
+
+            assertEquals(
+                SessionBridgeOutcome.FailClosedRejected("STALE_OR_INVALID_OWNER_LEASE"),
+                oldTimeoutOutcome
+            )
+            assertEquals(sessionBBefore.sessionId, sessionBAfter.sessionId)
+            assertEquals(AlarmSessionState.FIRING.name, sessionBAfter.sessionState)
+            assertEquals("RUNNING", sessionBAfter.fgTimerState)
+            assertNull(sessionBAfter.terminalReason)
+            assertEquals(1L, sessionBAfter.sessionVersion)
+            assertEquals(alarmB.generation, sessionBAfter.generation)
+            assertEquals(alarmB.revision, sessionBAfter.revision)
+
+            assertEquals(AlarmSessionState.FIRING.name, sessionAAfter.sessionState)
+            assertEquals("PAUSED_BG", sessionAAfter.fgTimerState)
+            assertNull(sessionAAfter.terminalReason)
+
+            assertEquals(leaseB, currentBridgeLease)
+            assertTrue(bridgeSpy.isOwnerLeaseCurrent(leaseB))
+            assertFalse(bridgeSpy.isOwnerLeaseCurrent(leaseA))
+            assertEquals(sessionBBefore.sessionId, currentEnvelope.sessionId)
+            assertEquals(leaseB.ownerEpoch, currentEnvelope.ownerLeaseEpoch)
+            assertTrue(currentEnvelope.hasOperationalLease)
+            assertEquals(alarmB.id, currentActiveAlarm.alarmId)
+            assertEquals(fireIdB, currentActiveAlarm.fireId)
+            assertEquals("FIRING", currentActiveAlarm.state)
+
+            assertTrue("Current timer job identity must remain B's job", currentJobB === jobB)
+            assertTrue("Current timer job must differ from old A job", currentJobB !== oldJobA)
+            assertTrue(currentJobB.isActive)
+            assertFalse(currentJobB.isCancelled)
+            assertFalse(currentJobB.isCompleted)
+            assertTrue(service2.testAudioStarted.get())
+            assertFalse(shadowOf(service2).isForegroundStopped)
+            assertFalse(shadowOf(service2).isStoppedBySelf)
+        } finally {
+            allowOldTimeoutToCallBridge.complete(Unit)
+            service1.testBeforeAudioStartHook = null
+            service1.testOnBridgeBoundaryChecked = null
+            controller1.destroy()
+            controller2.destroy()
+        }
+    }
+
+    // E36 T04B: Same-session Owner epoch bump (epoch 1 -> epoch 2) rejects delayed timeout from epoch 1 without terminating session
+    @Test
+    fun T04B_sameSessionEpochBumpRejectsStaleTimeout() = runBlocking {
+        val tA = baseWallMs
+        val alarmA = saveTestAlarm(alarmId = 97_122L, generation = 1, revision = 1, nextTriggerTime = tA, repeating = false)
+        val fireIdA = AlarmFireDismissContract.fireId(alarmA.id, tA)
+
+        val bridgeSpy = spyk(activeBridge)
+        val recordedTimeoutOutcomes = java.util.Collections.synchronizedList(mutableListOf<SessionBridgeOutcome>())
+        val timeoutOutcomeObserved = CompletableDeferred<Unit>()
+        coEvery { bridgeSpy.onAutoEndTimeout(any()) } coAnswers {
+            val outcome = callOriginal()
+            recordedTimeoutOutcomes.add(outcome)
+            timeoutOutcomeObserved.complete(Unit)
+            outcome
+        }
+
+        val clock1 = java.util.concurrent.atomic.AtomicReference(Triple(tA, baseElapsedMs, baseBootCount))
+        val clock2 = java.util.concurrent.atomic.AtomicReference(Triple(tA + 10_000L, baseElapsedMs + 10_000L, baseBootCount))
+        val prefs10Min = buildPreferencesMock(autoSilenceMinutes = 10)
+
+        val (controller1, service1) = buildService(
+            bridgeProvider = { bridgeSpy },
+            prefsOverride = prefs10Min,
+            schedulerOverride = buildRealScheduler(prefs = prefs10Min)
+        )
+        setFieldIfPresent(service1, "testClockAndBootProvider", { clock1.get() })
+
+        val (controller2, service2) = buildService(
+            bridgeProvider = { bridgeSpy },
+            prefsOverride = prefs10Min,
+            schedulerOverride = buildRealScheduler(prefs = prefs10Min)
+        )
+        setFieldIfPresent(service2, "testClockAndBootProvider", { clock2.get() })
+
+        val timeoutJobField = AlarmService::class.java.getDeclaredField("autoSilenceJob").apply { isAccessible = true }
+        val allowOldTimeoutToCallBridge = CompletableDeferred<Unit>()
+        val oldTimeoutBoundaryReached = CompletableDeferred<Unit>()
+
+        try {
+            service1.testBeforeAudioStartHook = {
+                clock1.set(Triple(tA + 600_000L, baseElapsedMs + 600_000L, baseBootCount))
+            }
+            service1.testOnBridgeBoundaryChecked = { action, active ->
+                if (action == BridgeAction.AUTO_END_TIMEOUT && active && !oldTimeoutBoundaryReached.isCompleted) {
+                    oldTimeoutBoundaryReached.complete(Unit)
+                    runBlocking { allowOldTimeoutToCallBridge.await() }
+                }
+            }
+            val startLatchA = CompletableDeferred<Unit>()
+            service1.testStartAlarmCompletionLatch = startLatchA
+            service1.onStartCommand(
+                AlarmFireDismissContract.startServiceIntent(context, alarmA.id, tA, fireIdA, expectedGeneration = alarmA.generation),
+                0,
+                1
+            )
+            awaitLatch(startLatchA)
+            awaitLatch(oldTimeoutBoundaryReached)
+
+            val sessionA = sessionRepository.getActiveSessionsForAlarm(alarmA.id).single()
+            val leaseEpoch1 = service1.currentCanonicalOwnerLeaseForTesting()!!
+            val oldJob = timeoutJobField.get(service1) as kotlinx.coroutines.Job
+            assertEquals(1L, leaseEpoch1.ownerEpoch)
+
+            // Service 2 recovers the exact same session -> ownerEpoch bumps 1 -> 2
+            assertTrue(service2.recoverCanonicalForegroundState())
+            val leaseEpoch2 = service2.currentCanonicalOwnerLeaseForTesting()!!
+            val newJob = timeoutJobField.get(service2) as kotlinx.coroutines.Job
+            assertEquals(sessionA.sessionId, leaseEpoch2.sessionId)
+            assertTrue("Same-session takeover by Service 2 must bump ownerEpoch", leaseEpoch2.ownerEpoch > leaseEpoch1.ownerEpoch)
+            assertTrue(newJob.isActive)
+
+            // Release epoch 1's delayed timeout -> MUST be rejected at Bridge guard
+            allowOldTimeoutToCallBridge.complete(Unit)
+            awaitLatch(timeoutOutcomeObserved)
+            repeat(5) {
+                ShadowLooper.idleMainLooper()
+                delay(10L)
+            }
+
+            val sessionAAfter = checkNotNull(sessionRepository.getSessionById(sessionA.sessionId))
+            val currentBridgeLease = checkNotNull(bridgeSpy.currentOwnerLeaseOrNull())
+            val currentEnvelope = checkNotNull(AlarmService.activeCanonicalEnvelope.value)
+            val currentActiveAlarm = checkNotNull(AlarmService.activeAlarm.get())
+            val currentJob2 = checkNotNull(timeoutJobField.get(service2) as? kotlinx.coroutines.Job)
+
+            println(
+                "ACX_E36_T04B_READBACK:" +
+                    " oldSessionId=${sessionA.sessionId}" +
+                    " currentSessionId=${sessionAAfter.sessionId}" +
+                    " oldOwnerEpoch=${leaseEpoch1.ownerEpoch}" +
+                    " currentOwnerEpoch=${currentBridgeLease.ownerEpoch}" +
+                    " sessionVersion=${sessionAAfter.sessionVersion}" +
+                    " genRev=${sessionAAfter.generation}/${sessionAAfter.revision}" +
+                    " envelopeEpoch=${currentEnvelope.ownerLeaseEpoch}" +
+                    " activeAlarmId=${currentActiveAlarm.alarmId}" +
+                    " oldTimeoutOutcome=${recordedTimeoutOutcomes.single()}" +
+                    " currentTimerJobId=${System.identityHashCode(currentJob2)}" +
+                    " currentTimerActive=${currentJob2.isActive}"
+            )
+
+            assertEquals(
+                SessionBridgeOutcome.FailClosedRejected("STALE_OR_INVALID_OWNER_LEASE"),
+                recordedTimeoutOutcomes.single()
+            )
+            assertEquals(AlarmSessionState.FIRING.name, sessionAAfter.sessionState)
+            assertEquals("RUNNING", sessionAAfter.fgTimerState)
+            assertNull(sessionAAfter.terminalReason)
+            assertEquals(leaseEpoch2, currentBridgeLease)
+            assertEquals(sessionA.sessionId, currentEnvelope.sessionId)
+            assertEquals(leaseEpoch2.ownerEpoch, currentEnvelope.ownerLeaseEpoch)
+            assertEquals(alarmA.id, currentActiveAlarm.alarmId)
+            assertTrue(currentJob2 === newJob)
+            assertTrue(currentJob2 !== oldJob)
+            assertTrue(currentJob2.isActive)
+            assertTrue(service2.testAudioStarted.get())
+        } finally {
+            allowOldTimeoutToCallBridge.complete(Unit)
+            service1.testBeforeAudioStartHook = null
+            service1.testOnBridgeBoundaryChecked = null
+            controller1.destroy()
+            controller2.destroy()
         }
     }
 }
