@@ -153,7 +153,11 @@ class AlarmService : Service() {
             FULL_SCREEN_INTENT_DENIED
         }
 
-        internal fun assessFiringUiReadiness(context: Context): FiringUiReadinessReason {
+        internal fun assessFiringUiReadiness(
+            context: Context,
+            channelId: String = CHANNEL_ALARM,
+            canUseFullScreenIntentOverride: Boolean? = null
+        ): FiringUiReadinessReason {
             if (
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                 ContextCompat.checkSelfPermission(context, android.Manifest.permission.POST_NOTIFICATIONS) !=
@@ -165,7 +169,7 @@ class AlarmService : Service() {
                 return FiringUiReadinessReason.NOTIFICATIONS_DISABLED
             }
             val nm = context.getSystemService(NotificationManager::class.java)
-            val channel = nm?.getNotificationChannel(CHANNEL_ALARM)
+            val channel = nm?.getNotificationChannel(channelId)
             if (channel != null) {
                 if (channel.importance == NotificationManager.IMPORTANCE_NONE) {
                     return FiringUiReadinessReason.NOTIFICATIONS_DISABLED
@@ -174,7 +178,10 @@ class AlarmService : Service() {
                     return FiringUiReadinessReason.ALARM_CHANNEL_IMPORTANCE_LOW
                 }
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && nm?.canUseFullScreenIntent() == false) {
+            val fsiAllowed = canUseFullScreenIntentOverride
+                ?: (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE ||
+                    nm?.canUseFullScreenIntent() != false)
+            if (!fsiAllowed) {
                 return FiringUiReadinessReason.FULL_SCREEN_INTENT_DENIED
             }
             return FiringUiReadinessReason.READY

@@ -1,5 +1,7 @@
 package com.sysadmindoc.alarmclock.directboot
 
+import android.Manifest
+import android.app.Application
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -428,12 +430,37 @@ class DirectBootB1bServiceSafetyTest {
         assertTrue(DirectBootFiredWitnessLedger.readWitnesses(deContext) is WitnessLedgerState.ValidEmpty)
     }
 
+    private fun enableReadyUiPermissionsForNormalSession() {
+        shadowOf(context.applicationContext as Application)
+            .grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        service.canUseFullScreenIntentProvider = { true }
+    }
+
+    private fun confirmNormalSessionUi(alarmId: Long, triggerTime: Long, generation: Int = 0) {
+        service.onStartCommand(
+            Intent(context, DirectBootAlarmService::class.java).apply {
+                action = DirectBootAlarmService.ACTION_CONFIRM_UI_VISIBLE
+                putExtra(DirectBootAlarmReceiver.EXTRA_ALARM_ID, alarmId)
+                putExtra(DirectBootAlarmReceiver.EXTRA_TRIGGER_TIME, triggerTime)
+                putExtra(DirectBootV2NormalIntentIdentity.EXTRA_GENERATION, generation)
+                putExtra(DirectBootV2NormalIntentIdentity.EXTRA_INSTANCE_TOKEN, "")
+                putExtra(DirectBootV2NormalIntentIdentity.EXTRA_RESTORE_EPOCH, 0L)
+                putExtra(DirectBootAlarmService.EXTRA_UI_WINDOW_FOCUSED, true)
+                putExtra(DirectBootAlarmService.EXTRA_STOP_BUTTON_VISIBLE, true)
+            },
+            0,
+            99
+        )
+    }
+
     // R10: Duplicate V1 preserves AutoStop
     @Test
     fun r10_duplicateV1_preservesAutoStop() {
+        enableReadyUiPermissionsForNormalSession()
         val trig = baseTime + 100_000L
         val v1Intent = buildLegacyV1StartIntent(1001L, trig, generation = 0)
         service.onStartCommand(v1Intent, 0, 1)
+        confirmNormalSessionUi(1001L, trig, generation = 0)
         val before = DirectBootServiceTestFixture.captureEffects(service)
 
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMinutes(5))
@@ -721,8 +748,10 @@ class DirectBootB1bServiceSafetyTest {
     // R2-05: Active Legacy V1 is not interrupted by V2 storage corruption
     @Test
     fun r2_05_activeLegacyV1_notInterruptedByV2StorageCorruption() {
+        enableReadyUiPermissionsForNormalSession()
         val v1Trig = baseTime + 205_000L
         service.onStartCommand(buildLegacyV1StartIntent(2005L, v1Trig, generation = 0), 0, 1)
+        confirmNormalSessionUi(2005L, v1Trig, generation = 0)
         val before = DirectBootServiceTestFixture.captureEffects(service)
         assertTrue(before.mediaPlayerPlaying)
         assertTrue(before.vibrating)
@@ -844,9 +873,11 @@ class DirectBootB1bServiceSafetyTest {
     // R2-09: Duplicate active V1 preserves original AutoStop deadline
     @Test
     fun r2_09_duplicateActiveV1_withCorruptV2Storage_preservesOriginalAutoStopDeadline() {
+        enableReadyUiPermissionsForNormalSession()
         val trig = baseTime + 209_000L
         val v1Intent = buildLegacyV1StartIntent(2090L, trig, generation = 0)
         service.onStartCommand(v1Intent, 0, 1)
+        confirmNormalSessionUi(2090L, trig, generation = 0)
         val before = DirectBootServiceTestFixture.captureEffects(service)
         val originalCb = before.autoStopRunnable
         assertNotNull(originalCb)

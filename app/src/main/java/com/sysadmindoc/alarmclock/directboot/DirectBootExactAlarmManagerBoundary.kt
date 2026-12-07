@@ -155,7 +155,11 @@ object DirectBootV2ShowIntentFactory {
         val intent = DirectBootAlarmActivity.intent(
             context = context,
             alarmId = identity.alarmId,
-            timeLabel = ""
+            timeLabel = "",
+            generation = identity.generation,
+            instanceToken = identity.instanceToken,
+            restoreEpoch = identity.restoreEpoch,
+            triggerTime = identity.triggerTime
         )
         intent.data = createShowUri(identity)
         return intent
