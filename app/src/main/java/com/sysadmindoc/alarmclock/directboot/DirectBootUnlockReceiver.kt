@@ -7,6 +7,7 @@ import android.util.Log
 import androidx.annotation.VisibleForTesting
 import androidx.core.os.UserManagerCompat
 import com.sysadmindoc.alarmclock.data.local.AlarmDatabase
+import com.sysadmindoc.alarmclock.util.StartupIsolationGate
 import com.sysadmindoc.alarmclock.worker.AlarmHealthWorker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -32,6 +33,10 @@ import kotlinx.coroutines.withTimeout
 class DirectBootUnlockReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
+        if (StartupIsolationGate.isIsolated()) {
+            Log.i(TAG, "StartupIsolationGate active; ignoring ${intent.action}")
+            return
+        }
         if (intent.action != Intent.ACTION_USER_UNLOCKED) return
 
         if (!UserManagerCompat.isUserUnlocked(context)) {

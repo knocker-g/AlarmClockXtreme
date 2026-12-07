@@ -10,9 +10,13 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.hilt.work.HiltWorkerFactory
 import androidx.work.Configuration
+import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.ListenableWorker
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
+import androidx.work.WorkerFactory
+import androidx.work.WorkerParameters
 import com.sysadmindoc.alarmclock.data.backup.RestoreJournalCoordinator
 import com.sysadmindoc.alarmclock.data.local.DatabaseCompatibilityGate
 import com.sysadmindoc.alarmclock.data.local.DatabaseCompatibilityStatus
@@ -22,6 +26,7 @@ import com.sysadmindoc.alarmclock.service.AlarmService
 import com.sysadmindoc.alarmclock.service.NextAlarmNotifier
 import com.sysadmindoc.alarmclock.service.YouTubeDownloadInitializer
 import com.sysadmindoc.alarmclock.util.ReliabilityDoctor
+import com.sysadmindoc.alarmclock.util.StartupIsolationGate
 import com.sysadmindoc.alarmclock.wear.WearNextAlarmBridge
 import com.sysadmindoc.alarmclock.worker.AlarmHealthWorker
 import com.sysadmindoc.alarmclock.worker.CalendarAutoAlarmWorker
@@ -62,9 +67,33 @@ class AlarmClockApp : Application(), Configuration.Provider {
     private var startedNextAlarmNotifier: NextAlarmNotifier? = null
 
     override val workManagerConfiguration: Configuration
-        get() = Configuration.Builder()
-            .setWorkerFactory(workerFactory)
-            .build()
+        get() {
+            val selectedFactory = if (StartupIsolationGate.isIsolated()) {
+                FailClosedIsolationWorkerFactory()
+            } else {
+                workerFactory
+            }
+            return Configuration.Builder()
+                .setWorkerFactory(selectedFactory)
+                .build()
+        }
+
+    private class FailClosedIsolationWorkerFactory : WorkerFactory() {
+        override fun createWorker(
+            appContext: Context,
+            workerClassName: String,
+            workerParameters: WorkerParameters
+        ): ListenableWorker {
+            StartupIsolationGate.recordUnexpectedWorkerViolation(workerClassName)
+            Log.e(
+                "AlarmClockApp",
+                "Blocked unexpected WorkManager worker during startup isolation: $workerClassName"
+            )
+            return object : CoroutineWorker(appContext, workerParameters) {
+                override suspend fun doWork(): Result = Result.retry()
+            }
+        }
+    }
 
     @EntryPoint
     @InstallIn(SingletonComponent::class)
@@ -83,6 +112,11 @@ class AlarmClockApp : Application(), Configuration.Provider {
 
     override fun onCreate() {
         super.onCreate()
+
+        if (StartupIsolationGate.isIsolated()) {
+            Log.i("AlarmClockApp", "StartupIsolationGate active; skipping unlocked/post-unlock initialization")
+            return
+        }
 
         if (!isUserUnlocked()) {
             registerPostUnlockInitializer()
