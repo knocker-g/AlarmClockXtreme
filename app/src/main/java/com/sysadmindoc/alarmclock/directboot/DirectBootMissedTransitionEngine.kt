@@ -401,6 +401,34 @@ object DirectBootMissedTransitionEngine {
                 is QueueStorageState.ValidWithItems -> Unit
             }
 
+            // Step 3b: Symmetric Cross-Lane Legacy Claim Fence under DirectBootStorageLock.lock
+            when (val legacyStatus = DirectBootLegacyClaimStore.inspectCrossLaneLegacyClaimStatusLocked(
+                context,
+                occurrenceIdentity.alarmId,
+                occurrenceIdentity.triggerTime
+            )) {
+                is CrossLaneLegacyClaimStatus.Clear -> Unit
+                is CrossLaneLegacyClaimStatus.BlockedByClaim -> {
+                    val msg = "Legacy claim already owns occurrence (${legacyStatus.keyName}, state=${legacyStatus.record.state}) for alarmId=${occurrenceIdentity.alarmId}, triggerTime=${occurrenceIdentity.triggerTime}"
+                    Log.w(TAG, "transitionMissed rejected: $msg")
+                    return@synchronized MissedTransitionResult.Rejected.ConflictingState(msg)
+                }
+                is CrossLaneLegacyClaimStatus.StorageUnverifiable -> {
+                    Log.w(TAG, "transitionMissed rejected: ${legacyStatus.storeDomain} unverifiable (${legacyStatus.reason})")
+                    return@synchronized if (legacyStatus.isUnsupportedSchema) {
+                        MissedTransitionResult.Rejected.UnsupportedSchema(
+                            domain = legacyStatus.storeDomain,
+                            found = legacyStatus.foundVersion,
+                            expected = legacyStatus.expectedVersion
+                        )
+                    } else {
+                        MissedTransitionResult.Rejected.MissedStorageCorrupt(
+                            "${legacyStatus.storeDomain} storage unverifiable: ${legacyStatus.reason}"
+                        )
+                    }
+                }
+            }
+
             // Step 4: Match Candidate Occurrence Identity Against Current Storage States
             val targetMissedRecordId = DirectBootMissedRecord.computeRecordId(
                 alarmId = occurrenceIdentity.alarmId,
