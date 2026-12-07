@@ -12,6 +12,8 @@ class AlarmEditDraftTest {
         val loaded = AlarmEditUiState(hour = 7, minute = 30, label = "Work")
 
         assertTrue(loaded.copy(label = "Gym").hasDraftChangesFrom(loaded))
+        assertTrue(loaded.copy(hour = 8).hasDraftChangesFrom(loaded))
+        assertTrue(loaded.copy(minute = 45).hasDraftChangesFrom(loaded))
         assertTrue(loaded.copy(repeatDays = setOf(java.time.DayOfWeek.MONDAY)).hasDraftChangesFrom(loaded))
         assertFalse(loaded.copy(label = "Gym").copy(label = "Work").hasDraftChangesFrom(loaded))
     }
@@ -25,6 +27,7 @@ class AlarmEditDraftTest {
             notFound = true,
             forecastDates = listOf(ForecastEntry(123L)),
             hasUnsavedChanges = true,
+            isLoaded = false,
             activeOverrideType = "TIME_OVERRIDE",
             activeOverrideTriggerTime = 12345L,
             activeOverrideBaseTriggerTime = 10000L
@@ -82,24 +85,6 @@ class AlarmEditDraftTest {
     }
 
     @Test
-    fun `alarm numpad parses and validates 24 hour times`() {
-        assertEquals(AlarmNumpadTime(7, 0), parseAlarmNumpadTime("0700", is24Hour = true, isPm = false))
-        assertEquals(AlarmNumpadTime(23, 59), parseAlarmNumpadTime("2359", is24Hour = true, isPm = false))
-        assertEquals(null, parseAlarmNumpadTime("2400", is24Hour = true, isPm = false))
-        assertEquals(null, parseAlarmNumpadTime("1260", is24Hour = true, isPm = false))
-        assertEquals(null, parseAlarmNumpadTime("700", is24Hour = true, isPm = false))
-    }
-
-    @Test
-    fun `alarm numpad converts 12 hour periods without noon or midnight drift`() {
-        assertEquals(AlarmNumpadTime(0, 0), parseAlarmNumpadTime("1200", is24Hour = false, isPm = false))
-        assertEquals(AlarmNumpadTime(12, 0), parseAlarmNumpadTime("1200", is24Hour = false, isPm = true))
-        assertEquals(AlarmNumpadTime(19, 30), parseAlarmNumpadTime("0730", is24Hour = false, isPm = true))
-        assertEquals(null, parseAlarmNumpadTime("0000", is24Hour = false, isPm = false))
-        assertEquals(null, parseAlarmNumpadTime("1300", is24Hour = false, isPm = true))
-    }
-
-    @Test
     fun `every settings section is assigned to a focused page`() {
         val expected = mapOf(
             AlarmEditorSection.LABEL to AlarmEditorPage.OVERVIEW,
@@ -136,29 +121,5 @@ class AlarmEditDraftTest {
             AlarmEditorPage.entries.toSet(),
             AlarmEditorSection.entries.map { it.page }.toSet()
         )
-    }
-
-    @Test
-    fun `numpad prefill digits round-trip through the parser`() {
-        for (hour in 0..23) {
-            for (minute in intArrayOf(0, 9, 30, 59)) {
-                assertEquals(
-                    AlarmNumpadTime(hour, minute),
-                    parseAlarmNumpadTime(
-                        formatAlarmNumpadDigits(hour, minute, is24Hour = true),
-                        is24Hour = true,
-                        isPm = false
-                    )
-                )
-                assertEquals(
-                    AlarmNumpadTime(hour, minute),
-                    parseAlarmNumpadTime(
-                        formatAlarmNumpadDigits(hour, minute, is24Hour = false),
-                        is24Hour = false,
-                        isPm = hour >= 12
-                    )
-                )
-            }
-        }
     }
 }

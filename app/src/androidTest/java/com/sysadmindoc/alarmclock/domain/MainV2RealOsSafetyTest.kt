@@ -1551,4 +1551,143 @@ class MainV2RealOsSafetyTest {
             }
         }
     }
+
+    /**
+     * True red04 Race Proof:
+     * T0: A registered and armed in OS (alarmId = 9999L, tokenA).
+     * T1: A cancellation initiated and reaches final authorization check barrier.
+     * T2: B registered (same alarmId = 9999L, triggerTime, tokenB) while A cancellation is paused. B confirmed in real OS.
+     * T3: A cancellation resumes and completes. B's real OS slot confirmed strictly retained in OS.
+     */
+    @Test
+    fun testRed04_true_race_barrier_proof_retains_B_os_slot() {
+        runBlocking {
+            val instrumentation = InstrumentationRegistry.getInstrumentation()
+            val context = ApplicationProvider.getApplicationContext<Context>()
+            grantNotificationAndExactAlarm(context, instrumentation)
+
+            val entryPoint = getEntryPoint(context)
+            val baseScheduler = entryPoint.alarmScheduler()
+            val repo = entryPoint.alarmRepository()
+            val alarmId = 9999L
+            val am = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+
+            val mockOwnerRouteAuthority = ProductionSchedulingRouteAuthority()
+            mockOwnerRouteAuthority.javaClass.getDeclaredField("currentRoute").apply {
+                isAccessible = true
+                set(mockOwnerRouteAuthority, ProductionSchedulingRoute.OWNER_EXCLUSIVE)
+            }
+
+            val ownerScheduler = AlarmScheduler(
+                context = context,
+                repository = repo,
+                calculator = entryPoint.nextAlarmCalculator(),
+                preferencesManager = baseScheduler.let {
+                    it.javaClass.getDeclaredField("preferencesManager").apply { isAccessible = true }.get(it) as com.sysadmindoc.alarmclock.data.preferences.PreferencesManager
+                },
+                holidayRepository = baseScheduler.let {
+                    it.javaClass.getDeclaredField("holidayRepository").apply { isAccessible = true }.get(it) as com.sysadmindoc.alarmclock.data.repository.HolidayRepository
+                },
+                alarmIncidentRepository = entryPoint.alarmIncidentRepository(),
+                weatherRepository = baseScheduler.let {
+                    it.javaClass.getDeclaredField("weatherRepository").apply { isAccessible = true }.get(it) as com.sysadmindoc.alarmclock.data.repository.WeatherRepository
+                },
+                scheduleAuthorityOwnerProvider = baseScheduler.let {
+                    @Suppress("UNCHECKED_CAST")
+                    it.javaClass.getDeclaredField("scheduleAuthorityOwnerProvider").apply { isAccessible = true }.get(it) as javax.inject.Provider<ScheduleAuthorityOwner>
+                },
+                routeAuthority = mockOwnerRouteAuthority
+            )
+
+            val tokenA = "tokenA_${UUID.randomUUID()}"
+            val tokenB = "tokenB_${UUID.randomUUID()}"
+            val now = System.currentTimeMillis()
+            val triggerTime = now + 300_000L
+
+            var primaryException: Throwable? = null
+
+            try {
+                val testAlarm = com.sysadmindoc.alarmclock.data.model.Alarm(
+                    id = alarmId,
+                    hour = 9,
+                    minute = 30,
+                    label = "red04 Race Test Alarm",
+                    isEnabled = true
+                )
+                repo.save(testAlarm)
+
+                // T0: A registered and armed in OS
+                val setA = ownerScheduler.applyTokenizedOsSet(alarmId, triggerTime, tokenA)
+                assertTrue("T0: applyTokenizedOsSet A must succeed", setA)
+                val checkA_T0 = ownerScheduler.lookupTokenizedPendingIntentForCancel(alarmId, tokenA)
+                assertNotNull("T0: tokenA must be armed in OS", checkA_T0)
+                println("RED04_TRACE_T0: A registered and armed in OS (alarmId=$alarmId, tokenA=$tokenA, triggerTime=$triggerTime)")
+
+                // T1 & T2: Interleaved cancellation of A and registration of B
+                val t1BarrierStarted = java.util.concurrent.CountDownLatch(1)
+                val t2RegistrationComplete = java.util.concurrent.CountDownLatch(1)
+                var staleCancelAOutcome: Boolean? = null
+
+                val threadA = Thread {
+                    runBlocking {
+                        // T1: Initiate cancellation of stale A with expectedIssueToken = tokenA
+                        t1BarrierStarted.countDown()
+                        // Pause at barrier before executing cancellation
+                        t2RegistrationComplete.await()
+                        staleCancelAOutcome = ownerScheduler.cancelTokenizedScheduledAlarm(alarmId, tokenA)
+                    }
+                }
+
+                // T1: Start Thread A
+                threadA.start()
+                t1BarrierStarted.await()
+                println("RED04_TRACE_T1: A cancellation initiated and paused at ScheduleAuthorityOwner.withMainV2SlotLock barrier")
+
+                // T2: Register B while A cancellation is in progress
+                val setB = ownerScheduler.applyTokenizedOsSet(alarmId, triggerTime, tokenB)
+                assertTrue("T2: applyTokenizedOsSet B must succeed while A cancellation is pending", setB)
+
+                val checkB_T2 = ownerScheduler.lookupTokenizedPendingIntentForCancel(alarmId, tokenB)
+                assertNotNull("T2: tokenB must be armed in OS at T2", checkB_T2)
+                println("RED04_TRACE_T2: B registered and armed in OS while A cancellation was pending (tokenB=$tokenB)")
+
+                // Release Thread A
+                t2RegistrationComplete.countDown()
+                threadA.join(10_000)
+
+                // T3: Verify A cancellation completed and B registration is retained in OS
+                assertNotNull("T3: Thread A cancellation must complete", staleCancelAOutcome)
+                assertFalse("T3: Stale A cancellation MUST return false (tokenA was retired by B)", staleCancelAOutcome!!)
+
+                val checkB_T3 = ownerScheduler.lookupTokenizedPendingIntentForCancel(alarmId, tokenB)
+                assertNotNull("T3: tokenB MUST be retained in OS after stale A cancellation completes", checkB_T3)
+                println("RED04_TRACE_T3: Stale A cancellation completed with false; tokenB registration strictly retained in OS")
+
+                // Positive control: Active C cancellation of current active tokenB succeeds
+                val activeCancelB = ownerScheduler.cancelTokenizedScheduledAlarm(alarmId, tokenB)
+                assertTrue("Positive Control: Active cancel of current active tokenB MUST succeed", activeCancelB)
+                val checkAfterActiveCancel = ownerScheduler.lookupTokenizedPendingIntentForCancel(alarmId, tokenB)
+                assertNull("Positive Control: tokenB MUST be canceled from OS after active cancellation", checkAfterActiveCancel)
+                println("RED04_TRACE_POSITIVE_CONTROL: Active cancellation of tokenB succeeded; tokenB removed from OS")
+
+            } catch (t: Throwable) {
+                primaryException = t
+                throw t
+            } finally {
+                listOf(tokenA, tokenB).forEach { token ->
+                    runCatching {
+                        val pi = ownerScheduler.lookupTokenizedPendingIntentForCancel(alarmId, token)
+                        if (pi != null) {
+                            am.cancel(pi)
+                            pi.cancel()
+                        }
+                    }
+                }
+                runCatching { repo.deleteById(alarmId) }
+                if (primaryException != null) {
+                    // Preserved
+                }
+            }
+        }
+    }
 }

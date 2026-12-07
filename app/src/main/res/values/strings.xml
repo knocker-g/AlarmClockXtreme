@@ -159,6 +159,10 @@
         <item quantity="one">%1$d retry</item>
         <item quantity="other">%1$d retries</item>
     </plurals>
+    <plurals name="firing_background_waiting_count">
+        <item quantity="one">%1$d waiting alarm</item>
+        <item quantity="other">%1$d waiting alarms</item>
+    </plurals>
     <string name="firing_default_snooze_minutes">Default snooze %1$d min</string>
     <string name="firing_ready_title">Alarm ready to dismiss</string>
     <string name="firing_ready_hold_description">You’ve cleared every required step. Hold the Dismiss button to finish, or snooze if you need a short buffer.</string>
@@ -367,10 +371,10 @@
     <string name="alarm_edit_save_changes">Save changes</string>
     <string name="alarm_edit_create">Create alarm</string>
     <string name="alarm_edit_preview_title">Alarm preview</string>
-    <string name="alarm_edit_preview_description">Tap the time or days below to shape when this alarm should ring.</string>
+    <string name="alarm_edit_preview_description">Spin the time wheels or pick repeat days below to shape when this alarm should ring.</string>
     <string name="alarm_edit_existing_status">Editing existing alarm</string>
     <string name="alarm_edit_new_status">New alarm</string>
-    <string name="alarm_edit_adjust_time_hint">Tap the time to adjust it precisely.</string>
+    <string name="alarm_edit_adjust_time_hint">Scroll hours and minutes independently.</string>
     <string name="alarm_edit_rings_in">Rings in %1$s</string>
     <string name="alarm_edit_default">Default</string>
     <string name="alarm_edit_none">None</string>
@@ -2698,5 +2702,16 @@
     <string name="upcoming_timeline_future_readonly">Future occurrence (read-only)</string>
     <string name="alarm_edit_view_upcoming_timeline">View upcoming timeline</string>
     <string name="alarm_edit_view_holiday_calendar">View holiday calendar</string>
+    <string name="time_picker_hour_wheel">Hour</string>
+    <string name="time_picker_minute_wheel">Minute</string>
+
+    <!-- Canonical Wake Check & Active Session Lock (KNO-42) -->
+    <string name="wake_check_notification_body">Confirm within %1$ds or the alarm will ring again.</string>
+    <string name="wake_check_title">Wake Check</string>
+    <string name="wake_check_started_at">Original alarm: %1$s</string>
+    <string name="wake_check_remaining_seconds">Confirm within %1$ds</string>
+    <string name="wake_check_action_wake_up">I\'m Awake</string>
+    <string name="active_session_lock_banner">This alarm is currently active and cannot be edited, disabled, or deleted until completed.</string>
+    <string name="active_session_mutation_blocked">Cannot modify an active alarm until its session completes.</string>
 </resources>
 

@@ -66,10 +66,29 @@ import com.sysadmindoc.alarmclock.ui.alarmfiring.MorningBriefingActivity
 import com.sysadmindoc.alarmclock.util.AlarmTimeFormatter
 import com.sysadmindoc.alarmclock.util.AlarmPublicText
 import com.sysadmindoc.alarmclock.wear.WearNextAlarmBridge
+import com.sysadmindoc.alarmclock.di.CanonicalSessionEntryPoint
+import com.sysadmindoc.alarmclock.data.local.entity.AlarmSessionEntity
+import com.sysadmindoc.alarmclock.data.model.AlarmOccurrenceId
+import com.sysadmindoc.alarmclock.data.preferences.AppSettings
+import com.sysadmindoc.alarmclock.domain.CanonicalSnoozeArmOutcome
+import com.sysadmindoc.alarmclock.domain.CanonicalSnoozeCancelOutcome
+import com.sysadmindoc.alarmclock.domain.CanonicalSnoozeScheduleRequest
+import com.sysadmindoc.alarmclock.domain.session.AlarmSessionRuntimeBridge
+import com.sysadmindoc.alarmclock.domain.session.AlarmSessionState
+import com.sysadmindoc.alarmclock.domain.session.BridgeAction
+import com.sysadmindoc.alarmclock.domain.session.BridgeSnoozeRequest
+import com.sysadmindoc.alarmclock.domain.session.BridgeStartRequest
+import com.sysadmindoc.alarmclock.domain.session.BridgeTerminalRequest
+import com.sysadmindoc.alarmclock.domain.session.OsSnoozeRegistrationProof
+import com.sysadmindoc.alarmclock.domain.session.SessionBridgeOutcome
+import com.sysadmindoc.alarmclock.domain.session.SessionTransitionOutcome
 import com.sysadmindoc.alarmclock.worker.WakeConfirmOccurrenceStore
 import com.sysadmindoc.alarmclock.worker.WakeConfirmWorker
 import dagger.hilt.android.AndroidEntryPoint
+import dagger.hilt.android.EntryPointAccessors
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -97,14 +116,51 @@ class AlarmService : Service() {
     @Inject lateinit var dismissActionExecutor: DismissActionExecutor
     @Inject lateinit var weatherRepository: WeatherRepository
     @Inject lateinit var calendarRepository: CalendarRepository
+    @Inject lateinit var quickAlarmScheduler: com.sysadmindoc.alarmclock.domain.QuickAlarmScheduler
+
+    private fun resolveQuickAlarmScheduler(): com.sysadmindoc.alarmclock.domain.QuickAlarmScheduler {
+        return if (::quickAlarmScheduler.isInitialized) {
+            quickAlarmScheduler
+        } else {
+            com.sysadmindoc.alarmclock.domain.QuickAlarmScheduler(this, repository)
+        }
+    }
+
+    sealed class CanonicalUiActionEvent {
+        data class Committed(
+            val alarmId: Long,
+            val sessionId: String,
+            val action: String,
+            val actionRequestId: String = "",
+            val submittedVersion: Long = 0L
+        ) : CanonicalUiActionEvent()
+
+        data class Rejected(
+            val alarmId: Long,
+            val sessionId: String?,
+            val reasonCode: String,
+            val actionRequestId: String = "",
+            val submittedVersion: Long = 0L,
+            val action: String = ""
+        ) : CanonicalUiActionEvent()
+    }
 
     companion object {
         const val ACTION_START_ALARM = "com.sysadmindoc.alarmclock.START_ALARM"
         const val ACTION_SNOOZE = "com.sysadmindoc.alarmclock.SNOOZE"
         const val ACTION_DISMISS = "com.sysadmindoc.alarmclock.DISMISS"
+        const val ACTION_WAKE_UP = "com.sysadmindoc.alarmclock.WAKE_UP"
+        const val ACTION_WAKE_CHECK_REFIRE = "com.sysadmindoc.alarmclock.WAKE_CHECK_REFIRE"
         const val ACTION_SET_CHALLENGE_DUCKING =
             "com.sysadmindoc.alarmclock.SET_CHALLENGE_DUCKING"
+        const val ACTION_CHALLENGE_ATTEMPT_PAUSE =
+            "com.sysadmindoc.alarmclock.CHALLENGE_ATTEMPT_PAUSE"
+        const val ACTION_CHALLENGE_ATTEMPT_RESUME =
+            "com.sysadmindoc.alarmclock.CHALLENGE_ATTEMPT_RESUME"
+        const val ACTION_CHALLENGE_UNLOCK =
+            "com.sysadmindoc.alarmclock.CHALLENGE_UNLOCK"
         const val EXTRA_CLAIM_NONCE = "claim_nonce"
+        const val EXTRA_UNLOCKED_CLAIM_NONCE = "unlocked_claim_nonce"
         const val EXTRA_CUSTOM_SNOOZE_MINUTES = "custom_snooze_minutes"
         const val EXTRA_SNOOZE_UNTIL_MILLIS = "snooze_until_millis"
         const val EXTRA_CHALLENGE_RETRY_COUNT = "challenge_retry_count"
@@ -234,15 +290,32 @@ class AlarmService : Service() {
             activeFallbackGenerations.clear()
         }
 
+        internal fun isUiSuppressedAsTerminal(gen: AlarmGeneration?): Boolean {
+            if (gen == null || !gen.isValid) return false
+            val reason = uiSuppressedGenerations[gen] ?: return false
+            return reason != "SNOOZED" &&
+                reason != "CLOSING_SNOOZE" &&
+                reason != "WAKE_CHECK_WAITING" &&
+                reason != "WAKE_CHECK_ACTIVE"
+        }
+
         internal fun shouldRejectFiringUiLaunch(
             alarmId: Long,
             scheduledAt: Long,
             fireId: String,
-            incomingState: String?
+            incomingState: String?,
+            ignoreLegacyActiveAlarm: Boolean = false,
+            allowSnoozedState: Boolean = false,
+            allowWakeCheckActiveState: Boolean = false
         ): String? {
             if (alarmId <= 0L) return "INVALID_ALARM_ID"
-            if (!incomingState.isNullOrBlank() && incomingState != "FIRING") {
-                return "NON_FIRING_INCOMING_STATE_$incomingState"
+            if (!incomingState.isNullOrBlank()) {
+                val allowed = incomingState == "FIRING" ||
+                    (allowSnoozedState && incomingState == "SNOOZED") ||
+                    (allowWakeCheckActiveState && incomingState == "WAKE_CHECK_ACTIVE")
+                if (!allowed) {
+                    return "NON_FIRING_INCOMING_STATE_$incomingState"
+                }
             }
             val gen = if (scheduledAt > 0L && fireId.isNotBlank()) {
                 AlarmGeneration(alarmId, scheduledAt, fireId)
@@ -250,26 +323,51 @@ class AlarmService : Service() {
                 null
             }
             if (gen != null) {
-                if (isUiSuppressedForGeneration(gen)) {
+                val suppressed = when {
+                    allowSnoozedState && incomingState == "SNOOZED" -> isUiSuppressedAsTerminal(gen)
+                    allowWakeCheckActiveState && incomingState == "WAKE_CHECK_ACTIVE" -> isUiSuppressedAsTerminal(gen)
+                    else -> isUiSuppressedForGeneration(gen)
+                }
+                if (suppressed) {
                     return "UI_SUPPRESSED_FOR_GENERATION"
                 }
                 if (AlarmServiceCallbackPolicy.defaultTracker.isFinalized(gen)) {
                     return "GENERATION_ALREADY_FINALIZED"
                 }
             }
-            val mem = activeAlarm.get()
-            if (mem != null) {
-                if (mem.state != "FIRING") {
-                    return "ACTIVE_ALARM_NOT_FIRING_${mem.state}"
-                }
-                if (gen != null && !mem.matches(gen)) {
-                    return "ACTIVE_GENERATION_MISMATCH"
-                }
-                if (gen == null && mem.alarmId != alarmId) {
-                    return "ACTIVE_ALARM_ID_MISMATCH"
+            if (!ignoreLegacyActiveAlarm) {
+                val mem = activeAlarm.get()
+                if (mem != null) {
+                    if (mem.state != "FIRING") {
+                        return "ACTIVE_ALARM_NOT_FIRING_${mem.state}"
+                    }
+                    if (gen != null && !mem.matches(gen)) {
+                        return "ACTIVE_GENERATION_MISMATCH"
+                    }
+                    if (gen == null && mem.alarmId != alarmId) {
+                        return "ACTIVE_ALARM_ID_MISMATCH"
+                    }
                 }
             }
             return null
+        }
+
+        internal fun publishExternalCanonicalEnvelope(
+            session: AlarmSessionEntity,
+            ownerLease: com.sysadmindoc.alarmclock.domain.session.ForegroundOwnerLease?
+        ) {
+            activeCanonicalEnvelope.value = AlarmFireDismissContract.CanonicalEnvelope.fromSession(
+                session = session,
+                ownerLease = ownerLease
+            )
+        }
+
+        internal fun clearExternalCanonicalEnvelopeIfMatching(sessionId: String) {
+            if (sessionId.isBlank()) return
+            val current = activeCanonicalEnvelope.value
+            if (current != null && current.sessionId == sessionId) {
+                activeCanonicalEnvelope.value = null
+            }
         }
 
         /**
@@ -280,6 +378,12 @@ class AlarmService : Service() {
          */
         @JvmField
         internal val activeAlarm = AtomicReference<ActiveAlarmSnapshot?>(null)
+
+        internal val activeCanonicalEnvelope =
+            kotlinx.coroutines.flow.MutableStateFlow<AlarmFireDismissContract.CanonicalEnvelope?>(null)
+
+        internal val canonicalUiActionEvents =
+            kotlinx.coroutines.flow.MutableSharedFlow<CanonicalUiActionEvent>(extraBufferCapacity = 16)
 
         internal val activeAlarmId: Long get() = activeAlarm.get()?.alarmId ?: -1L
 
@@ -350,9 +454,14 @@ class AlarmService : Service() {
     private var currentAlarmVolume: Int = 100
     private var currentFireId: String = ""
     private var currentScheduledAt: Long = 0L
+    @Volatile
+    private var currentAlarmDbGeneration: Int = 0
+    @Volatile
+    private var isCurrentStartSnoozeRefire: Boolean = false
     private var alarmFiredAt: Long = 0
     private var lastForegroundFsiGen: AlarmGeneration? = null
     private var autoSilenceJob: Job? = null
+    private var absoluteTimeoutJob: Job? = null
     private var backupSoundJob: Job? = null
     @Volatile
     private var backupSoundOriginalAlarmVolume: Int? = null
@@ -409,6 +518,8 @@ class AlarmService : Service() {
     @VisibleForTesting
     internal var currentActiveNonce: String? = null
     @VisibleForTesting
+    internal var currentUnlockedClaimNonce: String? = null
+    @VisibleForTesting
     internal val testAudioStarted = java.util.concurrent.atomic.AtomicBoolean(false)
     @VisibleForTesting
     internal val testVibrationStarted = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -433,6 +544,117 @@ class AlarmService : Service() {
 
     internal fun recordPlaybackState(state: PlaybackLifecycleState) {
         playbackStateHistory.add(state)
+    }
+
+    @VisibleForTesting
+    internal var testOnBridgeBoundaryChecked: ((BridgeAction, Boolean) -> Unit)? = null
+    @VisibleForTesting
+    internal var testCanonicalBridgeProvider: (() -> AlarmSessionRuntimeBridge?)? = null
+    @VisibleForTesting
+    internal var testCanonicalBridgeResolutionOverride: (() -> com.sysadmindoc.alarmclock.domain.session.CanonicalBridgeResolution)? = null
+    @VisibleForTesting
+    internal var testClockAndBootProvider: (() -> Triple<Long, Long, Long>)? = null
+    @VisibleForTesting
+    internal var testOnDismissActionCompletionLatch: CompletableDeferred<Unit>? = null
+    @VisibleForTesting
+    internal var lastCanonicalWakeCheckWaitOutcome: com.sysadmindoc.alarmclock.worker.WakeConfirmWorker.CanonicalEnqueueOutcome? = null
+    @VisibleForTesting
+    internal var testOnWakeUpActionCompletionLatch: CompletableDeferred<Unit>? = null
+    @VisibleForTesting
+    internal var testOnDuckingActionCompletionLatch: CompletableDeferred<Unit>? = null
+    @VisibleForTesting
+    internal var testOnChallengeActionCompletionLatch: CompletableDeferred<Unit>? = null
+    @VisibleForTesting
+    internal var testBeforeBridgeSnoozeHook: (suspend () -> Unit)? = null
+    @VisibleForTesting
+    internal var testBeforeBridgeSupersedeHook: (suspend () -> Unit)? = null
+    @VisibleForTesting
+    internal var testBeforeDeliverFiringEffectsHook: (suspend () -> Unit)? = null
+    @VisibleForTesting
+    internal var testBeforeAudioStartHook: (suspend () -> Unit)? = null
+    @VisibleForTesting
+    internal var testBeforeLifoPromotionHook: (suspend () -> Unit)? = null
+    @VisibleForTesting
+    internal var testTtsFactory: ((Context, TextToSpeech.OnInitListener) -> TextToSpeech?)? = null
+    private val deliveryEpoch = java.util.concurrent.atomic.AtomicLong(0L)
+    private val isServiceDestroyed = AtomicBoolean(false)
+    private val serviceInstanceToken: String = java.util.UUID.randomUUID().toString()
+    private val activeTtsShutdowns = java.util.concurrent.CopyOnWriteArraySet<() -> Unit>()
+    private val activeServiceMutex = Mutex()
+    private var currentCanonicalSession: AlarmSessionEntity? = null
+    private var currentCanonicalOwnerLease: com.sysadmindoc.alarmclock.domain.session.ForegroundOwnerLease? = null
+
+    private fun isDeliveryEpochCurrent(expectedEpoch: Long, startGen: AlarmGeneration): Boolean {
+        return !isServiceDestroyed.get() &&
+            deliveryEpoch.get() == expectedEpoch &&
+            currentGeneration()?.matches(startGen) == true
+    }
+
+    private fun shutdownAllActiveTts() {
+        val snapshot = activeTtsShutdowns.toList()
+        activeTtsShutdowns.clear()
+        snapshot.forEach { shutdown ->
+            runCatching { shutdown() }
+        }
+    }
+
+    @VisibleForTesting
+    internal fun currentCanonicalOwnerLeaseForTesting(): com.sysadmindoc.alarmclock.domain.session.ForegroundOwnerLease? =
+        currentCanonicalOwnerLease
+
+    private fun currentCanonicalEnvelope(): AlarmFireDismissContract.CanonicalEnvelope? {
+        val session = currentCanonicalSession ?: return null
+        return AlarmFireDismissContract.CanonicalEnvelope.fromSession(session, currentCanonicalOwnerLease)
+    }
+
+    private fun publishCanonicalEnvelope() {
+        activeCanonicalEnvelope.value = currentCanonicalEnvelope()
+    }
+
+    private fun resolveBridgeResolution(): com.sysadmindoc.alarmclock.domain.session.CanonicalBridgeResolution {
+        return com.sysadmindoc.alarmclock.domain.session.resolveCanonicalBridge(
+            context = this,
+            testBridgeProvider = testCanonicalBridgeProvider,
+            testResolutionOverride = testCanonicalBridgeResolutionOverride
+        )
+    }
+
+    private fun resolveActiveSessionBridge(): AlarmSessionRuntimeBridge? {
+        return (resolveBridgeResolution() as? com.sysadmindoc.alarmclock.domain.session.CanonicalBridgeResolution.Active)?.bridge
+    }
+
+    private fun isPlaybackOwnerStillCurrent(): Boolean {
+        if (isServiceDestroyed.get()) return false
+        if (currentGeneration() == null) return false
+        val activeBridge = resolveActiveSessionBridge()
+        if (activeBridge != null) {
+            if (currentCanonicalSession == null) return false
+            val lease = currentCanonicalOwnerLease ?: return false
+            if (!activeBridge.isOwnerLeaseCurrent(lease)) return false
+        }
+        return true
+    }
+
+    private fun resolveCanonicalClockAndBoot(): Triple<Long, Long, Long> {
+        testClockAndBootProvider?.let { return it() }
+        val nowWall = System.currentTimeMillis()
+        val elapsed = android.os.SystemClock.elapsedRealtime()
+        val bootCount = try {
+            android.provider.Settings.Global.getLong(
+                contentResolver,
+                android.provider.Settings.Global.BOOT_COUNT,
+                0L
+            )
+        } catch (_: Throwable) {
+            0L
+        }
+        return Triple(nowWall, elapsed, bootCount)
+    }
+
+    private fun checkCanonicalSessionBridgeBoundary(action: BridgeAction): AlarmSessionRuntimeBridge? {
+        val activeBridge = resolveActiveSessionBridge()
+        testOnBridgeBoundaryChecked?.invoke(action, activeBridge != null)
+        return activeBridge
     }
 
     internal fun getGate(): SharedOutputAuthorityGate {
@@ -467,6 +689,7 @@ class AlarmService : Service() {
                 stopAlarmPlayback(gen)
                 currentActiveNonce = null
                 currentClaimNonce = null
+                currentUnlockedClaimNonce = null
                 recordPlaybackState(PlaybackLifecycleState.STOP_CONFIRMED)
                 true
             } else {
@@ -627,11 +850,93 @@ class AlarmService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         try {
+        val bridgeResolution = resolveBridgeResolution()
+        if (bridgeResolution is com.sysadmindoc.alarmclock.domain.session.CanonicalBridgeResolution.DependencyFailure) {
+            val incomingGen = when (intent?.action) {
+                ACTION_START_ALARM,
+                ACTION_WAKE_CHECK_REFIRE -> AlarmGeneration.fromStartIntent(intent)
+                ACTION_SNOOZE,
+                ACTION_DISMISS,
+                ACTION_WAKE_UP,
+                ACTION_SET_CHALLENGE_DUCKING,
+                ACTION_CHALLENGE_ATTEMPT_PAUSE,
+                ACTION_CHALLENGE_ATTEMPT_RESUME,
+                ACTION_CHALLENGE_UNLOCK -> AlarmGeneration.fromActionIntent(intent)
+                else -> null
+            }
+            Log.e(TAG, "Canonical bridge dependency failure on ${intent?.action}: ${bridgeResolution.reason}")
+            recordIncidentAsync(
+                type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = "BRIDGE_DEPENDENCY_FAILURE_${intent?.action ?: "UNKNOWN"}",
+                source = "AlarmService",
+                alarmId = incomingGen?.alarmId ?: -1L,
+                fireId = incomingGen?.fireId ?: "",
+                scheduledAt = incomingGen?.scheduledAt ?: 0L
+            )
+            when (intent?.action) {
+                ACTION_START_ALARM,
+                ACTION_WAKE_CHECK_REFIRE -> testStartAlarmCompletionLatch?.complete(Unit)
+                ACTION_SNOOZE -> testOnSnoozeActionCompletionLatch?.complete(Unit)
+                ACTION_DISMISS -> testOnDismissActionCompletionLatch?.complete(Unit)
+                ACTION_WAKE_UP -> testOnWakeUpActionCompletionLatch?.complete(Unit)
+                ACTION_SET_CHALLENGE_DUCKING -> testOnDuckingActionCompletionLatch?.complete(Unit)
+                ACTION_CHALLENGE_ATTEMPT_PAUSE,
+                ACTION_CHALLENGE_ATTEMPT_RESUME,
+                ACTION_CHALLENGE_UNLOCK -> testOnChallengeActionCompletionLatch?.complete(Unit)
+            }
+            stopSelfIfIdle(startId)
+            return START_NOT_STICKY
+        }
+        val activeBridge = (bridgeResolution as? com.sysadmindoc.alarmclock.domain.session.CanonicalBridgeResolution.Active)?.bridge
         when (intent?.action) {
             ACTION_START_ALARM -> {
                 val incomingGen = AlarmGeneration.fromStartIntent(intent)
                 val currentGen = currentGeneration()
                 val decision = AlarmServiceAdmissionPolicy.classifyStart(currentGen, incomingGen)
+                val incomingExpectedGeneration = intent.getIntExtra(AlarmScheduler.EXTRA_EXPECTED_GENERATION, 0)
+
+                if (activeBridge != null && decision == StartAdmissionDecision.ADMIT_NEW) {
+                    val startGen = incomingGen!!
+                    val incomingWakeConfirmRefireCount = intent.getIntExtra(
+                        EXTRA_WAKE_CONFIRM_REFIRE_COUNT, 0
+                    )
+                    val incomingClaimNonce = intent.getStringExtra(EXTRA_CLAIM_NONCE)
+                    val incomingUnlockedClaimNonce = intent.getStringExtra(EXTRA_UNLOCKED_CLAIM_NONCE)
+                    val incomingRestoreEpoch = intent.getLongExtra(AlarmScheduler.EXTRA_RESTORE_EPOCH, 0L)
+                    val incomingIsQuick: Boolean? = if (intent.hasExtra(AlarmScheduler.EXTRA_QUICK_ALARM)) {
+                        intent.getBooleanExtra(AlarmScheduler.EXTRA_QUICK_ALARM, false)
+                    } else {
+                        null
+                    }
+                    val incomingIssueToken = intent.getStringExtra(AlarmScheduler.EXTRA_ISSUE_TOKEN)
+                        ?.takeIf { it.isNotBlank() }
+
+                    if (currentGen == null) {
+                        startForegroundWithPlaceholder(startGen, System.currentTimeMillis())
+                    }
+                    serviceScope.launch(Dispatchers.Main.immediate) {
+                        try {
+                            activeServiceMutex.withLock {
+                                handleActiveBridgeStartCommand(
+                                    activeBridge = activeBridge,
+                                    startId = startId,
+                                    startGen = startGen,
+                                    incomingWakeConfirmRefireCount = incomingWakeConfirmRefireCount,
+                                    incomingClaimNonce = incomingClaimNonce,
+                                    incomingUnlockedClaimNonce = incomingUnlockedClaimNonce,
+                                    incomingRestoreEpoch = incomingRestoreEpoch,
+                                    incomingIsQuick = incomingIsQuick,
+                                    incomingExpectedGeneration = incomingExpectedGeneration,
+                                    incomingIssueToken = incomingIssueToken
+                                )
+                            }
+                        } finally {
+                            testStartAlarmCompletionLatch?.complete(Unit)
+                        }
+                    }
+                    return START_NOT_STICKY
+                }
 
                 when (decision) {
                     StartAdmissionDecision.REJECT_INVALID -> {
@@ -648,24 +953,41 @@ class AlarmService : Service() {
                     }
                     StartAdmissionDecision.DUPLICATE_IDEMPOTENT -> {
                         val alarmId = incomingGen!!.alarmId
-                        Log.i(TAG, "Duplicate identical ACTION_START_ALARM received for alarm $alarmId. Idempotently ignoring.")
-                        recordIncidentAsync(
-                            type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
-                            status = AlarmIncidentEvent.STATUS_SUCCEEDED,
-                            reasonCode = "DUPLICATE_START_COMMAND_IGNORED",
-                            source = "AlarmService"
-                        )
+                        if (incomingExpectedGeneration > 0 && currentAlarmDbGeneration > 0 && incomingExpectedGeneration != currentAlarmDbGeneration) {
+                            Log.w(TAG, "Rejecting stale-generation duplicate ACTION_START_ALARM for alarm $alarmId (expectedGen=$incomingExpectedGeneration, activeDbGen=$currentAlarmDbGeneration)")
+                            recordIncidentAsync(
+                                type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                                status = AlarmIncidentEvent.STATUS_FAILED,
+                                reasonCode = "STALE_FIRE_REJECTED_STALE_GENERATION",
+                                source = "AlarmService",
+                                alarmId = alarmId,
+                                fireId = incomingGen.fireId,
+                                scheduledAt = incomingGen.scheduledAt
+                            )
+                        } else {
+                            Log.i(TAG, "Duplicate identical ACTION_START_ALARM received for alarm $alarmId. Idempotently ignoring.")
+                            recordIncidentAsync(
+                                type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                                status = AlarmIncidentEvent.STATUS_SUCCEEDED,
+                                reasonCode = "DUPLICATE_START_COMMAND_IGNORED",
+                                source = "AlarmService"
+                            )
+                        }
                         stopSelfIfIdle(startId)
                         return START_NOT_STICKY
                     }
                     StartAdmissionDecision.REJECT_STALE -> {
                         val alarmId = incomingGen!!.alarmId
-                        Log.w(TAG, "Rejecting stale ACTION_START_ALARM for alarm $alarmId")
+                        val isStaleGen = incomingExpectedGeneration > 0 && currentAlarmDbGeneration > 0 && incomingExpectedGeneration != currentAlarmDbGeneration
+                        Log.w(TAG, "Rejecting stale ACTION_START_ALARM for alarm $alarmId (isStaleGen=$isStaleGen)")
                         recordIncidentAsync(
                             type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
                             status = AlarmIncidentEvent.STATUS_FAILED,
-                            reasonCode = "STALE_START_COMMAND_REJECTED",
-                            source = "AlarmService"
+                            reasonCode = if (isStaleGen) "STALE_FIRE_REJECTED_STALE_GENERATION" else "STALE_START_COMMAND_REJECTED",
+                            source = "AlarmService",
+                            alarmId = alarmId,
+                            fireId = incomingGen.fireId,
+                            scheduledAt = incomingGen.scheduledAt
                         )
                         stopSelfIfIdle(startId)
                         return START_NOT_STICKY
@@ -684,70 +1006,106 @@ class AlarmService : Service() {
                     }
                     StartAdmissionDecision.ADMIT_NEW -> {
                         val startGen = incomingGen!!
-                        val alarmId = startGen.alarmId
-                        val scheduledAt = startGen.scheduledAt
-                        val fireId = startGen.fireId
-
-                        // A different alarm still mid-ring is being preempted
-                        val preemptedAlarmId = currentAlarmId
-                        if (preemptedAlarmId != -1L && preemptedAlarmId != alarmId) {
-                            val preemptedScheduledAt = currentScheduledAt
-                            val preemptedFiredAt = alarmFiredAt
-                            val preemptedSnoozeCount = currentSnoozeCount
-                            val preemptedFireId = currentFireId
-                            val preemptedGen = AlarmGeneration(preemptedAlarmId, preemptedScheduledAt, preemptedFireId)
-                            preemptionPersistenceScope.launch {
-                                finalizePreemptedAlarm(
-                                    preemptedGen = preemptedGen,
-                                    firedAt = preemptedFiredAt,
-                                    snoozeCount = preemptedSnoozeCount
-                                )
-                            }
-                        }
-                        // Cancel any prior auto-silence/fade jobs before starting new alarm
-                        val preemptedGen = currentGeneration()
-                        if (preemptedGen != null && preemptedGen.isValid && !preemptedGen.matches(startGen)) {
-                            cancelGuardianWork(preemptedGen.alarmId, preemptedGen.scheduledAt)
-                        }
-                        autoSilenceJob?.cancel()
-                        volumeJob?.cancel()
-                        stopAlarmPlayback(preemptedGen)
-                        currentAlarmId = alarmId
-                        currentScheduledAt = scheduledAt
-                        currentFireId = fireId
-                        alarmFiredAt = System.currentTimeMillis()
-                        clearUiSuppressionForNewStart(startGen)
-                        updateActiveAlarm(ActiveAlarmSnapshot(
-                            alarmId = alarmId,
-                            scheduledAt = scheduledAt,
-                            fireId = fireId,
-                            firedAt = alarmFiredAt,
-                            state = "FIRING"
-                        ), targetGen = startGen)
-                        currentSnoozeCount = readPersistedSnoozeCount(alarmId)
-                        currentWakeConfirmRefireCount = intent.getIntExtra(
+                        val incomingWakeConfirmRefireCount = intent.getIntExtra(
                             EXTRA_WAKE_CONFIRM_REFIRE_COUNT, 0
                         )
-                        currentClaimNonce = intent.getStringExtra(EXTRA_CLAIM_NONCE)
+                        val incomingClaimNonce = intent.getStringExtra(EXTRA_CLAIM_NONCE)
+                        val incomingUnlockedClaimNonce = intent.getStringExtra(EXTRA_UNLOCKED_CLAIM_NONCE)
                         val incomingRestoreEpoch = intent.getLongExtra(AlarmScheduler.EXTRA_RESTORE_EPOCH, 0L)
                         val incomingIsQuick: Boolean? = if (intent.hasExtra(AlarmScheduler.EXTRA_QUICK_ALARM)) {
                             intent.getBooleanExtra(AlarmScheduler.EXTRA_QUICK_ALARM, false)
                         } else {
                             null
                         }
-                        recordIncidentAsync(
-                            type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
-                            status = AlarmIncidentEvent.STATUS_RECEIVED,
-                            reasonCode = "START_COMMAND_RECEIVED",
-                            source = "AlarmService"
-                        )
-                        activateAlarmMediaSession("START_COMMAND")
-                        startForegroundWithPlaceholder(startGen, alarmFiredAt)
-                        serviceScope.launch(Dispatchers.Main.immediate) {
-                            try {
-                                startAlarm(startGen, incomingRestoreEpoch, incomingIsQuick)
-                            } finally {
-                                testStartAlarmCompletionLatch?.complete(Unit)
+
+                        if (currentGen == null) {
+                            admitNewStartSync(
+                                startGen = startGen,
+                                incomingWakeConfirmRefireCount = incomingWakeConfirmRefireCount,
+                                incomingClaimNonce = incomingClaimNonce,
+                                incomingUnlockedClaimNonce = incomingUnlockedClaimNonce
+                            )
+                            serviceScope.launch(Dispatchers.Main.immediate) {
+                                try {
+                                    startAlarm(
+                                        startGen = startGen,
+                                        incomingRestoreEpoch = incomingRestoreEpoch,
+                                        incomingIsQuick = incomingIsQuick,
+                                        incomingExpectedGeneration = incomingExpectedGeneration
+                                    )
+                                } finally {
+                                    testStartAlarmCompletionLatch?.complete(Unit)
+                                }
+                            }
+                        } else {
+                            // Another alarm is currently active: validate DB/generation/restoreEpoch
+                            // BEFORE preempting currentGen, audio, FGS, or activeAlarm snapshot.
+                            serviceScope.launch(Dispatchers.Main.immediate) {
+                                try {
+                                    when (val validation = validateIncomingStartCandidate(
+                                        startGen = startGen,
+                                        wakeConfirmRefireCount = incomingWakeConfirmRefireCount,
+                                        incomingRestoreEpoch = incomingRestoreEpoch,
+                                        incomingIsQuick = incomingIsQuick,
+                                        incomingExpectedGeneration = incomingExpectedGeneration
+                                    )) {
+                                        is StartCandidateValidation.Rejected -> {
+                                            abortPreAudioClaimIfPresent(
+                                                key = OutputOccurrenceKey(
+                                                    startGen.alarmId,
+                                                    startGen.scheduledAt,
+                                                    incomingWakeConfirmRefireCount
+                                                ),
+                                                activeNonce = incomingClaimNonce,
+                                                unlockedNonce = incomingUnlockedClaimNonce,
+                                                outcome = LegacyTerminalOutcome.REJECTED_NO_OUTPUT
+                                            )
+                                            Log.w(TAG, "Rejecting unvalidated ADMIT_NEW for $startGen while active: ${validation.reasonCode}")
+                                            recordIncident(
+                                                type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                                                status = AlarmIncidentEvent.STATUS_FAILED,
+                                                reasonCode = validation.reasonCode,
+                                                source = "AlarmService",
+                                                alarmId = startGen.alarmId,
+                                                fireId = startGen.fireId,
+                                                scheduledAt = startGen.scheduledAt
+                                            )
+                                            stopSelfIfIdle(startId)
+                                        }
+                                        is StartCandidateValidation.Valid -> {
+                                            val recheck = AlarmServiceAdmissionPolicy.classifyStart(currentGeneration(), startGen)
+                                            if (recheck != StartAdmissionDecision.ADMIT_NEW) {
+                                                abortPreAudioClaimIfPresent(
+                                                    key = OutputOccurrenceKey(
+                                                        startGen.alarmId,
+                                                        startGen.scheduledAt,
+                                                        incomingWakeConfirmRefireCount
+                                                    ),
+                                                    activeNonce = incomingClaimNonce,
+                                                    unlockedNonce = incomingUnlockedClaimNonce,
+                                                    outcome = LegacyTerminalOutcome.DUPLICATE_ABORTED
+                                                )
+                                                Log.i(TAG, "Aborting deferred ADMIT_NEW for $startGen: recheck=$recheck")
+                                                return@launch
+                                            }
+                                            admitNewStartSync(
+                                                startGen = startGen,
+                                                incomingWakeConfirmRefireCount = incomingWakeConfirmRefireCount,
+                                                incomingClaimNonce = incomingClaimNonce,
+                                                incomingUnlockedClaimNonce = incomingUnlockedClaimNonce
+                                            )
+                                            startAlarm(
+                                                startGen = startGen,
+                                                incomingRestoreEpoch = incomingRestoreEpoch,
+                                                incomingIsQuick = incomingIsQuick,
+                                                incomingExpectedGeneration = incomingExpectedGeneration,
+                                                preloadedAlarm = validation.alarm
+                                            )
+                                        }
+                                    }
+                                } finally {
+                                    testStartAlarmCompletionLatch?.complete(Unit)
+                                }
                             }
                         }
                     }
@@ -755,6 +1113,62 @@ class AlarmService : Service() {
             }
             ACTION_SNOOZE -> {
                 val incomingGen = AlarmGeneration.fromActionIntent(intent)
+                if (activeBridge != null) {
+                    val incomingEnvelope = AlarmFireDismissContract.CanonicalEnvelope.fromIntent(intent)
+                    val actionRequestId = intent.getStringExtra(AlarmFireDismissContract.EXTRA_ACTION_REQUEST_ID).orEmpty()
+                    val submittedVersion = intent.getLongExtra(
+                        AlarmFireDismissContract.EXTRA_SUBMITTED_VERSION,
+                        incomingEnvelope?.sessionVersion ?: 0L
+                    )
+                    if (incomingGen == null || !incomingGen.isValid) {
+                        Log.w(TAG, "Rejecting incomplete/invalid ACTION_SNOOZE intent")
+                        recordIncidentAsync(
+                            type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                            status = AlarmIncidentEvent.STATUS_FAILED,
+                            reasonCode = "INCOMPLETE_SNOOZE_ACTION_REJECTED",
+                            source = "AlarmService"
+                        )
+                        canonicalUiActionEvents.tryEmit(
+                            CanonicalUiActionEvent.Rejected(
+                                alarmId = intent.getLongExtra(AlarmScheduler.EXTRA_ALARM_ID, -1L),
+                                sessionId = incomingEnvelope?.sessionId,
+                                reasonCode = "INCOMPLETE_SNOOZE_ACTION_REJECTED",
+                                actionRequestId = actionRequestId,
+                                submittedVersion = submittedVersion,
+                                action = ACTION_SNOOZE
+                            )
+                        )
+                        testOnSnoozeActionCompletionLatch?.complete(Unit)
+                        stopSelfIfIdle(startId)
+                        return START_NOT_STICKY
+                    }
+                    val customMinutes = intent.getIntExtra(EXTRA_CUSTOM_SNOOZE_MINUTES, -1)
+                        .takeIf { it > 0 }
+                        ?.coerceIn(MIN_CUSTOM_SNOOZE_MINUTES, MAX_CUSTOM_SNOOZE_MINUTES)
+                    val snoozeAtMillis = intent.getLongExtra(EXTRA_SNOOZE_UNTIL_MILLIS, -1L)
+                        .takeIf { it > 0L }
+                    val intentFiredAt = intent.getLongExtra(EXTRA_FIRED_AT, 0L)
+                    serviceScope.launch(Dispatchers.Main.immediate) {
+                        try {
+                            activeServiceMutex.withLock {
+                                handleActiveBridgeSnoozeCommand(
+                                    activeBridge = activeBridge,
+                                    startId = startId,
+                                    incomingGen = incomingGen,
+                                    intentFiredAt = intentFiredAt,
+                                    customMinutes = customMinutes,
+                                    snoozeAtMillis = snoozeAtMillis,
+                                    incomingEnvelope = incomingEnvelope,
+                                    actionRequestId = actionRequestId,
+                                    submittedVersion = submittedVersion
+                                )
+                            }
+                        } finally {
+                            testOnSnoozeActionCompletionLatch?.complete(Unit)
+                        }
+                    }
+                    return START_NOT_STICKY
+                }
                 val currentGen = currentGeneration()
                 val active = getPersistedActiveAlarmSnapshot()
                 val isRestart = (currentAlarmId == -1L)
@@ -940,6 +1354,74 @@ class AlarmService : Service() {
             }
             ACTION_SET_CHALLENGE_DUCKING -> {
                 val incomingGen = AlarmGeneration.fromActionIntent(intent)
+                val incomingEnvelope = AlarmFireDismissContract.CanonicalEnvelope.fromIntent(intent)
+                val duckActive = intent.getBooleanExtra(EXTRA_CHALLENGE_DUCKING_ACTIVE, false)
+                val duckPercent = intent.getIntExtra(EXTRA_CHALLENGE_DUCK_PERCENT, 35).coerceIn(10, 80)
+
+                if (activeBridge != null) {
+                    if (incomingGen == null || !incomingGen.isValid || incomingEnvelope == null || !incomingEnvelope.hasOperationalLease) {
+                        Log.i(TAG, "Rejecting ACTION_SET_CHALLENGE_DUCKING without valid generation or CanonicalEnvelope: gen=$incomingGen")
+                        recordIncidentAsync(
+                            type = AlarmIncidentEvent.TYPE_USER_ACTION,
+                            status = AlarmIncidentEvent.STATUS_SKIPPED,
+                            reasonCode = "CHALLENGE_DUCKING_REJECTED_INVALID_ENVELOPE",
+                            source = "AlarmService",
+                            alarmId = incomingGen?.alarmId ?: -1L,
+                            fireId = incomingGen?.fireId ?: "",
+                            scheduledAt = incomingGen?.scheduledAt ?: 0L
+                        )
+                        testOnDuckingActionCompletionLatch?.complete(Unit)
+                        stopSelfIfIdle(startId)
+                        return START_NOT_STICKY
+                    }
+                    serviceScope.launch(Dispatchers.Main.immediate) {
+                        try {
+                            activeServiceMutex.withLock {
+                                val currentGen = currentGeneration()
+                                val isTerminalOrSuppressed = AlarmServiceCallbackPolicy.defaultTracker.isFinalized(incomingGen) ||
+                                    isUiSuppressedForGeneration(incomingGen)
+                                val cachedSession = currentCanonicalSession
+                                val cachedLease = currentCanonicalOwnerLease
+                                val ownerCurrent = !isServiceDestroyed.get() &&
+                                    currentGen?.matches(incomingGen) == true &&
+                                    !isTerminalOrSuppressed &&
+                                    cachedSession != null &&
+                                    cachedSession.sessionState == AlarmSessionState.FIRING.name &&
+                                    cachedLease != null &&
+                                    incomingEnvelope.matches(cachedSession) &&
+                                    activeBridge.verifyCanonicalForegroundOwnerStillCurrent(cachedSession.sessionId, cachedLease) &&
+                                    incomingEnvelope.matchesOwnerAuthorization(
+                                        cachedLease,
+                                        activeBridge.observedSequenceWatermark()
+                                    )
+                                if (ownerCurrent) {
+                                    challengeAudioDuckingActive = duckActive
+                                    challengeAudioDuckPercent = duckPercent
+                                    applyPlaybackGain()
+                                } else {
+                                    Log.i(
+                                        TAG,
+                                        "Rejecting ACTION_SET_CHALLENGE_DUCKING for $incomingGen (active=$currentGen, terminalOrSuppressed=$isTerminalOrSuppressed)"
+                                    )
+                                    recordIncidentAsync(
+                                        type = AlarmIncidentEvent.TYPE_USER_ACTION,
+                                        status = AlarmIncidentEvent.STATUS_SKIPPED,
+                                        reasonCode = "CHALLENGE_DUCKING_REJECTED_AUTHORIZATION",
+                                        source = "AlarmService",
+                                        alarmId = incomingGen.alarmId,
+                                        fireId = incomingGen.fireId,
+                                        scheduledAt = incomingGen.scheduledAt
+                                    )
+                                    stopSelfIfIdle(startId)
+                                }
+                            }
+                        } finally {
+                            testOnDuckingActionCompletionLatch?.complete(Unit)
+                        }
+                    }
+                    return START_NOT_STICKY
+                }
+
                 val currentGen = currentGeneration()
                 val decision = AlarmServiceAdmissionPolicy.classifyAction(currentGen, incomingGen, false, null)
                 val isTerminalOrSuppressed = incomingGen != null && (
@@ -947,26 +1429,307 @@ class AlarmService : Service() {
                         isUiSuppressedForGeneration(incomingGen)
                     )
                 if (decision == ActionAdmissionDecision.ADMIT_EXACT_MATCH && !isTerminalOrSuppressed) {
-                    challengeAudioDuckingActive = intent.getBooleanExtra(
-                        EXTRA_CHALLENGE_DUCKING_ACTIVE,
-                        false
-                    )
-                    challengeAudioDuckPercent = intent.getIntExtra(
-                        EXTRA_CHALLENGE_DUCK_PERCENT,
-                        35
-                    ).coerceIn(10, 80)
+                    challengeAudioDuckingActive = duckActive
+                    challengeAudioDuckPercent = duckPercent
                     applyPlaybackGain()
+                    testOnDuckingActionCompletionLatch?.complete(Unit)
                 } else {
                     Log.i(
                         TAG,
                         "Rejecting ACTION_SET_CHALLENGE_DUCKING for $incomingGen (active generation is $currentGen, terminalOrSuppressed=$isTerminalOrSuppressed)"
                     )
+                    testOnDuckingActionCompletionLatch?.complete(Unit)
                     stopSelfIfIdle(startId)
                     return START_NOT_STICKY
                 }
             }
+            ACTION_CHALLENGE_ATTEMPT_PAUSE,
+            ACTION_CHALLENGE_ATTEMPT_RESUME,
+            ACTION_CHALLENGE_UNLOCK -> {
+                if (activeBridge == null) {
+                    testOnChallengeActionCompletionLatch?.complete(Unit)
+                    stopSelfIfIdle(startId)
+                    return START_NOT_STICKY
+                }
+                val incomingGen = AlarmGeneration.fromActionIntent(intent)
+                val incomingEnvelope = AlarmFireDismissContract.CanonicalEnvelope.fromIntent(intent)
+                if (incomingGen == null || !incomingGen.isValid || incomingEnvelope == null || !incomingEnvelope.hasOperationalLease) {
+                    recordIncidentAsync(
+                        type = AlarmIncidentEvent.TYPE_USER_ACTION,
+                        status = AlarmIncidentEvent.STATUS_SKIPPED,
+                        reasonCode = "CHALLENGE_ACTION_REJECTED_INVALID_ENVELOPE",
+                        source = "AlarmService",
+                        alarmId = incomingGen?.alarmId ?: -1L,
+                        fireId = incomingGen?.fireId ?: "",
+                        scheduledAt = incomingGen?.scheduledAt ?: 0L
+                    )
+                    testOnChallengeActionCompletionLatch?.complete(Unit)
+                    stopSelfIfIdle(startId)
+                    return START_NOT_STICKY
+                }
+                val actionName = intent.action
+                serviceScope.launch(Dispatchers.Main.immediate) {
+                    try {
+                        activeServiceMutex.withLock {
+                            handleActiveBridgeChallengeLifecycleCommand(
+                                activeBridge = activeBridge,
+                                actionName = actionName,
+                                startId = startId,
+                                incomingGen = incomingGen,
+                                incomingEnvelope = incomingEnvelope
+                            )
+                        }
+                    } finally {
+                        testOnChallengeActionCompletionLatch?.complete(Unit)
+                    }
+                }
+                return START_NOT_STICKY
+            }
+            ACTION_WAKE_UP -> {
+                if (activeBridge == null) {
+                    testOnWakeUpActionCompletionLatch?.complete(Unit)
+                    stopSelfIfIdle(startId)
+                    return START_NOT_STICKY
+                }
+                val incomingGen = AlarmGeneration.fromActionIntent(intent)
+                val incomingEnvelope = AlarmFireDismissContract.CanonicalEnvelope.fromIntent(intent)
+                val actionRequestId = intent.getStringExtra(AlarmFireDismissContract.EXTRA_ACTION_REQUEST_ID).orEmpty()
+                val submittedVersion = intent.getLongExtra(
+                    AlarmFireDismissContract.EXTRA_SUBMITTED_VERSION,
+                    incomingEnvelope?.sessionVersion ?: 0L
+                )
+                if (incomingGen == null || !incomingGen.isValid) {
+                    recordIncidentAsync(
+                        type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                        status = AlarmIncidentEvent.STATUS_FAILED,
+                        reasonCode = "INCOMPLETE_WAKE_UP_ACTION_REJECTED",
+                        source = "AlarmService"
+                    )
+                    canonicalUiActionEvents.tryEmit(
+                        CanonicalUiActionEvent.Rejected(
+                            alarmId = intent.getLongExtra(AlarmScheduler.EXTRA_ALARM_ID, -1L),
+                            sessionId = incomingEnvelope?.sessionId,
+                            reasonCode = "INCOMPLETE_WAKE_UP_ACTION_REJECTED",
+                            actionRequestId = actionRequestId,
+                            submittedVersion = submittedVersion,
+                            action = ACTION_WAKE_UP
+                        )
+                    )
+                    testOnWakeUpActionCompletionLatch?.complete(Unit)
+                    stopSelfIfIdle(startId)
+                    return START_NOT_STICKY
+                }
+                if (currentGeneration() == null) {
+                    startForegroundWithPlaceholder(
+                        startGen = incomingGen,
+                        firedAtMillis = System.currentTimeMillis(),
+                        allowFullScreenIntent = false
+                    )
+                }
+                val intentFiredAt = intent.getLongExtra(EXTRA_FIRED_AT, 0L)
+                serviceScope.launch(Dispatchers.Main.immediate) {
+                    try {
+                        activeServiceMutex.withLock {
+                            handleActiveBridgeWakeUpCommand(
+                                activeBridge = activeBridge,
+                                startId = startId,
+                                incomingGen = incomingGen,
+                                intentFiredAt = intentFiredAt,
+                                incomingEnvelope = incomingEnvelope,
+                                actionRequestId = actionRequestId,
+                                submittedVersion = submittedVersion
+                            )
+                        }
+                    } finally {
+                        testOnWakeUpActionCompletionLatch?.complete(Unit)
+                    }
+                }
+                return START_NOT_STICKY
+            }
+            ACTION_WAKE_CHECK_REFIRE -> {
+                if (activeBridge == null) {
+                    testStartAlarmCompletionLatch?.complete(Unit)
+                    stopSelfIfIdle(startId)
+                    return START_NOT_STICKY
+                }
+                val incomingGen = AlarmGeneration.fromStartIntent(intent)
+                if (incomingGen == null || !incomingGen.isValid) {
+                    recordIncidentAsync(
+                        type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                        status = AlarmIncidentEvent.STATUS_FAILED,
+                        reasonCode = "INVALID_WAKE_CHECK_REFIRE_REJECTED",
+                        source = "AlarmService"
+                    )
+                    testStartAlarmCompletionLatch?.complete(Unit)
+                    stopSelfIfIdle(startId)
+                    return START_NOT_STICKY
+                }
+                val expectedSessionId = intent.getStringExtra(AlarmFireDismissContract.EXTRA_CANONICAL_SESSION_ID).orEmpty()
+                val expectedCycleVersion = intent.getLongExtra(AlarmFireDismissContract.EXTRA_CANONICAL_VERSION, 0L)
+                if (currentGeneration() == null) {
+                    startForegroundWithPlaceholder(
+                        startGen = incomingGen,
+                        firedAtMillis = System.currentTimeMillis(),
+                        allowFullScreenIntent = false
+                    )
+                }
+                serviceScope.launch(Dispatchers.Main.immediate) {
+                    try {
+                        activeServiceMutex.withLock {
+                            handleActiveBridgeWakeCheckRefireCommand(
+                                activeBridge = activeBridge,
+                                startId = startId,
+                                incomingGen = incomingGen,
+                                expectedSessionId = expectedSessionId,
+                                expectedCycleVersion = expectedCycleVersion
+                            )
+                        }
+                    } finally {
+                        testStartAlarmCompletionLatch?.complete(Unit)
+                    }
+                }
+                return START_NOT_STICKY
+            }
             ACTION_DISMISS -> {
                 val incomingGen = AlarmGeneration.fromActionIntent(intent)
+                if (activeBridge != null) {
+                    val incomingEnvelope = AlarmFireDismissContract.CanonicalEnvelope.fromIntent(intent)
+                    val actionRequestId = intent.getStringExtra(AlarmFireDismissContract.EXTRA_ACTION_REQUEST_ID).orEmpty()
+                    val submittedVersion = intent.getLongExtra(
+                        AlarmFireDismissContract.EXTRA_SUBMITTED_VERSION,
+                        incomingEnvelope?.sessionVersion ?: 0L
+                    )
+                    if (incomingGen == null || !incomingGen.isValid) {
+                        Log.w(TAG, "Rejecting incomplete/invalid ACTION_DISMISS intent")
+                        recordIncidentAsync(
+                            type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                            status = AlarmIncidentEvent.STATUS_FAILED,
+                            reasonCode = "INCOMPLETE_DISMISS_ACTION_REJECTED",
+                            source = "AlarmService"
+                        )
+                        canonicalUiActionEvents.tryEmit(
+                            CanonicalUiActionEvent.Rejected(
+                                alarmId = intent.getLongExtra(AlarmScheduler.EXTRA_ALARM_ID, -1L),
+                                sessionId = incomingEnvelope?.sessionId,
+                                reasonCode = "INCOMPLETE_DISMISS_ACTION_REJECTED",
+                                actionRequestId = actionRequestId,
+                                submittedVersion = submittedVersion,
+                                action = ACTION_DISMISS
+                            )
+                        )
+                        testOnDismissActionCompletionLatch?.complete(Unit)
+                        stopSelfIfIdle(startId)
+                        return START_NOT_STICKY
+                    }
+                    val challengeRetryCount = intent.getIntExtra(EXTRA_CHALLENGE_RETRY_COUNT, 0).coerceAtLeast(0)
+                    val challengeSolveTimeMs = intent.getLongExtra(EXTRA_CHALLENGE_SOLVE_TIME_MS, 0L).coerceAtLeast(0L)
+                    val intentFiredAt = intent.getLongExtra(EXTRA_FIRED_AT, 0L)
+                    serviceScope.launch(Dispatchers.Main.immediate) {
+                        var pendingWakeCheckWait: Pair<com.sysadmindoc.alarmclock.data.local.entity.AlarmSessionEntity, Long>? = null
+                        try {
+                            activeServiceMutex.withLock {
+                                pendingWakeCheckWait = handleActiveBridgeDismissCommand(
+                                    activeBridge = activeBridge,
+                                    startId = startId,
+                                    incomingGen = incomingGen,
+                                    intentFiredAt = intentFiredAt,
+                                    challengeRetryCount = challengeRetryCount,
+                                    challengeSolveTimeMs = challengeSolveTimeMs,
+                                    incomingEnvelope = incomingEnvelope,
+                                    actionRequestId = actionRequestId,
+                                    submittedVersion = submittedVersion
+                                )
+                            }
+                            pendingWakeCheckWait?.let { (committedSession, waitNowWallMs) ->
+                                val primaryEnqueue = com.sysadmindoc.alarmclock.worker.WakeConfirmWorker.enqueueCanonicalWakeCheckWait(
+                                    context = applicationContext,
+                                    session = committedSession,
+                                    nowWallMs = waitNowWallMs
+                                )
+                                lastCanonicalWakeCheckWaitOutcome = primaryEnqueue
+                                when (primaryEnqueue) {
+                                    is com.sysadmindoc.alarmclock.worker.WakeConfirmWorker.CanonicalEnqueueOutcome.Enqueued,
+                                    is com.sysadmindoc.alarmclock.worker.WakeConfirmWorker.CanonicalEnqueueOutcome.RecoveryRegistered -> {
+                                        recordIncidentAsync(
+                                            type = AlarmIncidentEvent.TYPE_WAKE_CONFIRM,
+                                            status = AlarmIncidentEvent.STATUS_REQUESTED,
+                                            reasonCode = "WAKE_CHECK_WAITING_ENQUEUED",
+                                            source = "AlarmService",
+                                            alarmId = committedSession.alarmId,
+                                            fireId = committedSession.fireId,
+                                            scheduledAt = committedSession.canonicalBaseTriggerMs
+                                        )
+                                    }
+                                    is com.sysadmindoc.alarmclock.worker.WakeConfirmWorker.CanonicalEnqueueOutcome.Failed,
+                                    is com.sysadmindoc.alarmclock.worker.WakeConfirmWorker.CanonicalEnqueueOutcome.Blocked -> {
+                                        val failureReason = if (primaryEnqueue is com.sysadmindoc.alarmclock.worker.WakeConfirmWorker.CanonicalEnqueueOutcome.Failed) {
+                                            primaryEnqueue.reason
+                                        } else {
+                                            (primaryEnqueue as com.sysadmindoc.alarmclock.worker.WakeConfirmWorker.CanonicalEnqueueOutcome.Blocked).reason
+                                        }
+                                        recordIncidentAsync(
+                                            type = AlarmIncidentEvent.TYPE_WAKE_CONFIRM,
+                                            status = AlarmIncidentEvent.STATUS_FAILED,
+                                            reasonCode = "WAKE_CHECK_WAIT_ENQUEUE_FAILED_$failureReason",
+                                            source = "AlarmService",
+                                            alarmId = committedSession.alarmId,
+                                            fireId = committedSession.fireId,
+                                            scheduledAt = committedSession.canonicalBaseTriggerMs
+                                        )
+
+                                        // KNO-42 P1-A2: Recover registration from persistent session via KNO-162/165
+                                        val recoveryOutcome = com.sysadmindoc.alarmclock.worker.WakeConfirmWorker.recoverCanonicalWakeCheckWait(
+                                            context = applicationContext,
+                                            session = committedSession,
+                                            nowWallMs = waitNowWallMs,
+                                            bridgeAuthority = activeBridge.activeAuthorityIfEnabled()
+                                        )
+                                        lastCanonicalWakeCheckWaitOutcome = recoveryOutcome
+                                        when (recoveryOutcome) {
+                                            is com.sysadmindoc.alarmclock.worker.WakeConfirmWorker.CanonicalEnqueueOutcome.Enqueued,
+                                            is com.sysadmindoc.alarmclock.worker.WakeConfirmWorker.CanonicalEnqueueOutcome.RecoveryRegistered -> {
+                                                recordIncidentAsync(
+                                                    type = AlarmIncidentEvent.TYPE_WAKE_CONFIRM,
+                                                    status = AlarmIncidentEvent.STATUS_REQUESTED,
+                                                    reasonCode = "WAKE_CHECK_WAITING_RECOVERED",
+                                                    source = "AlarmService",
+                                                    alarmId = committedSession.alarmId,
+                                                    fireId = committedSession.fireId,
+                                                    scheduledAt = committedSession.canonicalBaseTriggerMs
+                                                )
+                                            }
+                                            is com.sysadmindoc.alarmclock.worker.WakeConfirmWorker.CanonicalEnqueueOutcome.Blocked -> {
+                                                recordIncidentAsync(
+                                                    type = AlarmIncidentEvent.TYPE_WAKE_CONFIRM,
+                                                    status = AlarmIncidentEvent.STATUS_FAILED,
+                                                    reasonCode = "WAKE_CHECK_WAIT_RECOVERY_BLOCKED_${recoveryOutcome.reason}",
+                                                    source = "AlarmService",
+                                                    alarmId = committedSession.alarmId,
+                                                    fireId = committedSession.fireId,
+                                                    scheduledAt = committedSession.canonicalBaseTriggerMs
+                                                )
+                                            }
+                                            is com.sysadmindoc.alarmclock.worker.WakeConfirmWorker.CanonicalEnqueueOutcome.Failed -> {
+                                                recordIncidentAsync(
+                                                    type = AlarmIncidentEvent.TYPE_WAKE_CONFIRM,
+                                                    status = AlarmIncidentEvent.STATUS_FAILED,
+                                                    reasonCode = "WAKE_CHECK_WAIT_RECOVERY_FAILED_${recoveryOutcome.reason}",
+                                                    source = "AlarmService",
+                                                    alarmId = committedSession.alarmId,
+                                                    fireId = committedSession.fireId,
+                                                    scheduledAt = committedSession.canonicalBaseTriggerMs
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } finally {
+                            testOnDismissActionCompletionLatch?.complete(Unit)
+                        }
+                    }
+                    return START_NOT_STICKY
+                }
                 val currentGen = currentGeneration()
                 val active = getPersistedActiveAlarmSnapshot()
                 val isRestart = (currentAlarmId == -1L)
@@ -1180,180 +1943,128 @@ class AlarmService : Service() {
         }
     }
 
-    private suspend fun stopServiceDueToAuthorityRejection(startGen: AlarmGeneration, reason: String) {
-        recordIncident(
-            type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
-            status = AlarmIncidentEvent.STATUS_FAILED,
-            reasonCode = "OUTPUT_AUTHORITY_REJECTED_$reason",
-            source = "AlarmService",
-            alarmId = startGen.alarmId,
-            fireId = startGen.fireId,
-            scheduledAt = startGen.scheduledAt
-        )
-        val current = currentGeneration()
-        if (current != null && current.matches(startGen)) {
-            clearFallbackPosted(startGen)
-            clearAlarmRuntimeState(startGen.alarmId)
-            currentWakeConfirmRefireCount = 0
-            currentAlarmId = -1
-            currentScheduledAt = 0L
-            currentFireId = ""
-            lastForegroundFsiGen = null
-            currentActiveNonce = null
-            currentClaimNonce = null
-            updateActiveAlarm(null, targetGen = startGen)
-            releaseAlarmMediaSession()
-            stopAlarmPlayback(startGen)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-            } else {
-                @Suppress("DEPRECATION")
-                stopForeground(true)
-            }
-            stopSelf()
-        }
+    private sealed interface StartCandidateValidation {
+        data class Valid(val alarm: Alarm) : StartCandidateValidation
+        data class Rejected(
+            val reasonCode: String,
+            val isStaleFireRejection: Boolean = false
+        ) : StartCandidateValidation
     }
 
-    private suspend fun stopServiceForStaleFireRejection(startGen: AlarmGeneration, reason: String) {
-        recordIncident(
-            type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
-            status = AlarmIncidentEvent.STATUS_FAILED,
-            reasonCode = "STALE_FIRE_REJECTED_$reason",
-            source = "AlarmService",
-            alarmId = startGen.alarmId,
-            fireId = startGen.fireId,
-            scheduledAt = startGen.scheduledAt
-        )
-        val current = currentGeneration()
-        if (current != null && current.matches(startGen)) {
-            clearFallbackPosted(startGen)
-            clearAlarmRuntimeState(startGen.alarmId)
-            currentWakeConfirmRefireCount = 0
-            currentAlarmId = -1
-            currentScheduledAt = 0L
-            currentFireId = ""
-            lastForegroundFsiGen = null
-            currentActiveNonce = null
-            currentClaimNonce = null
-            updateActiveAlarm(null, targetGen = startGen)
-            releaseAlarmMediaSession()
-            stopAlarmPlayback(startGen)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-            } else {
-                @Suppress("DEPRECATION")
-                stopForeground(true)
-            }
-            stopSelf()
-        }
-    }
-
-    private suspend fun startAlarm(
+    private fun admitNewStartSync(
         startGen: AlarmGeneration,
-        incomingRestoreEpoch: Long = 0L,
-        incomingIsQuick: Boolean? = null
+        incomingWakeConfirmRefireCount: Int,
+        incomingClaimNonce: String?,
+        incomingUnlockedClaimNonce: String? = null
     ) {
         val alarmId = startGen.alarmId
-        if (currentGeneration()?.matches(startGen) != true) {
-            Log.i(TAG, "Aborting startAlarm for $startGen: generation no longer current")
-            return
-        }
+        val scheduledAt = startGen.scheduledAt
+        val fireId = startGen.fireId
 
-        SnoozeCountdownReceiver.cancel(this)
-        // v1.5.1: Sanitise before any downstream logic touches the row. This
-        // catches corrupt challengeType / vibrationPattern / specificDate /
-        // ringtonePool entries so a bad backup restore or buggy older-version
-        // write can't crash the firing path.
+        // A different alarm still mid-ring is being preempted
+        val preemptedAlarmId = currentAlarmId
+        val preemptedUnlockedNonce = currentUnlockedClaimNonce
+        val preemptedUnlockedScheduledAt = currentScheduledAt
+        val preemptedUnlockedRefireCount = currentWakeConfirmRefireCount
+        if (preemptedAlarmId != -1L && preemptedAlarmId != alarmId) {
+            val preemptedScheduledAt = currentScheduledAt
+            val preemptedFiredAt = alarmFiredAt
+            val preemptedSnoozeCount = currentSnoozeCount
+            val preemptedFireId = currentFireId
+            val preemptedGen = AlarmGeneration(preemptedAlarmId, preemptedScheduledAt, preemptedFireId)
+            preemptionPersistenceScope.launch {
+                if (!preemptedUnlockedNonce.isNullOrBlank() && preemptedUnlockedScheduledAt > 0L) {
+                    withContext(Dispatchers.IO) {
+                        com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.completeAndRetireUnlockedTerminal(
+                            this@AlarmService,
+                            OutputOccurrenceKey(preemptedAlarmId, preemptedUnlockedScheduledAt, preemptedUnlockedRefireCount),
+                            preemptedUnlockedNonce,
+                            LegacyTerminalOutcome.CONSUMED_PREEMPTED
+                        )
+                    }
+                }
+                finalizePreemptedAlarm(
+                    preemptedGen = preemptedGen,
+                    firedAt = preemptedFiredAt,
+                    snoozeCount = preemptedSnoozeCount
+                )
+            }
+        }
+        // Cancel any prior auto-silence/fade jobs before starting new alarm
+        val preemptedGen = currentGeneration()
+        if (preemptedGen != null && preemptedGen.isValid && !preemptedGen.matches(startGen)) {
+            cancelGuardianWork(preemptedGen.alarmId, preemptedGen.scheduledAt)
+        }
+        autoSilenceJob?.cancel()
+        volumeJob?.cancel()
+        stopAlarmPlayback(preemptedGen)
+        val priorSnapshot = activeAlarm.get()
+        val persistedSnoozeCount = readPersistedSnoozeCount(alarmId)
+        isCurrentStartSnoozeRefire = (priorSnapshot != null &&
+            priorSnapshot.alarmId == alarmId &&
+            priorSnapshot.state == "SNOOZED" &&
+            priorSnapshot.refireAt == scheduledAt) || persistedSnoozeCount > 0
+        currentAlarmId = alarmId
+        currentScheduledAt = scheduledAt
+        currentFireId = fireId
+        currentAlarmDbGeneration = 0
+        alarmFiredAt = System.currentTimeMillis()
+        clearUiSuppressionForNewStart(startGen)
+        updateActiveAlarm(ActiveAlarmSnapshot(
+            alarmId = alarmId,
+            scheduledAt = scheduledAt,
+            fireId = fireId,
+            firedAt = alarmFiredAt,
+            state = "FIRING"
+        ), targetGen = startGen)
+        currentSnoozeCount = persistedSnoozeCount
+        currentWakeConfirmRefireCount = incomingWakeConfirmRefireCount
+        currentClaimNonce = incomingClaimNonce
+        currentUnlockedClaimNonce = incomingUnlockedClaimNonce
+        recordIncidentAsync(
+            type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+            status = AlarmIncidentEvent.STATUS_RECEIVED,
+            reasonCode = "START_COMMAND_RECEIVED",
+            source = "AlarmService"
+        )
+        activateAlarmMediaSession("START_COMMAND")
+        startForegroundWithPlaceholder(startGen, alarmFiredAt)
+    }
+
+    private suspend fun validateIncomingStartCandidate(
+        startGen: AlarmGeneration,
+        wakeConfirmRefireCount: Int,
+        incomingRestoreEpoch: Long,
+        incomingIsQuick: Boolean?,
+        incomingExpectedGeneration: Int
+    ): StartCandidateValidation {
+        val alarmId = startGen.alarmId
         val alarm = withContext(Dispatchers.IO) {
             repository.getById(alarmId)?.sanitized()
-        } ?: run {
-            recordIncident(
-                type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
-                status = AlarmIncidentEvent.STATUS_FAILED,
-                reasonCode = "ALARM_ROW_MISSING",
-                source = "AlarmService"
-            )
-            val current = currentGeneration()
-            if (current != null && current.matches(startGen)) {
-                clearFallbackPosted(startGen)
-                clearAlarmRuntimeState(alarmId)
-                currentWakeConfirmRefireCount = 0
-                currentAlarmId = -1
-                currentScheduledAt = 0L
-                currentFireId = ""
-                lastForegroundFsiGen = null
-                updateActiveAlarm(null, targetGen = startGen)
-                releaseAlarmMediaSession()
-                stopSelf()
-            }
-            return
-        }
+        } ?: return StartCandidateValidation.Rejected("ALARM_ROW_MISSING")
 
-        if (currentGeneration()?.matches(startGen) != true) {
-            Log.i(TAG, "Aborting startAlarm after DB fetch for $startGen: generation no longer current")
-            return
-        }
-
-        if (currentWakeConfirmRefireCount !in 0..WakeConfirmWorker.MAX_REFIRES) {
-            recordIncident(
-                type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
-                status = AlarmIncidentEvent.STATUS_FAILED,
-                reasonCode = "WAKE_CONFIRM_REFIRE_OUT_OF_BOUNDS",
-                source = "AlarmService"
-            )
-            val current = currentGeneration()
-            if (current != null && current.matches(startGen)) {
-                clearFallbackPosted(startGen)
-                clearAlarmRuntimeState(alarmId)
-                currentWakeConfirmRefireCount = 0
-                currentAlarmId = -1
-                currentScheduledAt = 0L
-                currentFireId = ""
-                lastForegroundFsiGen = null
-                updateActiveAlarm(null, targetGen = startGen)
-                releaseAlarmMediaSession()
-                stopSelf()
-            }
-            return
+        if (wakeConfirmRefireCount !in 0..WakeConfirmWorker.MAX_REFIRES) {
+            return StartCandidateValidation.Rejected("WAKE_CONFIRM_REFIRE_OUT_OF_BOUNDS")
         }
 
         if (!alarm.isEnabled) {
             val oneShotRefireAuthorized = !alarm.isRecurringSchedule &&
-                currentWakeConfirmRefireCount in 1..WakeConfirmWorker.MAX_REFIRES &&
+                wakeConfirmRefireCount in 1..WakeConfirmWorker.MAX_REFIRES &&
                 withContext(Dispatchers.IO) {
                     WakeConfirmOccurrenceStore.isRefireServiceStartAuthorized(
                         context = this@AlarmService,
                         alarmId = alarmId,
                         scheduledAt = startGen.scheduledAt,
-                        refireCount = currentWakeConfirmRefireCount,
+                        refireCount = wakeConfirmRefireCount,
                         isRecurringSchedule = alarm.isRecurringSchedule
                     )
                 }
             if (!oneShotRefireAuthorized) {
-                recordIncident(
-                    type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
-                    status = AlarmIncidentEvent.STATUS_FAILED,
-                    reasonCode = "ALARM_DISABLED_START_REJECTED",
-                    source = "AlarmService"
-                )
-                val current = currentGeneration()
-                if (current != null && current.matches(startGen)) {
-                    clearFallbackPosted(startGen)
-                    clearAlarmRuntimeState(alarmId)
-                    currentWakeConfirmRefireCount = 0
-                    currentAlarmId = -1
-                    currentScheduledAt = 0L
-                    currentFireId = ""
-                    lastForegroundFsiGen = null
-                    updateActiveAlarm(null, targetGen = startGen)
-                    releaseAlarmMediaSession()
-                    stopSelf()
-                }
-                return
+                return StartCandidateValidation.Rejected("ALARM_DISABLED_START_REJECTED")
             }
         }
 
-        if (currentWakeConfirmRefireCount == 0) {
+        if (wakeConfirmRefireCount == 0) {
             val staleFireReason = withContext(Dispatchers.IO) {
                 val diskState = com.sysadmindoc.alarmclock.data.backup.RestoreJournalCoordinator.readVerifiedDiskState(this@AlarmService)
                 val metaEpoch = try {
@@ -1372,6 +2083,8 @@ class AlarmService : Service() {
                         "ALARM_KIND_MISMATCH"
                     incomingRestoreEpoch > 0L && metaEpoch > 0L && incomingRestoreEpoch != metaEpoch ->
                         "STALE_RESTORE_EPOCH"
+                    incomingExpectedGeneration > 0 && !alarm.isQuickAlarm && alarm.generation != incomingExpectedGeneration ->
+                        "STALE_GENERATION"
                     incomingRestoreEpoch <= 0L &&
                         !alarm.isQuickAlarm &&
                         diskState !is com.sysadmindoc.alarmclock.data.backup.JournalDiskState.Absent &&
@@ -1382,14 +2095,300 @@ class AlarmService : Service() {
                     else -> null
                 }
             }
-            if (currentGeneration()?.matches(startGen) != true) {
-                Log.i(TAG, "Aborting startAlarm after stale fire check for $startGen: generation no longer current")
-                return
-            }
             if (staleFireReason != null) {
-                Log.w(TAG, "Rejecting stale startAlarm for $startGen: $staleFireReason")
-                stopServiceForStaleFireRejection(startGen, staleFireReason)
-                return
+                return StartCandidateValidation.Rejected(
+                    reasonCode = "STALE_FIRE_REJECTED_$staleFireReason",
+                    isStaleFireRejection = true
+                )
+            }
+        }
+
+        return StartCandidateValidation.Valid(alarm)
+    }
+
+    private suspend fun retireTerminalClaimOnAction(
+        key: OutputOccurrenceKey,
+        outcome: LegacyTerminalOutcome,
+        activeNonce: String?,
+        unlockedNonce: String?,
+        wakeConfirm: WakeConfirmLineage? = null
+    ) {
+        withContext(NonCancellable + Dispatchers.IO) {
+            val gate = getGate()
+            if (gate.isEnabled && activeNonce != null) {
+                val res = gate.completeTerminal(
+                    context = this@AlarmService,
+                    key = key,
+                    activeNonce = activeNonce,
+                    outcome = outcome,
+                    wakeConfirm = wakeConfirm
+                )
+                if (res is OutputAuthorizationResult.Authorized && wakeConfirm == null) {
+                    com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.retireCompletedLegacyClaim(
+                        context = this@AlarmService,
+                        key = key
+                    )
+                }
+            } else if (!gate.isEnabled && !unlockedNonce.isNullOrBlank()) {
+                com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.completeAndRetireUnlockedTerminal(
+                    context = this@AlarmService,
+                    key = key,
+                    expectedNonce = unlockedNonce,
+                    outcome = outcome
+                )
+            }
+        }
+    }
+
+    private suspend fun abortPreAudioClaimIfPresent(
+        key: OutputOccurrenceKey,
+        activeNonce: String?,
+        unlockedNonce: String?,
+        outcome: LegacyTerminalOutcome = LegacyTerminalOutcome.REJECTED_NO_OUTPUT
+    ) {
+        withContext(NonCancellable + Dispatchers.IO) {
+            val gate = getGate()
+            if (gate.isEnabled && activeNonce != null) {
+                val aborted = gate.abortClaim(this@AlarmService, key, activeNonce, outcome)
+                if (aborted) {
+                    com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.retireCompletedLegacyClaim(
+                        context = this@AlarmService,
+                        key = key
+                    )
+                }
+            } else if (!gate.isEnabled && !unlockedNonce.isNullOrBlank()) {
+                com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.abortAndRetireUnlockedClaim(
+                    context = this@AlarmService,
+                    key = key,
+                    expectedNonce = unlockedNonce,
+                    outcome = outcome
+                )
+            }
+        }
+        if (currentActiveNonce == activeNonce) {
+            currentActiveNonce = null
+            currentClaimNonce = null
+        }
+        if (currentUnlockedClaimNonce == unlockedNonce) {
+            currentUnlockedClaimNonce = null
+        }
+    }
+
+    private suspend fun stopServiceDueToAuthorityRejection(startGen: AlarmGeneration, reason: String) {
+        recordIncident(
+            type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+            status = AlarmIncidentEvent.STATUS_FAILED,
+            reasonCode = "OUTPUT_AUTHORITY_REJECTED_$reason",
+            source = "AlarmService",
+            alarmId = startGen.alarmId,
+            fireId = startGen.fireId,
+            scheduledAt = startGen.scheduledAt
+        )
+        val current = currentGeneration()
+        if (current != null && current.matches(startGen)) {
+            val refireAtReject = currentWakeConfirmRefireCount
+            val activeOrClaimNonce = currentActiveNonce ?: currentClaimNonce
+            val unlockedNonce = currentUnlockedClaimNonce
+            if (startGen.alarmId > 0L && startGen.scheduledAt > 0L) {
+                val key = OutputOccurrenceKey(startGen.alarmId, startGen.scheduledAt, refireAtReject)
+                if (getGate().isEnabled && !activeOrClaimNonce.isNullOrBlank()) {
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        getGate().abortClaim(this@AlarmService, key, activeOrClaimNonce, LegacyTerminalOutcome.REJECTED_NO_OUTPUT)
+                        com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.retireCompletedLegacyClaim(
+                            context = this@AlarmService,
+                            key = key
+                        )
+                    }
+                } else if (!getGate().isEnabled && !unlockedNonce.isNullOrBlank()) {
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.abortAndRetireUnlockedClaim(
+                            this@AlarmService,
+                            key,
+                            unlockedNonce,
+                            LegacyTerminalOutcome.REJECTED_NO_OUTPUT
+                        )
+                    }
+                }
+            }
+            clearFallbackPosted(startGen)
+            clearAlarmRuntimeState(startGen.alarmId)
+            currentWakeConfirmRefireCount = 0
+            currentAlarmId = -1
+            currentScheduledAt = 0L
+            currentFireId = ""
+            currentAlarmDbGeneration = 0
+        isCurrentStartSnoozeRefire = false
+            lastForegroundFsiGen = null
+            currentActiveNonce = null
+            currentClaimNonce = null
+            currentUnlockedClaimNonce = null
+            updateActiveAlarm(null, targetGen = startGen)
+            releaseAlarmMediaSession()
+            stopAlarmPlayback(startGen)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+            testOnStopSelfCalled?.invoke()
+            stopSelf()
+        }
+    }
+
+    private suspend fun stopServiceForStaleFireRejection(startGen: AlarmGeneration, reason: String) {
+        recordIncident(
+            type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+            status = AlarmIncidentEvent.STATUS_FAILED,
+            reasonCode = "STALE_FIRE_REJECTED_$reason",
+            source = "AlarmService",
+            alarmId = startGen.alarmId,
+            fireId = startGen.fireId,
+            scheduledAt = startGen.scheduledAt
+        )
+        val current = currentGeneration()
+        if (current != null && current.matches(startGen)) {
+            val refireAtReject = currentWakeConfirmRefireCount
+            val activeOrClaimNonce = currentActiveNonce ?: currentClaimNonce
+            val unlockedNonce = currentUnlockedClaimNonce
+            if (startGen.alarmId > 0L && startGen.scheduledAt > 0L) {
+                val key = OutputOccurrenceKey(startGen.alarmId, startGen.scheduledAt, refireAtReject)
+                if (getGate().isEnabled && !activeOrClaimNonce.isNullOrBlank()) {
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        getGate().abortClaim(this@AlarmService, key, activeOrClaimNonce, LegacyTerminalOutcome.REJECTED_NO_OUTPUT)
+                        com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.retireCompletedLegacyClaim(
+                            context = this@AlarmService,
+                            key = key
+                        )
+                    }
+                } else if (!getGate().isEnabled && !unlockedNonce.isNullOrBlank()) {
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.abortAndRetireUnlockedClaim(
+                            this@AlarmService,
+                            key,
+                            unlockedNonce,
+                            LegacyTerminalOutcome.REJECTED_NO_OUTPUT
+                        )
+                    }
+                }
+            }
+            clearFallbackPosted(startGen)
+            clearAlarmRuntimeState(startGen.alarmId)
+            currentWakeConfirmRefireCount = 0
+            currentAlarmId = -1
+            currentScheduledAt = 0L
+            currentFireId = ""
+            currentAlarmDbGeneration = 0
+        isCurrentStartSnoozeRefire = false
+            lastForegroundFsiGen = null
+            currentActiveNonce = null
+            currentClaimNonce = null
+            currentUnlockedClaimNonce = null
+            updateActiveAlarm(null, targetGen = startGen)
+            releaseAlarmMediaSession()
+            stopAlarmPlayback(startGen)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+            testOnStopSelfCalled?.invoke()
+            stopSelf()
+        }
+    }
+
+    private suspend fun startAlarm(
+        startGen: AlarmGeneration,
+        incomingRestoreEpoch: Long = 0L,
+        incomingIsQuick: Boolean? = null,
+        incomingExpectedGeneration: Int = 0,
+        preloadedAlarm: Alarm? = null
+    ) {
+        val alarmId = startGen.alarmId
+        if (currentGeneration()?.matches(startGen) != true) {
+            Log.i(TAG, "Aborting startAlarm for $startGen: generation no longer current")
+            return
+        }
+
+        val priorSessionForStart = currentCanonicalSession
+        if (priorSessionForStart != null) {
+            SnoozeCountdownReceiver.cancel(this, targetSessionId = priorSessionForStart.sessionId, targetSessionVersion = priorSessionForStart.sessionVersion)
+        } else {
+            SnoozeCountdownReceiver.cancel(this)
+        }
+        val alarm = if (preloadedAlarm != null) {
+            preloadedAlarm
+        } else {
+            when (val validation = validateIncomingStartCandidate(
+                startGen = startGen,
+                wakeConfirmRefireCount = currentWakeConfirmRefireCount,
+                incomingRestoreEpoch = incomingRestoreEpoch,
+                incomingIsQuick = incomingIsQuick,
+                incomingExpectedGeneration = incomingExpectedGeneration
+            )) {
+                is StartCandidateValidation.Valid -> validation.alarm
+                is StartCandidateValidation.Rejected -> {
+                    if (currentGeneration()?.matches(startGen) != true) {
+                        Log.i(TAG, "Aborting startAlarm rejection for $startGen: generation no longer current")
+                        return
+                    }
+                    if (validation.isStaleFireRejection) {
+                        val reason = validation.reasonCode.removePrefix("STALE_FIRE_REJECTED_")
+                        Log.w(TAG, "Rejecting stale startAlarm for $startGen: $reason")
+                        stopServiceForStaleFireRejection(startGen, reason)
+                    } else {
+                        recordIncident(
+                            type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                            status = AlarmIncidentEvent.STATUS_FAILED,
+                            reasonCode = validation.reasonCode,
+                            source = "AlarmService"
+                        )
+                        val current = currentGeneration()
+                        if (current != null && current.matches(startGen)) {
+                            val refireAtReject = currentWakeConfirmRefireCount
+                            val activeOrClaimNonce = currentActiveNonce ?: currentClaimNonce
+                            val unlockedNonce = currentUnlockedClaimNonce
+                            if (startGen.alarmId > 0L && startGen.scheduledAt > 0L) {
+                                val key = OutputOccurrenceKey(startGen.alarmId, startGen.scheduledAt, refireAtReject)
+                                if (getGate().isEnabled && !activeOrClaimNonce.isNullOrBlank()) {
+                                    withContext(NonCancellable + Dispatchers.IO) {
+                                        getGate().abortClaim(this@AlarmService, key, activeOrClaimNonce, LegacyTerminalOutcome.REJECTED_NO_OUTPUT)
+                                        com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.retireCompletedLegacyClaim(
+                                            context = this@AlarmService,
+                                            key = key
+                                        )
+                                    }
+                                } else if (!getGate().isEnabled && !unlockedNonce.isNullOrBlank()) {
+                                    withContext(NonCancellable + Dispatchers.IO) {
+                                        com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.abortAndRetireUnlockedClaim(
+                                            this@AlarmService,
+                                            key,
+                                            unlockedNonce,
+                                            LegacyTerminalOutcome.REJECTED_NO_OUTPUT
+                                        )
+                                    }
+                                }
+                            }
+                            clearFallbackPosted(startGen)
+                            clearAlarmRuntimeState(alarmId)
+                            currentWakeConfirmRefireCount = 0
+                            currentAlarmId = -1
+                            currentScheduledAt = 0L
+                            currentFireId = ""
+                            currentAlarmDbGeneration = 0
+        isCurrentStartSnoozeRefire = false
+                            lastForegroundFsiGen = null
+                            currentActiveNonce = null
+                            currentClaimNonce = null
+                            currentUnlockedClaimNonce = null
+                            updateActiveAlarm(null, targetGen = startGen)
+                            releaseAlarmMediaSession()
+                            stopSelf()
+                        }
+                    }
+                    return
+                }
             }
         }
 
@@ -1398,6 +2397,12 @@ class AlarmService : Service() {
             return
         }
 
+        currentAlarmDbGeneration = if (alarm.isQuickAlarm) 0 else alarm.generation
+        // Canonical Session Bridge boundary (R3-P3-B): strictly OFF in production (no active writes)
+        checkCanonicalSessionBridgeBoundary(
+            if (isCurrentStartSnoozeRefire) BridgeAction.SNOOZE_REFIRE else BridgeAction.ADMIT
+        )
+
         currentAlarmVolume = alarm.volume
         val settings = preferencesManager.getCurrentSettings()
         if (currentGeneration()?.matches(startGen) != true) {
@@ -1405,8 +2410,51 @@ class AlarmService : Service() {
             return
         }
 
+        deliverFiringSideEffects(alarm = alarm, startGen = startGen, settings = settings, activeBridge = null)
+    }
+
+    private suspend fun isActiveCanonicalOwner(
+        startGen: AlarmGeneration,
+        activeBridge: AlarmSessionRuntimeBridge?,
+        expectedOwnerLease: com.sysadmindoc.alarmclock.domain.session.ForegroundOwnerLease?
+    ): Boolean {
+        if (isServiceDestroyed.get()) return false
+        if (currentGeneration()?.matches(startGen) != true) return false
+        if (activeBridge != null) {
+            if (expectedOwnerLease == null) return false
+            if (currentCanonicalOwnerLease != expectedOwnerLease ||
+                !activeBridge.verifyCanonicalForegroundOwnerStillCurrent(
+                    expectedSessionId = expectedOwnerLease.sessionId,
+                    expectedLease = expectedOwnerLease
+                )
+            ) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private suspend fun deliverFiringSideEffects(
+        alarm: Alarm,
+        startGen: AlarmGeneration,
+        settings: AppSettings,
+        activeBridge: AlarmSessionRuntimeBridge? = null,
+        expectedOwnerLease: com.sysadmindoc.alarmclock.domain.session.ForegroundOwnerLease? = null
+    ) {
+        if (isServiceDestroyed.get()) return
+        val alarmId = startGen.alarmId
+        val expectedDeliveryEpoch = deliveryEpoch.incrementAndGet()
+        shutdownAllActiveTts()
+
         val gate = getGate()
+        val refireAtStart = currentWakeConfirmRefireCount
+        val claimKey = OutputOccurrenceKey(
+            alarmId = startGen.alarmId,
+            scheduledAt = startGen.scheduledAt,
+            refireCount = refireAtStart
+        )
         val activeNonce: String?
+        val unlockedNonce: String?
         if (gate.isEnabled) {
             recordPlaybackState(PlaybackLifecycleState.START_REQUESTED)
             val nonce = currentClaimNonce
@@ -1421,15 +2469,10 @@ class AlarmService : Service() {
                 stopServiceDueToAuthorityRejection(startGen, "ROOM_CHECKER_NULL")
                 return
             }
-            val key = OutputOccurrenceKey(
-                alarmId = startGen.alarmId,
-                scheduledAt = startGen.scheduledAt,
-                refireCount = currentWakeConfirmRefireCount
-            )
             val auth = withContext(Dispatchers.IO) {
                 gate.claimOutput(
                     context = this@AlarmService,
-                    key = key,
+                    key = claimKey,
                     incomingNonce = nonce,
                     sink = OutputSinkType.ALARM_SERVICE_1001,
                     directBootModeOnly = false,
@@ -1444,29 +2487,49 @@ class AlarmService : Service() {
             }
             currentActiveNonce = auth.activeNonce
             activeNonce = auth.activeNonce
+            unlockedNonce = null
             recordPlaybackState(PlaybackLifecycleState.START_ACCEPTED)
-
-            val obs = withContext(Dispatchers.IO) {
-                gate.observePhysicalOutput(
-                    context = this@AlarmService,
-                    key = key,
-                    activeNonce = activeNonce,
-                    sink = OutputSinkType.ALARM_SERVICE_1001,
-                    roomReceiptChecker = roomChecker
-                )
-            }
-            if (obs !is OutputAuthorizationResult.Authorized) {
-                Log.w(TAG, "Rejecting startAlarm: observePhysicalOutput failed: $obs")
-                gate.abortClaim(this@AlarmService, key, activeNonce, LegacyTerminalOutcome.REJECTED_NO_OUTPUT)
-                currentActiveNonce = null
-                stopServiceDueToAuthorityRejection(startGen, "OBSERVE_OUTPUT_FAILED")
-                return
-            }
         } else {
             activeNonce = null
+            val uNonce = currentUnlockedClaimNonce
+            if (!uNonce.isNullOrBlank()) {
+                val bootCount = gate.resolveBootCount(this@AlarmService) ?: 0L
+                val tr = withContext(Dispatchers.IO) {
+                    com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.transitionUnlockedClaim(
+                        context = this@AlarmService,
+                        key = claimKey,
+                        expectedFrom = com.sysadmindoc.alarmclock.directboot.LegacyClaimState.START_REQUESTED,
+                        toState = com.sysadmindoc.alarmclock.directboot.LegacyClaimState.OUTPUT_CLAIMING,
+                        expectedNonce = uNonce,
+                        newNonce = uNonce,
+                        processSessionToken = gate.processSessionToken,
+                        bootCount = bootCount
+                    )
+                }
+                if (tr !is com.sysadmindoc.alarmclock.directboot.LegacyClaimWriteResult.Committed) {
+                    Log.w(TAG, "Rejecting startAlarm: unlocked claim transition failed: $tr")
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.abortAndRetireUnlockedClaim(
+                            this@AlarmService,
+                            claimKey,
+                            uNonce,
+                            LegacyTerminalOutcome.REJECTED_NO_OUTPUT
+                        )
+                    }
+                    currentUnlockedClaimNonce = null
+                    stopServiceDueToAuthorityRejection(startGen, "UNLOCKED_CLAIM_DENIED")
+                    return
+                }
+                unlockedNonce = uNonce
+            } else {
+                unlockedNonce = null
+            }
         }
 
-        if (currentGeneration()?.matches(startGen) != true) return
+        if (!isActiveCanonicalOwner(startGen, activeBridge, expectedOwnerLease)) {
+            abortPreAudioClaimIfPresent(claimKey, activeNonce, unlockedNonce)
+            return
+        }
 
         OnCallDndOverride.begin(this, settings.onCallModeEnabled)
 
@@ -1474,7 +2537,10 @@ class AlarmService : Service() {
         // onStartCommand with a placeholder to satisfy Android 14+ timing.
         // Update the notification in-place with the fully-labelled version.
         val notification = buildAlarmNotification(alarm)
-        if (currentGeneration()?.matches(startGen) != true) return
+        if (!isActiveCanonicalOwner(startGen, activeBridge, expectedOwnerLease)) {
+            abortPreAudioClaimIfPresent(claimKey, activeNonce, unlockedNonce)
+            return
+        }
 
         wearNextAlarmBridge.publishAlarmFiring(alarm)
         try {
@@ -1502,7 +2568,10 @@ class AlarmService : Service() {
             )
         }
 
-        if (currentGeneration()?.matches(startGen) != true) return
+        if (!isActiveCanonicalOwner(startGen, activeBridge, expectedOwnerLease)) {
+            abortPreAudioClaimIfPresent(claimKey, activeNonce, unlockedNonce)
+            return
+        }
 
         val readiness = assessFiringUiReadiness(this)
         if (readiness != FiringUiReadinessReason.READY) {
@@ -1518,7 +2587,8 @@ class AlarmService : Service() {
                 alarmId = alarmId,
                 scheduledAt = currentScheduledAt,
                 fireId = currentFireId,
-                firedAt = alarmFiredAt
+                firedAt = alarmFiredAt,
+                canonicalEnvelope = currentCanonicalEnvelope()
             )
             try {
                 startActivity(firingIntent)
@@ -1545,13 +2615,104 @@ class AlarmService : Service() {
             )
         }
 
-        if (currentGeneration()?.matches(startGen) != true) return
+        testBeforeAudioStartHook?.invoke()
+        if (!isDeliveryEpochCurrent(expectedDeliveryEpoch, startGen) ||
+            !isActiveCanonicalOwner(startGen, activeBridge, expectedOwnerLease)
+        ) {
+            abortPreAudioClaimIfPresent(claimKey, activeNonce, unlockedNonce)
+            recordIncidentAsync(
+                type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = "EFFECT_ABORTED_OWNER_CHANGED_BEFORE_EFFECT",
+                source = "AlarmService",
+                alarmId = startGen.alarmId,
+                fireId = startGen.fireId,
+                scheduledAt = startGen.scheduledAt
+            )
+            return
+        }
         if (gate.isEnabled && (activeNonce == null || gate.arbiter.activeHandle?.activeNonce != activeNonce)) {
             Log.w(TAG, "Aborting startAudio: preemption occurred before audio onset")
+            abortPreAudioClaimIfPresent(claimKey, activeNonce, unlockedNonce, LegacyTerminalOutcome.CONSUMED_PREEMPTED)
             return
         }
 
         startAudio(alarm, startGen)
+
+        if (gate.isEnabled && activeNonce != null) {
+            val postAudioRoomChecker = getRoomReceiptChecker()
+            val obs = if (
+                !isServiceDestroyed.get() &&
+                currentGeneration()?.matches(startGen) == true &&
+                testAudioStarted.get() &&
+                gate.arbiter.activeHandle?.activeNonce == activeNonce &&
+                postAudioRoomChecker != null
+            ) {
+                withContext(Dispatchers.IO) {
+                    gate.observePhysicalOutput(
+                        context = this@AlarmService,
+                        key = claimKey,
+                        activeNonce = activeNonce,
+                        sink = OutputSinkType.ALARM_SERVICE_1001,
+                        roomReceiptChecker = postAudioRoomChecker
+                    )
+                }
+            } else {
+                OutputAuthorizationResult.StaleOrConflictRejected("Audio or authority state invalid after startAudio")
+            }
+            if (obs !is OutputAuthorizationResult.Authorized) {
+                Log.w(TAG, "Rejecting startAlarm: post-audio observePhysicalOutput failed: $obs")
+                stopAlarmPlayback(startGen)
+                withContext(NonCancellable + Dispatchers.IO) {
+                    gate.abortClaim(
+                        this@AlarmService,
+                        claimKey,
+                        activeNonce,
+                        LegacyTerminalOutcome.REJECTED_NO_OUTPUT
+                    )
+                    com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.retireCompletedLegacyClaim(
+                        this@AlarmService,
+                        claimKey
+                    )
+                }
+                currentActiveNonce = null
+                currentClaimNonce = null
+                stopServiceDueToAuthorityRejection(startGen, "OBSERVE_OUTPUT_FAILED")
+                return
+            }
+        } else if (!gate.isEnabled && unlockedNonce != null) {
+            val unlockedObsOk = !isServiceDestroyed.get() &&
+                currentGeneration()?.matches(startGen) == true &&
+                testAudioStarted.get() &&
+                withContext(Dispatchers.IO) {
+                    val bootCount = gate.resolveBootCount(this@AlarmService) ?: 0L
+                    com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.transitionUnlockedClaim(
+                        context = this@AlarmService,
+                        key = claimKey,
+                        expectedFrom = com.sysadmindoc.alarmclock.directboot.LegacyClaimState.OUTPUT_CLAIMING,
+                        toState = com.sysadmindoc.alarmclock.directboot.LegacyClaimState.OUTPUT_OBSERVED,
+                        expectedNonce = unlockedNonce,
+                        newNonce = unlockedNonce,
+                        processSessionToken = gate.processSessionToken,
+                        bootCount = bootCount
+                    ) is com.sysadmindoc.alarmclock.directboot.LegacyClaimWriteResult.Committed
+                }
+            if (!unlockedObsOk) {
+                Log.w(TAG, "Rejecting startAlarm: post-audio unlocked observation failed for $startGen")
+                stopAlarmPlayback(startGen)
+                withContext(NonCancellable + Dispatchers.IO) {
+                    com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.abortAndRetireUnlockedClaim(
+                        this@AlarmService,
+                        claimKey,
+                        unlockedNonce,
+                        LegacyTerminalOutcome.REJECTED_NO_OUTPUT
+                    )
+                }
+                currentUnlockedClaimNonce = null
+                stopServiceDueToAuthorityRejection(startGen, "UNLOCKED_OBSERVE_OUTPUT_FAILED")
+                return
+            }
+        }
 
         AlarmHapticController.vibrationDelayMillis(alarm)?.let { delayMillis ->
             // v1.12.0 (roadmap N7): optional pre-vibration delay. Defers haptic
@@ -1564,12 +2725,14 @@ class AlarmService : Service() {
             if (delayMillis > 0) {
                 serviceScope.launch {
                     kotlinx.coroutines.delay(delayMillis)
-                    if (currentGeneration()?.matches(startGen) == true) {
+                    if (isDeliveryEpochCurrent(expectedDeliveryEpoch, startGen) &&
+                        isActiveCanonicalOwner(startGen, activeBridge, expectedOwnerLease)
+                    ) {
                         if (gate.isEnabled && (activeNonce == null || gate.arbiter.activeHandle?.activeNonce != activeNonce)) {
                             Log.w(TAG, "Aborting delayed vibration: preemption occurred before vibration onset")
                             return@launch
                         }
-                        startVibration(alarm)
+                        startVibration(alarm, startGen, expectedDeliveryEpoch, activeBridge, expectedOwnerLease)
                     }
                 }
             } else {
@@ -1577,7 +2740,11 @@ class AlarmService : Service() {
                     Log.w(TAG, "Aborting vibration: preemption occurred before vibration onset")
                     return
                 }
-                startVibration(alarm)
+                if (isDeliveryEpochCurrent(expectedDeliveryEpoch, startGen) &&
+                    isActiveCanonicalOwner(startGen, activeBridge, expectedOwnerLease)
+                ) {
+                    startVibration(alarm, startGen, expectedDeliveryEpoch, activeBridge, expectedOwnerLease)
+                }
             }
         }
 
@@ -1596,89 +2763,105 @@ class AlarmService : Service() {
             displayTime = wireAlarmTime(alarm), fireId = startGen.fireId
         )
 
-        // Auto-silence after timeout - records as missed
-        val autoSilenceMinutes = settings.autoSilenceMinutes.toLong()
-        if (autoSilenceMinutes > 0) {
-            autoSilenceJob = serviceScope.launch {
-                kotlinx.coroutines.delay(autoSilenceMinutes * 60 * 1000L)
-                if (currentGeneration()?.matches(startGen) != true) return@launch
-                val missedAlarm = repository.getById(alarmId)
-                if (missedAlarm != null) {
-                    // Once the auto-silence delay elapses the outcome IS "missed".
-                    // A dismiss arriving at this exact instant can cancel
-                    // serviceScope (onDestroy -> serviceScope.cancel()) and drop
-                    // these writes half-finished. NonCancellable guarantees the
-                    // missed event, incident, webhook, broadcast, notification,
-                    // and repeat-missed state all land atomically before teardown.
-                    withContext(NonCancellable) {
-                        if (currentGeneration()?.matches(startGen) != true) return@withContext
-                        recordEvent(missedAlarm, com.sysadmindoc.alarmclock.data.local.entity.AlarmEvent.ACTION_MISSED)
-                        if (currentGeneration()?.matches(startGen) != true) return@withContext
-                        recordIncident(
-                            type = AlarmIncidentEvent.TYPE_AUTO_SILENCE,
-                            status = AlarmIncidentEvent.STATUS_SUCCEEDED,
-                            reasonCode = "AUTO_SILENCED_AFTER_${autoSilenceMinutes}_MINUTES",
-                            source = "AlarmService",
-                            alarmId = startGen.alarmId,
-                            fireId = startGen.fireId,
-                            scheduledAt = startGen.scheduledAt
-                        )
-                        if (currentGeneration()?.matches(startGen) != true) return@withContext
-                        webhookService.fireAsync(
-                            event = WebhookEvent.AlarmMissed,
-                            alarmId = missedAlarm.id,
-                            label = missedAlarm.label,
-                            timeFormatted = wireAlarmTime(missedAlarm),
-                            scheduledForMillis = startGen.scheduledAt,
-                            fireId = startGen.fireId
-                        )
-                        AlarmBroadcastContract.send(
-                            this@AlarmService, AlarmBroadcastContract.ACTION_ALARM_MISSED,
-                            alarmId = missedAlarm.id, label = missedAlarm.label,
-                            displayTime = wireAlarmTime(missedAlarm), fireId = startGen.fireId
-                        )
-                        showMissedNotification(missedAlarm, autoSilenceMinutes)
-                        // v1.4.0/v1.15.20: Repeat missed alarms — record the alarm
-                        // id / timestamp so MissedAlarmUnlockReceiver can re-fire
-                        // when the user unlocks or unplugs soon after.
-                        if (settings.repeatMissedAlarms) {
-                            recordMissedAlarmForReplay(missedAlarm.id, startGen.fireId)
+        if (activeBridge != null && expectedOwnerLease != null) {
+            scheduleCanonicalAutoEndIfNeeded(
+                alarm = alarm,
+                startGen = startGen,
+                activeBridge = activeBridge,
+                expectedOwnerLease = expectedOwnerLease,
+                session = currentCanonicalSession
+            )
+            scheduleCanonicalAbsoluteTimeoutIfNeeded(
+                startGen = startGen,
+                activeBridge = activeBridge,
+                expectedOwnerLease = expectedOwnerLease,
+                session = currentCanonicalSession
+            )
+        } else {
+            // Auto-silence after timeout - records as missed
+            val autoSilenceMinutes = settings.autoSilenceMinutes.toLong()
+            if (autoSilenceMinutes > 0) {
+                autoSilenceJob = serviceScope.launch {
+                    kotlinx.coroutines.delay(autoSilenceMinutes * 60 * 1000L)
+                    if (!isActiveCanonicalOwner(startGen, activeBridge, expectedOwnerLease)) return@launch
+                    val missedAlarm = repository.getById(alarmId)
+                    if (missedAlarm != null) {
+                        // Once the auto-silence delay elapses the outcome IS "missed".
+                        // A dismiss arriving at this exact instant can cancel
+                        // serviceScope (onDestroy -> serviceScope.cancel()) and drop
+                        // these writes half-finished. NonCancellable guarantees the
+                        // missed event, incident, webhook, broadcast, notification,
+                        // and repeat-missed state all land atomically before teardown.
+                        withContext(NonCancellable) {
+                            if (!isActiveCanonicalOwner(startGen, activeBridge, expectedOwnerLease)) return@withContext
+                            recordEvent(missedAlarm, com.sysadmindoc.alarmclock.data.local.entity.AlarmEvent.ACTION_MISSED)
+                            if (!isActiveCanonicalOwner(startGen, activeBridge, expectedOwnerLease)) return@withContext
+                            recordIncident(
+                                type = AlarmIncidentEvent.TYPE_AUTO_SILENCE,
+                                status = AlarmIncidentEvent.STATUS_SUCCEEDED,
+                                reasonCode = "AUTO_SILENCED_AFTER_${autoSilenceMinutes}_MINUTES",
+                                source = "AlarmService",
+                                alarmId = startGen.alarmId,
+                                fireId = startGen.fireId,
+                                scheduledAt = startGen.scheduledAt
+                            )
+                            if (!isActiveCanonicalOwner(startGen, activeBridge, expectedOwnerLease)) return@withContext
+                            webhookService.fireAsync(
+                                event = WebhookEvent.AlarmMissed,
+                                alarmId = missedAlarm.id,
+                                label = missedAlarm.label,
+                                timeFormatted = wireAlarmTime(missedAlarm),
+                                scheduledForMillis = startGen.scheduledAt,
+                                fireId = startGen.fireId
+                            )
+                            AlarmBroadcastContract.send(
+                                this@AlarmService, AlarmBroadcastContract.ACTION_ALARM_MISSED,
+                                alarmId = missedAlarm.id, label = missedAlarm.label,
+                                displayTime = wireAlarmTime(missedAlarm), fireId = startGen.fireId
+                            )
+                            showMissedNotification(missedAlarm, autoSilenceMinutes)
+                            // v1.4.0/v1.15.20: Repeat missed alarms — record the alarm
+                            // id / timestamp so MissedAlarmUnlockReceiver can re-fire
+                            // when the user unlocks or unplugs soon after.
+                            if (settings.repeatMissedAlarms) {
+                                recordMissedAlarmForReplay(missedAlarm.id, startGen.fireId)
+                            }
                         }
                     }
-                }
-                if (currentGeneration()?.matches(startGen) == true) {
-                    val refireAtSilence = currentWakeConfirmRefireCount
-                    markActionUiClosing(startGen, "AUTO_SILENCED")
-                    clearFallbackPosted(startGen)
-                    cancelGuardianWork(startGen.alarmId, startGen.scheduledAt)
-                    clearAlarmRuntimeState(alarmId)
-                    currentWakeConfirmRefireCount = 0
-                    currentSnoozeCount = 0
-                    currentAlarmId = -1
-                    currentScheduledAt = 0L
-                    currentFireId = ""
-                    lastForegroundFsiGen = null
-                    val activeNonce = currentActiveNonce
-                    if (getGate().isEnabled && activeNonce != null) {
-                        withContext(NonCancellable + Dispatchers.IO) {
-                            getGate().completeTerminal(
-                                context = this@AlarmService,
-                                key = OutputOccurrenceKey(startGen.alarmId, startGen.scheduledAt, refireAtSilence),
-                                activeNonce = activeNonce,
-                                outcome = LegacyTerminalOutcome.CONSUMED_AUTO_SILENCED,
-                                wakeConfirm = null
-                            )
-                        }
+                    if (isActiveCanonicalOwner(startGen, activeBridge, expectedOwnerLease)) {
+                        val refireAtSilence = currentWakeConfirmRefireCount
+                        val activeNonceAtSilence = currentActiveNonce
+                        val unlockedNonceAtSilence = currentUnlockedClaimNonce
+                        markActionUiClosing(startGen, "AUTO_SILENCED")
+                        clearFallbackPosted(startGen)
+                        cancelGuardianWork(startGen.alarmId, startGen.scheduledAt)
+                        clearAlarmRuntimeState(alarmId)
+                        currentWakeConfirmRefireCount = 0
+                        currentSnoozeCount = 0
+                        currentAlarmId = -1
+                        currentScheduledAt = 0L
+                        currentFireId = ""
+                        currentAlarmDbGeneration = 0
+                        isCurrentStartSnoozeRefire = false
+                        lastForegroundFsiGen = null
+                        retireTerminalClaimOnAction(
+                            key = OutputOccurrenceKey(startGen.alarmId, startGen.scheduledAt, refireAtSilence),
+                            outcome = LegacyTerminalOutcome.CONSUMED_AUTO_SILENCED,
+                            activeNonce = activeNonceAtSilence,
+                            unlockedNonce = unlockedNonceAtSilence,
+                            wakeConfirm = null
+                        )
                         currentActiveNonce = null
                         currentClaimNonce = null
+                        currentUnlockedClaimNonce = null
+                        updateActiveAlarm(null, targetGen = startGen)
+                        alarmScheduler.handleAlarmFired(alarmId, startGen.scheduledAt)
+                        stopAlarmPlayback(startGen)
+                        if (isForeground.compareAndSet(true, false)) {
+                            stopForeground(STOP_FOREGROUND_REMOVE)
+                        }
+                        stopSelf()
                     }
-                    updateActiveAlarm(null, targetGen = startGen)
-                    alarmScheduler.handleAlarmFired(alarmId, startGen.scheduledAt)
-                    stopAlarmPlayback(startGen)
-                    if (isForeground.compareAndSet(true, false)) {
-                        stopForeground(STOP_FOREGROUND_REMOVE)
-                    }
-                    stopSelf()
                 }
             }
         }
@@ -1687,7 +2870,8 @@ class AlarmService : Service() {
         if (alarm.backupSoundEnabled && !AlarmHapticController.usesMutedAlarmAudio(alarm)) {
             backupSoundJob = serviceScope.launch(Dispatchers.Main.immediate) {
                 delay(alarm.backupSoundDelaySec * 1000L)
-                if (currentGeneration()?.matches(startGen) != true) return@launch
+                if (!isDeliveryEpochCurrent(expectedDeliveryEpoch, startGen)) return@launch
+                if (!isActiveCanonicalOwner(startGen, activeBridge, expectedOwnerLease)) return@launch
                 val audioManager = getSystemService(AUDIO_SERVICE) as? AudioManager ?: return@launch
                 val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_ALARM)
                 if (backupSoundOriginalAlarmVolume == null || backupSoundOriginalGeneration?.matches(startGen) != true) {
@@ -1715,7 +2899,11 @@ class AlarmService : Service() {
             settings.reduceMotionAndFlashing
         )
         AlarmFlashlightController.strobePlan(alarm, flashingAllowed)?.let { plan ->
-            startFlashlightStrobe(plan)
+            if (isDeliveryEpochCurrent(expectedDeliveryEpoch, startGen) &&
+                isActiveCanonicalOwner(startGen, activeBridge, expectedOwnerLease)
+            ) {
+                startFlashlightStrobe(plan, startGen, expectedDeliveryEpoch, activeBridge, expectedOwnerLease)
+            }
         }
 
         // v1.2.0: Guardian Angel — schedule emergency contact SMS if not dismissed.
@@ -1813,34 +3001,49 @@ class AlarmService : Service() {
      * real labelled notification replaces this via NotificationManager.notify()
      * once the alarm row has been fetched from Room.
      */
-    private fun startForegroundWithPlaceholder(startGen: AlarmGeneration, firedAtMillis: Long) {
+    private fun startForegroundWithPlaceholder(
+        startGen: AlarmGeneration,
+        firedAtMillis: Long,
+        allowFullScreenIntent: Boolean = true
+    ) {
         // compareAndSet ensures only one caller wins the foreground transition;
         // a concurrent ACTION_START_ALARM (rare but possible if the AlarmReceiver
         // re-fires while we're still tearing down) won't double-start.
         if (!isForeground.compareAndSet(false, true)) return
         try {
-            val fullScreenPi = AlarmFireDismissContract.firingFullScreenPendingIntent(
-                context = this,
-                alarmId = startGen.alarmId,
-                scheduledAt = startGen.scheduledAt,
-                fireId = startGen.fireId,
-                firedAt = firedAtMillis,
-                kind = "fsi"
-            )
-            val placeholder = NotificationCompat.Builder(this, CHANNEL_ALARM)
+            val builder = NotificationCompat.Builder(this, CHANNEL_ALARM)
                 .setSmallIcon(R.drawable.ic_alarm)
                 .setContentTitle(getString(R.string.notif_alarm_title))
                 .setContentText(getString(R.string.notif_alarm_ringing))
-                .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setCategory(NotificationCompat.CATEGORY_ALARM)
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-                .setFullScreenIntent(fullScreenPi, true)
-                .setContentIntent(fullScreenPi)
                 .setOngoing(true)
                 .setAutoCancel(false)
-                .build()
+            if (currentCanonicalSession != null) {
+                builder.setSilent(true)
+            }
+            if (allowFullScreenIntent) {
+                val fullScreenPi = AlarmFireDismissContract.firingFullScreenPendingIntent(
+                    context = this,
+                    alarmId = startGen.alarmId,
+                    scheduledAt = startGen.scheduledAt,
+                    fireId = startGen.fireId,
+                    firedAt = firedAtMillis,
+                    kind = "fsi",
+                    canonicalEnvelope = currentCanonicalEnvelope()
+                )
+                builder
+                    .setPriority(NotificationCompat.PRIORITY_HIGH)
+                    .setFullScreenIntent(fullScreenPi, true)
+                    .setContentIntent(fullScreenPi)
+            } else {
+                builder.setPriority(NotificationCompat.PRIORITY_LOW)
+            }
+            val placeholder = builder.build()
             startForeground(NOTIFICATION_ID, placeholder)
-            lastForegroundFsiGen = startGen
+            if (allowFullScreenIntent) {
+                lastForegroundFsiGen = startGen
+            }
             recordIncidentAsync(
                 type = AlarmIncidentEvent.TYPE_FOREGROUND_PROMOTION,
                 status = AlarmIncidentEvent.STATUS_SUCCEEDED,
@@ -1865,32 +3068,46 @@ class AlarmService : Service() {
     }
 
     private fun buildAlarmNotification(alarm: Alarm): Notification {
+        val canonicalEnvelope = currentCanonicalEnvelope()
         val fullScreenPi = AlarmFireDismissContract.firingFullScreenPendingIntent(
             context = this,
             alarmId = alarm.id,
             scheduledAt = currentScheduledAt,
             fireId = currentFireId,
             firedAt = alarmFiredAt,
-            kind = "fsi"
+            kind = "fsi",
+            canonicalEnvelope = canonicalEnvelope
         )
         val snoozePi = AlarmFireDismissContract.snoozeActionPendingIntent(
             context = this,
             alarmId = alarm.id,
             scheduledAt = currentScheduledAt,
             fireId = currentFireId,
-            firedAt = alarmFiredAt
+            firedAt = alarmFiredAt,
+            canonicalEnvelope = canonicalEnvelope
         )
         val dismissPi = AlarmFireDismissContract.dismissActionPendingIntent(
             context = this,
             alarmId = alarm.id,
             scheduledAt = currentScheduledAt,
             fireId = currentFireId,
-            firedAt = alarmFiredAt
+            firedAt = alarmFiredAt,
+            canonicalEnvelope = canonicalEnvelope
         )
 
         val timeText = displayAlarmTime(alarm)
         val hideLabel = preferencesManager.shouldHideLabelsOnPublicSurfaces()
         val sameOccurrencePlaceholder = lastForegroundFsiGen?.matches(currentGeneration()) == true
+        val isCanonical = currentCanonicalSession != null
+
+        val publicNotification = NotificationCompat.Builder(this, CHANNEL_ALARM)
+            .setSmallIcon(R.drawable.ic_alarm)
+            .setContentTitle(getString(R.string.notif_alarm_title))
+            .setContentText(getString(R.string.notif_alarm_ringing))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .build()
 
         return NotificationCompat.Builder(this, CHANNEL_ALARM)
             .setSmallIcon(R.drawable.ic_alarm)
@@ -1904,33 +3121,33 @@ class AlarmService : Service() {
             )
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_ALARM)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicNotification)
             .setFullScreenIntent(fullScreenPi, true)
             .setContentIntent(fullScreenPi)
             .setOnlyAlertOnce(sameOccurrencePlaceholder)
             .setOngoing(true)
             .setAutoCancel(false)
             .apply {
-                // Dropped once a challenge alarm has spent its snooze cap, so
-                // the notification cannot offer a way out the screen refuses.
-                if (SnoozeCapPolicy.canSnooze(alarm, currentSnoozeCount)) {
-                    addAction(
-                        R.drawable.ic_alarm,
-                        getString(R.string.notif_snooze_action, alarm.snoozeDurationMinutes),
-                        snoozePi
-                    )
+                if (isCanonical) {
+                    setSilent(true)
                 }
-                // An alarm that gates dismissal behind a challenge or a location
-                // must not hand out a one-tap Dismiss from the shade: that
-                // skipped the gate entirely. Tapping the notification opens the
-                // firing screen, which is where the gate (and its accessibility
-                // bypass timer) lives, so the alarm can always still be stopped.
-                if (!SnoozeCapPolicy.hasDismissGate(alarm)) {
-                    addAction(
-                        R.drawable.ic_alarm,
-                        getString(R.string.notif_dismiss_action),
-                        dismissPi
-                    )
+                if (!isCanonical) {
+                    val canShowSnooze = SnoozeCapPolicy.canSnooze(alarm, currentSnoozeCount)
+                    if (canShowSnooze) {
+                        addAction(
+                            R.drawable.ic_alarm,
+                            getString(R.string.notif_snooze_action, alarm.snoozeDurationMinutes),
+                            snoozePi
+                        )
+                    }
+                    if (!SnoozeCapPolicy.hasDismissGate(alarm)) {
+                        addAction(
+                            R.drawable.ic_alarm,
+                            getString(R.string.notif_dismiss_action),
+                            dismissPi
+                        )
+                    }
                 }
             }
             .build()
@@ -2507,6 +3724,13 @@ class AlarmService : Service() {
                 )
                 return@launch
             }
+            val activeBridge = resolveActiveSessionBridge()
+            if (activeBridge != null && currentCanonicalSession != null) {
+                val lease = currentCanonicalOwnerLease
+                if (lease == null || !activeBridge.verifyCanonicalForegroundOwnerStillCurrent(lease.sessionId, lease)) {
+                    return@launch
+                }
+            }
             val handoff = playbackAuthority.tryClaimFallbackHandoff(currentGeneration(), attemptToken)
             if (handoff != null) {
                 recordIncidentAsync(
@@ -2602,6 +3826,7 @@ class AlarmService : Service() {
         token: PlaybackAttemptToken
     ) {
         if (!playbackAuthority.shouldProcessCallback(currentGeneration(), token)) return
+        if (!isPlaybackOwnerStillCurrent()) return
         val pooledAlarm = alarm.ringtonePool.split(",")
             .map { it.trim() }
             .filter { it.isNotEmpty() }
@@ -2977,6 +4202,7 @@ class AlarmService : Service() {
         fallbackToken: PlaybackAttemptToken
     ) {
         if (!playbackAuthority.shouldProcessCallback(currentGeneration(), fallbackToken)) return
+        if (!isPlaybackOwnerStillCurrent()) return
         var fallbackPlayback: AlarmPlaybackPlayer? = null
         var fallbackHolder: PlayerCallbackStateHolder? = null
         try {
@@ -3092,7 +4318,26 @@ class AlarmService : Service() {
         }
     }
 
-    private fun startVibration(alarm: Alarm) {
+    private fun startVibration(
+        alarm: Alarm,
+        startGen: AlarmGeneration? = currentGeneration(),
+        expectedDeliveryEpoch: Long = deliveryEpoch.get(),
+        activeBridge: AlarmSessionRuntimeBridge? = null,
+        expectedOwnerLease: com.sysadmindoc.alarmclock.domain.session.ForegroundOwnerLease? = null
+    ) {
+        if (startGen == null || !isDeliveryEpochCurrent(expectedDeliveryEpoch, startGen) || !isPlaybackOwnerStillCurrent()) {
+            Log.w(TAG, "Aborting startVibration: generation or delivery epoch invalidated")
+            return
+        }
+        if (activeBridge != null && (
+                expectedOwnerLease == null ||
+                    currentCanonicalOwnerLease != expectedOwnerLease ||
+                    !activeBridge.isOwnerLeaseCurrent(expectedOwnerLease)
+                )
+        ) {
+            Log.w(TAG, "Aborting startVibration: canonical owner lease invalidated")
+            return
+        }
         val gate = getGate()
         if (gate.isEnabled) {
             val activeNonce = currentActiveNonce
@@ -3118,7 +4363,7 @@ class AlarmService : Service() {
         if (
             alarm.vibrationPattern != "escalating" &&
             AlarmHapticController.usesHapticOnlyProfile(alarm) &&
-            startHapticOnlyCompositionLoop()
+            startHapticOnlyCompositionLoop(startGen, expectedDeliveryEpoch, activeBridge, expectedOwnerLease)
         ) {
             return
         }
@@ -3126,6 +4371,7 @@ class AlarmService : Service() {
         val waveform = AlarmHapticController.waveform(alarm)
 
         val vibrationAttributes = alarmVibrationAttributes()
+        if (!isDeliveryEpochCurrent(expectedDeliveryEpoch, startGen) || !isPlaybackOwnerStillCurrent()) return
         if (vibrator?.hasAmplitudeControl() == true) {
             vibrator?.vibrate(
                 VibrationEffect.createWaveform(waveform.pattern, waveform.amplitudes, 0),
@@ -3156,7 +4402,12 @@ class AlarmService : Service() {
         }.getOrDefault(false)
     }
 
-    private fun startHapticOnlyCompositionLoop(): Boolean {
+    private fun startHapticOnlyCompositionLoop(
+        startGen: AlarmGeneration,
+        expectedDeliveryEpoch: Long,
+        activeBridge: AlarmSessionRuntimeBridge? = null,
+        expectedOwnerLease: com.sysadmindoc.alarmclock.domain.session.ForegroundOwnerLease? = null
+    ): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false
         val activeVibrator = vibrator ?: return false
         if (!activeVibrator.areAllPrimitivesSupported(
@@ -3170,12 +4421,21 @@ class AlarmService : Service() {
         val vibrationAttributes = alarmVibrationAttributes()
         hapticOnlyJob?.cancel()
         hapticOnlyJob = serviceScope.launch {
-            while (isActive) {
+            while (
+                isActive &&
+                isDeliveryEpochCurrent(expectedDeliveryEpoch, startGen) &&
+                isPlaybackOwnerStillCurrent() &&
+                isActiveCanonicalOwner(startGen, activeBridge, expectedOwnerLease)
+            ) {
                 val effect = VibrationEffect.startComposition()
                     .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, 0.35f)
                     .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, 0.55f, 180)
                     .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, 0.78f, 620)
                     .compose()
+                if (!isDeliveryEpochCurrent(expectedDeliveryEpoch, startGen) ||
+                    !isPlaybackOwnerStillCurrent() ||
+                    !isActiveCanonicalOwner(startGen, activeBridge, expectedOwnerLease)
+                ) break
                 activeVibrator.vibrate(effect, vibrationAttributes)
                 delay(AlarmHapticController.HAPTIC_ONLY_COMPOSITION_INTERVAL_MS)
             }
@@ -3203,15 +4463,25 @@ class AlarmService : Service() {
                 return@withContext false
             }
 
-            SnoozeCountdownReceiver.cancel(this@AlarmService)
+            deliveryEpoch.incrementAndGet()
+            val priorSessionForStop = currentCanonicalSession
+            if (priorSessionForStop != null) {
+                SnoozeCountdownReceiver.cancel(this@AlarmService, targetSessionId = priorSessionForStop.sessionId, targetSessionVersion = priorSessionForStop.sessionVersion)
+            } else {
+                SnoozeCountdownReceiver.cancel(this@AlarmService)
+            }
             autoSilenceJob?.cancel()
             autoSilenceJob = null
+            absoluteTimeoutJob?.cancel()
+            absoluteTimeoutJob = null
             backupSoundJob?.cancel()
             backupSoundJob = null
             flashlightJob?.cancel()
             flashlightJob = null
             volumeJob?.cancel()
             volumeJob = null
+            hapticOnlyJob?.cancel()
+            hapticOnlyJob = null
             stopAlarmPlayback(acceptedGen)
             true
         }
@@ -3353,8 +4623,9 @@ class AlarmService : Service() {
                     }
                 }
                 val activeNonce = currentActiveNonce
-                if (getGate().isEnabled && activeNonce != null) {
-                    val wcLineage = withContext(Dispatchers.IO) {
+                val unlockedNonce = currentUnlockedClaimNonce
+                val wcLineage = if (getGate().isEnabled && activeNonce != null) {
+                    withContext(Dispatchers.IO) {
                         WakeConfirmOccurrenceStore.findRecord(
                             this@AlarmService,
                             alarm.id,
@@ -3371,18 +4642,19 @@ class AlarmService : Service() {
                             )
                         }
                     }
-                    withContext(Dispatchers.IO) {
-                        getGate().completeTerminal(
-                            context = this@AlarmService,
-                            key = OutputOccurrenceKey(alarm.id, acceptedGen.scheduledAt, refireAtDismiss),
-                            activeNonce = activeNonce,
-                            outcome = LegacyTerminalOutcome.CONSUMED_DISMISSED,
-                            wakeConfirm = wcLineage
-                        )
-                    }
-                    currentActiveNonce = null
-                    currentClaimNonce = null
+                } else {
+                    null
                 }
+                retireTerminalClaimOnAction(
+                    key = OutputOccurrenceKey(alarm.id, acceptedGen.scheduledAt, refireAtDismiss),
+                    outcome = LegacyTerminalOutcome.CONSUMED_DISMISSED,
+                    activeNonce = activeNonce,
+                    unlockedNonce = unlockedNonce,
+                    wakeConfirm = wcLineage
+                )
+                currentActiveNonce = null
+                currentClaimNonce = null
+                currentUnlockedClaimNonce = null
                 cancelGuardianWork(acceptedGen.alarmId, acceptedGen.scheduledAt)
                 markActionUiClosing(acceptedGen, "DISMISSED")
                 clearFallbackPosted(acceptedGen)
@@ -3392,6 +4664,8 @@ class AlarmService : Service() {
                 currentAlarmId = -1
                 currentScheduledAt = 0L
                 currentFireId = ""
+                currentAlarmDbGeneration = 0
+        isCurrentStartSnoozeRefire = false
                 lastForegroundFsiGen = null
 
                 val dismissAck = CompletableDeferred<com.sysadmindoc.alarmclock.data.preferences.PreferencesManager.ActiveAlarmUpdateResult>()
@@ -3500,6 +4774,9 @@ class AlarmService : Service() {
             return
         }
 
+        // Canonical Session Bridge boundary (R3-P3-B): only after OS snooze registration succeeds; strictly OFF in production
+        checkCanonicalSessionBridgeBoundary(BridgeAction.SNOOZE)
+
         // EXACT SNOOZE REGISTRATION SUCCEEDED: Enqueue DataStore snooze state update BEFORE teardown!
         val snoozeSnapshot = ActiveAlarmSnapshot(
             alarmId = alarm.id,
@@ -3566,19 +4843,17 @@ class AlarmService : Service() {
                         }
                     }
                     val activeNonce = currentActiveNonce
-                    if (getGate().isEnabled && activeNonce != null) {
-                        withContext(Dispatchers.IO) {
-                            getGate().completeTerminal(
-                                context = this@AlarmService,
-                                key = OutputOccurrenceKey(alarm.id, acceptedGen.scheduledAt, refireAtSnooze),
-                                activeNonce = activeNonce,
-                                outcome = LegacyTerminalOutcome.CONSUMED_SNOOZED,
-                                wakeConfirm = null
-                            )
-                        }
-                        currentActiveNonce = null
-                        currentClaimNonce = null
-                    }
+                    val unlockedNonce = currentUnlockedClaimNonce
+                    retireTerminalClaimOnAction(
+                        key = OutputOccurrenceKey(alarm.id, acceptedGen.scheduledAt, refireAtSnooze),
+                        outcome = LegacyTerminalOutcome.CONSUMED_SNOOZED,
+                        activeNonce = activeNonce,
+                        unlockedNonce = unlockedNonce,
+                        wakeConfirm = null
+                    )
+                    currentActiveNonce = null
+                    currentClaimNonce = null
+                    currentUnlockedClaimNonce = null
                     currentSnoozeCount = nextSnoozeCount
                     persistSnoozeCount(alarmId, currentSnoozeCount)
 
@@ -3623,6 +4898,8 @@ class AlarmService : Service() {
                     currentAlarmId = -1
                     currentScheduledAt = 0L
                     currentFireId = ""
+                    currentAlarmDbGeneration = 0
+        isCurrentStartSnoozeRefire = false
                     lastForegroundFsiGen = null
                     if (isForeground.compareAndSet(true, false)) {
                         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -3665,6 +4942,8 @@ class AlarmService : Service() {
         if (!performOwnerGuardedTeardown(acceptedGen)) {
             return
         }
+        // Canonical Session Bridge boundary (R3-P3-B): strictly OFF in production (no active writes)
+        checkCanonicalSessionBridgeBoundary(BridgeAction.STOP)
 
         val alarm = repository.getById(alarmId)?.sanitized()
 
@@ -3674,10 +4953,14 @@ class AlarmService : Service() {
                 return@withContext
             }
 
+            val activeNonceAtDismiss = currentActiveNonce
+            val unlockedNonceAtDismiss = currentUnlockedClaimNonce
+            val refireAtDismissCaptured = currentWakeConfirmRefireCount
+
             if (alarm != null) {
                 val wakeConfirmFireId = acceptedGen.fireId
                 val wakeConfirmScheduledAt = acceptedGen.scheduledAt
-                val refireAtDismiss = currentWakeConfirmRefireCount
+                val refireAtDismiss = refireAtDismissCaptured
                 val dismissEvent = AlarmFireDismissContract.alarmEvent(
                     alarm = alarm,
                     scheduledAt = acceptedGen.scheduledAt,
@@ -3715,6 +4998,8 @@ class AlarmService : Service() {
                 currentAlarmId = -1
                 currentScheduledAt = 0L
                 currentFireId = ""
+                currentAlarmDbGeneration = 0
+        isCurrentStartSnoozeRefire = false
                 lastForegroundFsiGen = null
 
                 val clearAck = CompletableDeferred<com.sysadmindoc.alarmclock.data.preferences.PreferencesManager.ActiveAlarmUpdateResult>()
@@ -3811,9 +5096,8 @@ class AlarmService : Service() {
                     }
                 }
 
-                val activeNonce = currentActiveNonce
-                if (getGate().isEnabled && activeNonce != null) {
-                    val wcLineage = withContext(Dispatchers.IO) {
+                val wcLineage = if (getGate().isEnabled && activeNonceAtDismiss != null) {
+                    withContext(Dispatchers.IO) {
                         WakeConfirmOccurrenceStore.findRecord(
                             this@AlarmService,
                             alarm.id,
@@ -3830,18 +5114,19 @@ class AlarmService : Service() {
                             )
                         }
                     }
-                    withContext(Dispatchers.IO) {
-                        getGate().completeTerminal(
-                            context = this@AlarmService,
-                            key = OutputOccurrenceKey(alarm.id, wakeConfirmScheduledAt, refireAtDismiss),
-                            activeNonce = activeNonce,
-                            outcome = LegacyTerminalOutcome.CONSUMED_DISMISSED,
-                            wakeConfirm = wcLineage
-                        )
-                    }
-                    currentActiveNonce = null
-                    currentClaimNonce = null
+                } else {
+                    null
                 }
+                retireTerminalClaimOnAction(
+                    key = OutputOccurrenceKey(alarm.id, wakeConfirmScheduledAt, refireAtDismiss),
+                    outcome = LegacyTerminalOutcome.CONSUMED_DISMISSED,
+                    activeNonce = activeNonceAtDismiss,
+                    unlockedNonce = unlockedNonceAtDismiss,
+                    wakeConfirm = wcLineage
+                )
+                currentActiveNonce = null
+                currentClaimNonce = null
+                currentUnlockedClaimNonce = null
 
             } else {
                 recordIncident(
@@ -3860,7 +5145,19 @@ class AlarmService : Service() {
                 currentAlarmId = -1
                 currentScheduledAt = 0L
                 currentFireId = ""
+                currentAlarmDbGeneration = 0
+        isCurrentStartSnoozeRefire = false
                 lastForegroundFsiGen = null
+                retireTerminalClaimOnAction(
+                    key = OutputOccurrenceKey(acceptedGen.alarmId, acceptedGen.scheduledAt, refireAtDismissCaptured),
+                    outcome = LegacyTerminalOutcome.CONSUMED_DISMISSED,
+                    activeNonce = activeNonceAtDismiss,
+                    unlockedNonce = unlockedNonceAtDismiss,
+                    wakeConfirm = null
+                )
+                currentActiveNonce = null
+                currentClaimNonce = null
+                currentUnlockedClaimNonce = null
                 updateActiveAlarm(null, targetGen = acceptedGen)
             }
             alarmScheduler.handleAlarmFired(alarmId, acceptedGen.scheduledAt)
@@ -4031,10 +5328,12 @@ class AlarmService : Service() {
     // Hard 30 s safety net is scheduled via the AppContext-bound
     // ScheduledExecutorService below (independent of serviceScope) so a
     // pathological TTS backend never holds the engine forever.
-    private fun speakMorningAnnouncement() {
+    @VisibleForTesting
+    internal fun speakMorningAnnouncement() {
         // The spoken clock stays 12-hour whatever the display setting says:
         // a text-to-speech engine reads "seven oh five" naturally and
         // "oh seven hundred" badly.
+        val expectedTtsEpoch = deliveryEpoch.get()
         val now = java.time.LocalTime.now()
         val text = AlarmPostDismissController.morningAnnouncementText(
             template = getString(R.string.briefing_spoken_time_and_date),
@@ -4048,33 +5347,50 @@ class AlarmService : Service() {
             Thread(r, "AlarmTtsSafety").apply { isDaemon = true }
         }
 
-        fun shutdownAll() {
+        lateinit var shutdownHandle: () -> Unit
+        shutdownHandle = {
+            activeTtsShutdowns.remove(shutdownHandle)
             try { safetyCancel.getAndSet(null)?.cancel(false) } catch (_: Exception) {}
             try { ttsRef.getAndSet(null)?.shutdown() } catch (_: Exception) {}
             try { safetyExecutor.shutdownNow() } catch (_: Exception) {}
         }
+        activeTtsShutdowns.add(shutdownHandle)
+
+        fun isTtsStillAuthorized(): Boolean {
+            return !isServiceDestroyed.get() &&
+                deliveryEpoch.get() == expectedTtsEpoch &&
+                currentGeneration() == null &&
+                currentCanonicalSession == null
+        }
 
         val listener = TextToSpeech.OnInitListener { status ->
-            if (status != TextToSpeech.SUCCESS) {
-                shutdownAll()
+            if (status != TextToSpeech.SUCCESS || !isTtsStillAuthorized()) {
+                shutdownHandle()
                 return@OnInitListener
             }
-            val tts = ttsRef.get() ?: return@OnInitListener
+            val tts = ttsRef.get() ?: run {
+                shutdownHandle()
+                return@OnInitListener
+            }
             tts.setOnUtteranceProgressListener(
                 object : android.speech.tts.UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {}
-                    override fun onDone(utteranceId: String?) { shutdownAll() }
+                    override fun onDone(utteranceId: String?) { shutdownHandle() }
                     @Deprecated("legacy", ReplaceWith(""))
-                    override fun onError(utteranceId: String?) { shutdownAll() }
-                    override fun onError(utteranceId: String?, errorCode: Int) { shutdownAll() }
-                    override fun onStop(utteranceId: String?, interrupted: Boolean) { shutdownAll() }
+                    override fun onError(utteranceId: String?) { shutdownHandle() }
+                    override fun onError(utteranceId: String?, errorCode: Int) { shutdownHandle() }
+                    override fun onStop(utteranceId: String?, interrupted: Boolean) { shutdownHandle() }
                 }
             )
+            if (!isTtsStillAuthorized()) {
+                shutdownHandle()
+                return@OnInitListener
+            }
             tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "morning_announcement")
             // Hard cap: even if the TTS engine never reports completion (some
             // OEM impls swallow callbacks) we won't leak past 30 s.
             safetyCancel.set(
-                safetyExecutor.schedule({ shutdownAll() }, 30, java.util.concurrent.TimeUnit.SECONDS)
+                safetyExecutor.schedule({ shutdownHandle() }, 30, java.util.concurrent.TimeUnit.SECONDS)
             )
         }
         // v1.5.1: TextToSpeech constructor can throw on stripped-down AOSP or
@@ -4082,9 +5398,14 @@ class AlarmService : Service() {
         // the service — the alarm is already dismissed, announcement is
         // best-effort.
         try {
-            ttsRef.set(TextToSpeech(applicationContext, listener))
+            val created = testTtsFactory?.invoke(applicationContext, listener)
+                ?: TextToSpeech(applicationContext, listener)
+            ttsRef.set(created)
+            if (!isTtsStillAuthorized()) {
+                shutdownHandle()
+            }
         } catch (_: Exception) {
-            shutdownAll()
+            shutdownHandle()
         }
     }
 
@@ -4288,6 +5609,3468 @@ class AlarmService : Service() {
         }
     }
 
+    private fun cleanupRejectedActiveStart(startId: Int) {
+        if (currentGeneration() != null) return
+        lastForegroundFsiGen = null
+        if (isForeground.compareAndSet(true, false)) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        }
+        testOnStopSelfCalled?.invoke()
+        if (stopSelfResult(startId) && !isForeground.get() && currentGeneration() == null) {
+            releaseWakeLockSafely()
+        }
+    }
+
+    private fun resolveMatchingFiringSession(
+        activeSessions: List<AlarmSessionEntity>,
+        incomingGen: AlarmGeneration,
+        incomingEnvelope: AlarmFireDismissContract.CanonicalEnvelope? = null
+    ): AlarmSessionEntity? {
+        val firingSessions = activeSessions.filter {
+            it.alarmId == incomingGen.alarmId && it.sessionState == AlarmSessionState.FIRING.name
+        }
+        if (firingSessions.isEmpty()) return null
+        if (incomingEnvelope != null) {
+            firingSessions.firstOrNull { it.sessionId == incomingEnvelope.sessionId }?.let { return it }
+        }
+        val exact = firingSessions.firstOrNull {
+            it.fireId == incomingGen.fireId || it.canonicalBaseTriggerMs == incomingGen.scheduledAt
+        }
+        if (exact != null) return exact
+        if (currentGeneration()?.matches(incomingGen) == true &&
+            isCurrentStartSnoozeRefire &&
+            firingSessions.size == 1
+        ) {
+            return firingSessions.single()
+        }
+        if (currentGeneration() == null &&
+            firingSessions.size == 1 &&
+            firingSessions.single().snoozeCount > 0 &&
+            incomingGen.scheduledAt > firingSessions.single().canonicalBaseTriggerMs
+        ) {
+            return firingSessions.single()
+        }
+        return null
+    }
+
+    private suspend fun resolveCanonicalTargetSession(
+        activeBridge: AlarmSessionRuntimeBridge,
+        incomingGen: AlarmGeneration,
+        incomingEnvelope: AlarmFireDismissContract.CanonicalEnvelope? = null
+    ): AlarmSessionEntity? {
+        val cached = currentCanonicalSession
+        if (cached != null) {
+            resolveMatchingFiringSession(listOf(cached), incomingGen, incomingEnvelope)?.let { return it }
+        }
+        return resolveMatchingFiringSession(
+            activeBridge.getActiveSessionsForAlarm(incomingGen.alarmId),
+            incomingGen,
+            incomingEnvelope
+        )
+    }
+
+    private suspend fun supersedeCanonicalSessionBeforeStart(
+        activeBridge: AlarmSessionRuntimeBridge,
+        authority: com.sysadmindoc.alarmclock.domain.session.SessionRuntimeBridgeAuthority?,
+        target: AlarmSessionEntity,
+        incomingAlarmId: Long,
+        nowWallMs: Long,
+        elapsedMs: Long,
+        bootCount: Long
+    ): Boolean {
+        // 1. Read-only lookup of any active Snooze token BEFORE committing Room CAS;
+        //    never mutate OS AlarmManager or stop A's audio/jobs before CAS succeeds.
+        val activeSnoozeToken = if (target.sessionState == AlarmSessionState.SNOOZED.name) {
+            activeBridge.findActiveSnoozeTokenForSession(target)?.also {
+                if (authority == null) return false
+            }
+        } else {
+            null
+        }
+
+        // 2. Commit canonical SUPERSEDE CAS in Room FIRST.
+        testBeforeBridgeSupersedeHook?.invoke()
+        testOnBridgeBoundaryChecked?.invoke(BridgeAction.SUPERSEDE, true)
+        val outcome = activeBridge.onSupersede(
+            BridgeTerminalRequest(
+                sessionId = target.sessionId,
+                expectedVersion = target.sessionVersion,
+                expectedState = target.sessionState,
+                expectedAdmissionKey = target.admissionKey,
+                expectedGeneration = target.generation,
+                expectedRevision = target.revision,
+                nowWallClockMs = nowWallMs,
+                elapsedRealtimeMs = elapsedMs,
+                bootCount = bootCount
+            )
+        )
+        if (outcome !is SessionBridgeOutcome.CanonicalResult ||
+            outcome.outcome !is SessionTransitionOutcome.Success
+        ) {
+            return false
+        }
+        if (currentCanonicalSession?.sessionId == target.sessionId) {
+            currentCanonicalSession = null
+        }
+        com.sysadmindoc.alarmclock.worker.WakeConfirmWorker.cancelCanonicalWork(
+            applicationContext,
+            target.sessionId,
+            target.sessionVersion
+        )
+        com.sysadmindoc.alarmclock.worker.WakeConfirmWorker.cancelCanonicalPrompt(
+            applicationContext,
+            target.sessionId,
+            target.sessionVersion
+        )
+
+        // 3. ONLY after Room CAS succeeded: tear down A's audio/jobs.
+        val currentGen = currentGeneration()
+        if (currentGen != null && currentGen.alarmId == target.alarmId) {
+            autoSilenceJob?.cancel()
+            autoSilenceJob = null
+            backupSoundJob?.cancel()
+            backupSoundJob = null
+            flashlightJob?.cancel()
+            flashlightJob = null
+            volumeJob?.cancel()
+            volumeJob = null
+            stopAlarmPlayback(currentGen)
+        }
+
+        // 4. ONLY after Room CAS succeeded: cancel exact Snooze OS PendingIntent (if any).
+        //    If OS cancel fails/is rejected, keep A = COMPLETED/SUPERSEDED, keep IssuedOccurrence = ISSUED
+        //    as persistent recovery target for P5-C, record incident, and proceed safely (Terminal Fence).
+        if (activeSnoozeToken != null && authority != null) {
+            val cancelOutcome = try {
+                alarmScheduler.cancelCanonicalSnoozeTokenized(
+                    bridgeAuthority = authority,
+                    alarmId = target.alarmId,
+                    snoozeIssueToken = activeSnoozeToken,
+                    expectedAlarmGeneration = target.generation,
+                    expectedSessionRevision = target.revision,
+                    expectedScheduledAt = target.refireEpochMs
+                )
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                CanonicalSnoozeCancelOutcome.OsCancelUncertain(
+                    alarmId = target.alarmId,
+                    snoozeIssueToken = activeSnoozeToken,
+                    cause = t
+                )
+            }
+            val cancelFireId = "alarm-${target.alarmId}-$activeSnoozeToken"
+            when (cancelOutcome) {
+                is CanonicalSnoozeCancelOutcome.OsCancelUncertain -> {
+                    recordIncident(
+                        type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                        status = AlarmIncidentEvent.STATUS_FAILED,
+                        reasonCode = "SUPERSEDE_SNOOZE_CANCEL_UNCERTAIN",
+                        source = "AlarmService",
+                        alarmId = target.alarmId,
+                        fireId = cancelFireId,
+                        scheduledAt = target.refireEpochMs.coerceAtLeast(0L)
+                    )
+                }
+                is CanonicalSnoozeCancelOutcome.DbRevokeFailed -> {
+                    recordIncident(
+                        type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                        status = AlarmIncidentEvent.STATUS_FAILED,
+                        reasonCode = "SUPERSEDE_SNOOZE_DB_REVOKE_FAILED",
+                        source = "AlarmService",
+                        alarmId = target.alarmId,
+                        fireId = cancelFireId,
+                        scheduledAt = target.refireEpochMs.coerceAtLeast(0L)
+                    )
+                }
+                is CanonicalSnoozeCancelOutcome.Rejected -> {
+                    recordIncident(
+                        type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                        status = AlarmIncidentEvent.STATUS_FAILED,
+                        reasonCode = "SUPERSEDE_SNOOZE_CANCEL_REJECTED",
+                        source = "AlarmService",
+                        alarmId = target.alarmId,
+                        fireId = cancelFireId,
+                        scheduledAt = target.refireEpochMs.coerceAtLeast(0L)
+                    )
+                }
+                CanonicalSnoozeCancelOutcome.BridgeInactive -> {
+                    recordIncident(
+                        type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                        status = AlarmIncidentEvent.STATUS_FAILED,
+                        reasonCode = "SUPERSEDE_SNOOZE_CANCEL_BRIDGE_INACTIVE",
+                        source = "AlarmService",
+                        alarmId = target.alarmId,
+                        fireId = cancelFireId,
+                        scheduledAt = target.refireEpochMs.coerceAtLeast(0L)
+                    )
+                }
+                is CanonicalSnoozeCancelOutcome.CancelledAndRevoked,
+                is CanonicalSnoozeCancelOutcome.NoExistingRegistration -> Unit
+            }
+        }
+
+        val targetGen = AlarmGeneration(target.alarmId, target.canonicalBaseTriggerMs, target.fireId)
+        cancelGuardianWork(target.alarmId, target.canonicalBaseTriggerMs)
+        clearAlarmRuntimeState(target.alarmId)
+
+        if (target.alarmId != incomingAlarmId) {
+            AlarmServiceCallbackPolicy.defaultTracker.markFinalized(targetGen)
+            val preemptedAlarm = repository.getById(target.alarmId)?.sanitized()
+            if (preemptedAlarm != null) {
+                recordEventAsync(
+                    alarm = preemptedAlarm,
+                    scheduledAt = target.canonicalBaseTriggerMs,
+                    firedAt = target.createdAtEpochMs,
+                    action = AlarmEvent.ACTION_MISSED,
+                    snoozeCount = target.snoozeCount
+                )
+            }
+            alarmIncidentRepository.recordAsync(
+                alarmId = target.alarmId,
+                fireId = target.fireId.ifBlank { AlarmIncidentEvent.fireIdFor(target.alarmId, target.canonicalBaseTriggerMs) },
+                scheduledAt = target.canonicalBaseTriggerMs,
+                type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                status = AlarmIncidentEvent.STATUS_SUCCEEDED,
+                reasonCode = "PREEMPTED_BY_OVERLAPPING_ALARM",
+                source = "AlarmService"
+            )
+            alarmScheduler.handleAlarmFired(target.alarmId, target.canonicalBaseTriggerMs)
+        }
+        return true
+    }
+
+    private suspend fun handleActiveBridgeStartCommand(
+        activeBridge: AlarmSessionRuntimeBridge,
+        startId: Int,
+        startGen: AlarmGeneration,
+        incomingWakeConfirmRefireCount: Int,
+        incomingClaimNonce: String?,
+        incomingUnlockedClaimNonce: String? = null,
+        incomingRestoreEpoch: Long,
+        incomingIsQuick: Boolean?,
+        incomingExpectedGeneration: Int,
+        incomingIssueToken: String?
+    ) {
+        suspend fun abortIncomingClaim(outcome: LegacyTerminalOutcome = LegacyTerminalOutcome.REJECTED_NO_OUTPUT) {
+            if (startGen.alarmId <= 0L || startGen.scheduledAt <= 0L) return
+            val key = OutputOccurrenceKey(startGen.alarmId, startGen.scheduledAt, incomingWakeConfirmRefireCount)
+            if (getGate().isEnabled && !incomingClaimNonce.isNullOrBlank()) {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    getGate().abortClaim(this@AlarmService, key, incomingClaimNonce, outcome)
+                    com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.retireCompletedLegacyClaim(
+                        context = this@AlarmService,
+                        key = key
+                    )
+                }
+            } else if (!getGate().isEnabled && !incomingUnlockedClaimNonce.isNullOrBlank()) {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.abortAndRetireUnlockedClaim(
+                        this@AlarmService,
+                        key,
+                        incomingUnlockedClaimNonce,
+                        outcome
+                    )
+                }
+            }
+        }
+        when (AlarmServiceAdmissionPolicy.classifyStart(currentGeneration(), startGen)) {
+            StartAdmissionDecision.REJECT_INVALID -> {
+                recordIncident(
+                    type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                    status = AlarmIncidentEvent.STATUS_FAILED,
+                    reasonCode = "INVALID_START_COMMAND_REJECTED",
+                    source = "AlarmService"
+                )
+                abortIncomingClaim()
+                cleanupRejectedActiveStart(startId)
+                return
+            }
+            StartAdmissionDecision.DUPLICATE_IDEMPOTENT -> {
+                val isStaleGen = incomingExpectedGeneration > 0 &&
+                    currentAlarmDbGeneration > 0 &&
+                    incomingExpectedGeneration != currentAlarmDbGeneration
+                recordIncident(
+                    type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                    status = if (isStaleGen) AlarmIncidentEvent.STATUS_FAILED else AlarmIncidentEvent.STATUS_SUCCEEDED,
+                    reasonCode = if (isStaleGen) "STALE_FIRE_REJECTED_STALE_GENERATION" else "DUPLICATE_START_COMMAND_IGNORED",
+                    source = "AlarmService",
+                    alarmId = startGen.alarmId,
+                    fireId = startGen.fireId,
+                    scheduledAt = startGen.scheduledAt
+                )
+                return
+            }
+            StartAdmissionDecision.REJECT_STALE -> {
+                val isStaleGen = incomingExpectedGeneration > 0 &&
+                    currentAlarmDbGeneration > 0 &&
+                    incomingExpectedGeneration != currentAlarmDbGeneration
+                recordIncident(
+                    type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                    status = AlarmIncidentEvent.STATUS_FAILED,
+                    reasonCode = if (isStaleGen) "STALE_FIRE_REJECTED_STALE_GENERATION" else "STALE_START_COMMAND_REJECTED",
+                    source = "AlarmService",
+                    alarmId = startGen.alarmId,
+                    fireId = startGen.fireId,
+                    scheduledAt = startGen.scheduledAt
+                )
+                abortIncomingClaim()
+                cleanupRejectedActiveStart(startId)
+                return
+            }
+            StartAdmissionDecision.REJECT_CONFLICTING -> {
+                recordIncident(
+                    type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                    status = AlarmIncidentEvent.STATUS_FAILED,
+                    reasonCode = "CONFLICTING_START_COMMAND_REJECTED",
+                    source = "AlarmService"
+                )
+                abortIncomingClaim()
+                cleanupRejectedActiveStart(startId)
+                return
+            }
+            StartAdmissionDecision.ADMIT_NEW -> Unit
+        }
+
+        val validation = validateIncomingStartCandidate(
+            startGen = startGen,
+            wakeConfirmRefireCount = incomingWakeConfirmRefireCount,
+            incomingRestoreEpoch = incomingRestoreEpoch,
+            incomingIsQuick = incomingIsQuick,
+            incomingExpectedGeneration = incomingExpectedGeneration
+        )
+        if (validation is StartCandidateValidation.Rejected) {
+            recordIncident(
+                type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = validation.reasonCode,
+                source = "AlarmService",
+                alarmId = startGen.alarmId,
+                fireId = startGen.fireId,
+                scheduledAt = startGen.scheduledAt
+            )
+            abortIncomingClaim()
+            cleanupRejectedActiveStart(startId)
+            return
+        }
+
+        val alarm = (validation as StartCandidateValidation.Valid).alarm
+        if (alarm.isQuickAlarm && startGen.scheduledAt > 0L) {
+            val quickReceiptKey = "quick_${alarm.id}_trig_${startGen.scheduledAt}"
+            val hasCeQuickReceipt = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                try {
+                    val receiptDao = repository.database.directBootOccurrenceReceiptDao()
+                    receiptDao.findByOccurrenceKey(quickReceiptKey) != null ||
+                        receiptDao.findByAlarmId(alarm.id).any {
+                            it.triggerTime == startGen.scheduledAt && it.recordType == "QUICK_DELIVERED"
+                        }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    false
+                }
+            }
+            if (hasCeQuickReceipt) {
+                recordIncident(
+                    type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                    status = AlarmIncidentEvent.STATUS_SKIPPED,
+                    reasonCode = "DUPLICATE_QUICK_CE_RECEIPT_EXISTS",
+                    source = "AlarmService",
+                    alarmId = startGen.alarmId,
+                    fireId = startGen.fireId,
+                    scheduledAt = startGen.scheduledAt
+                )
+                abortIncomingClaim(LegacyTerminalOutcome.DUPLICATE_ABORTED)
+                cleanupRejectedActiveStart(startId)
+                return
+            }
+            val quickClaimOutputStatus = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                val deContext = if (isDeviceProtectedStorage) this@AlarmService else createDeviceProtectedStorageContext()
+                com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.inspectQuickClaimOutputStatus(
+                    deContext,
+                    alarm.id,
+                    startGen.scheduledAt
+                )
+            }
+            when (quickClaimOutputStatus) {
+                com.sysadmindoc.alarmclock.directboot.QuickClaimOutputStatus.OUTPUT_OBSERVED_OR_CONSUMED -> {
+                    recordIncident(
+                        type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                        status = AlarmIncidentEvent.STATUS_SKIPPED,
+                        reasonCode = "DUPLICATE_QUICK_OUTPUT_OBSERVED",
+                        source = "AlarmService",
+                        alarmId = startGen.alarmId,
+                        fireId = startGen.fireId,
+                        scheduledAt = startGen.scheduledAt
+                    )
+                    abortIncomingClaim(LegacyTerminalOutcome.DUPLICATE_ABORTED)
+                    cleanupRejectedActiveStart(startId)
+                    return
+                }
+                com.sysadmindoc.alarmclock.directboot.QuickClaimOutputStatus.UNCERTAIN_OR_CORRUPT -> {
+                    recordIncident(
+                        type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                        status = AlarmIncidentEvent.STATUS_FAILED,
+                        reasonCode = "QUICK_LEGACY_CLAIM_UNVERIFIABLE",
+                        source = "AlarmService",
+                        alarmId = startGen.alarmId,
+                        fireId = startGen.fireId,
+                        scheduledAt = startGen.scheduledAt
+                    )
+                    abortIncomingClaim()
+                    cleanupRejectedActiveStart(startId)
+                    return
+                }
+                com.sysadmindoc.alarmclock.directboot.QuickClaimOutputStatus.NONE_OR_PRE_OUTPUT -> Unit
+            }
+        }
+        val (nowWallMs, elapsedMs, bootCount) = resolveCanonicalClockAndBoot()
+        if (nowWallMs <= 0L || elapsedMs < 0L || bootCount <= 0L) {
+            recordIncident(
+                type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = "CANONICAL_CLOCK_OR_BOOT_INVALID",
+                source = "AlarmService",
+                alarmId = startGen.alarmId,
+                fireId = startGen.fireId,
+                scheduledAt = startGen.scheduledAt
+            )
+            abortIncomingClaim()
+            cleanupRejectedActiveStart(startId)
+            return
+        }
+
+        val settings = preferencesManager.getCurrentSettings()
+        val effectiveAutoSilence = if (alarm.isQuickAlarm) {
+            null
+        } else {
+            settings.autoSilenceMinutes
+        }
+
+        val authority = activeBridge.activeAuthorityIfEnabled()
+        val allActiveSessions = activeBridge.getActiveSessions()
+        val incomingOccurrenceKey = AlarmOccurrenceId.fromAlarm(alarm, startGen.scheduledAt).key
+        val isSnoozeRefireTarget: (AlarmSessionEntity) -> Boolean = { s ->
+            s.alarmId == alarm.id &&
+                s.sessionState == AlarmSessionState.SNOOZED.name &&
+                s.refireEpochMs == startGen.scheduledAt
+        }
+
+        if (incomingIssueToken == null) {
+            val cached = currentCanonicalSession
+            val mergedActiveSessions = buildList {
+                var replacedCached = false
+                for (s in allActiveSessions) {
+                    if (cached != null && cached.sessionId == s.sessionId) {
+                        add(cached)
+                        replacedCached = true
+                    } else {
+                        add(s)
+                    }
+                }
+                if (cached != null && !replacedCached && cached.sessionState != AlarmSessionState.COMPLETED.name) {
+                    add(cached)
+                }
+            }
+            val sameOccurrenceConflict = mergedActiveSessions.any {
+                it.alarmId == alarm.id &&
+                    it.occurrenceKey == incomingOccurrenceKey &&
+                    !isSnoozeRefireTarget(it)
+            }
+            if (!sameOccurrenceConflict) {
+                val sessionsToSupersede = mergedActiveSessions.filter { s ->
+                    s.alarmId == alarm.id &&
+                        !isSnoozeRefireTarget(s) &&
+                        s.occurrenceKey != incomingOccurrenceKey
+                }
+                for (target in sessionsToSupersede) {
+                    val superseded = supersedeCanonicalSessionBeforeStart(
+                        activeBridge = activeBridge,
+                        authority = authority,
+                        target = target,
+                        incomingAlarmId = alarm.id,
+                        nowWallMs = nowWallMs,
+                        elapsedMs = elapsedMs,
+                        bootCount = bootCount
+                    )
+                    if (!superseded) {
+                        recordIncident(
+                            type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                            status = AlarmIncidentEvent.STATUS_FAILED,
+                            reasonCode = "CANONICAL_SUPERSEDE_FAILED",
+                            source = "AlarmService",
+                            alarmId = startGen.alarmId,
+                            fireId = startGen.fireId,
+                            scheduledAt = startGen.scheduledAt
+                        )
+                        abortIncomingClaim()
+                        cleanupRejectedActiveStart(startId)
+                        return
+                    }
+                }
+            }
+        }
+
+        val priorGen = currentGeneration()
+        val priorSession = currentCanonicalSession
+        val isSnoozeRefire = allActiveSessions.any { isSnoozeRefireTarget(it) }
+        testOnBridgeBoundaryChecked?.invoke(
+            if (isSnoozeRefire) BridgeAction.SNOOZE_REFIRE else BridgeAction.ADMIT,
+            true
+        )
+        val bridgeOutcome = activeBridge.onStart(
+            BridgeStartRequest(
+                alarm = alarm,
+                settings = settings,
+                effectiveNormalAutoSilenceMinutes = effectiveAutoSilence,
+                fireId = startGen.fireId,
+                canonicalBaseTriggerMs = startGen.scheduledAt,
+                scheduledTargetEpochMs = startGen.scheduledAt,
+                nowWallClockMs = nowWallMs,
+                elapsedRealtimeMs = elapsedMs,
+                bootCount = bootCount,
+                incomingExpectedGeneration = incomingExpectedGeneration.takeIf { it > 0 },
+                incomingIssueToken = incomingIssueToken
+            )
+        )
+        if (bridgeOutcome is SessionBridgeOutcome.DuplicateOccurrenceExisting) {
+            recordIncident(
+                type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                status = AlarmIncidentEvent.STATUS_SKIPPED,
+                reasonCode = "DUPLICATE_OCCURRENCE_EXISTING",
+                source = "AlarmService",
+                alarmId = startGen.alarmId,
+                fireId = startGen.fireId,
+                scheduledAt = startGen.scheduledAt
+            )
+            abortIncomingClaim(LegacyTerminalOutcome.DUPLICATE_ABORTED)
+            cleanupRejectedActiveStart(startId)
+            return
+        }
+        if (bridgeOutcome !is SessionBridgeOutcome.CanonicalResult ||
+            bridgeOutcome.outcome !is SessionTransitionOutcome.Success
+        ) {
+            val rejectReason = when (bridgeOutcome) {
+                is SessionBridgeOutcome.FailClosedRejected -> bridgeOutcome.reason
+                is SessionBridgeOutcome.CanonicalResult -> when (val o = bridgeOutcome.outcome) {
+                    is SessionTransitionOutcome.StaleEventRejected -> o.reason
+                    is SessionTransitionOutcome.DeadlineExpired -> o.reason
+                    is SessionTransitionOutcome.InvalidStateTransition -> "${o.currentState}_${o.requestedEvent}"
+                    is SessionTransitionOutcome.ConflictRejected -> "CONFLICT"
+                    is SessionTransitionOutcome.TerminalImmutable -> "TERMINAL_IMMUTABLE"
+                    is SessionTransitionOutcome.DuplicateAdmissionRejected -> "DUPLICATE_ADMISSION"
+                    else -> null
+                }
+                else -> null
+            }
+            val reasonCode = if (!rejectReason.isNullOrBlank()) {
+                "CANONICAL_START_REJECTED_$rejectReason"
+            } else {
+                "CANONICAL_START_REJECTED"
+            }
+            recordIncident(
+                type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = reasonCode,
+                source = "AlarmService",
+                alarmId = startGen.alarmId,
+                fireId = startGen.fireId,
+                scheduledAt = startGen.scheduledAt
+            )
+            abortIncomingClaim()
+            cleanupRejectedActiveStart(startId)
+            return
+        }
+
+        val admittedSession = bridgeOutcome.outcome.session
+        val election = activeBridge.electForegroundOwnerForService(
+            nowWallClockMs = nowWallMs,
+            elapsedRealtimeMs = elapsedMs,
+            bootCount = bootCount,
+            serviceInstanceToken = serviceInstanceToken,
+            isServiceAlive = { !isServiceDestroyed.get() }
+        )
+        println("DEBUG_ALARM_SVC: election=$election")
+        if (isServiceDestroyed.get()) {
+            handleDestroyedServiceElectionResult(
+                activeBridge = activeBridge,
+                election = election,
+                nowWallClockMs = nowWallMs,
+                elapsedRealtimeMs = elapsedMs,
+                bootCount = bootCount,
+                fallbackAlarmId = startGen.alarmId,
+                fallbackFireId = startGen.fireId,
+                fallbackScheduledAt = startGen.scheduledAt
+            )
+            return
+        }
+        when (election) {
+            is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.BlockedByUnknownOrQuarantine -> {
+                recordIncident(
+                    type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                    status = AlarmIncidentEvent.STATUS_FAILED,
+                    reasonCode = "LIFO_ELECTION_BLOCKED_${election.reason}",
+                    source = "AlarmService",
+                    alarmId = startGen.alarmId,
+                    fireId = startGen.fireId,
+                    scheduledAt = startGen.scheduledAt
+                )
+                abortIncomingClaim()
+                if (priorGen != null) {
+                    autoSilenceJob?.cancel()
+                    autoSilenceJob = null
+                    absoluteTimeoutJob?.cancel()
+                    absoluteTimeoutJob = null
+                    backupSoundJob?.cancel()
+                    backupSoundJob = null
+                    flashlightJob?.cancel()
+                    flashlightJob = null
+                    volumeJob?.cancel()
+                    volumeJob = null
+                    stopAlarmPlayback(priorGen)
+                    currentCanonicalSession = null
+                    currentCanonicalOwnerLease = null
+                    publishCanonicalEnvelope()
+                    currentAlarmId = -1
+                    currentScheduledAt = 0L
+                    currentFireId = ""
+                    currentAlarmDbGeneration = 0
+                    isCurrentStartSnoozeRefire = false
+                    updateActiveAlarm(null, targetGen = priorGen)
+                }
+                cleanupRejectedActiveStart(startId)
+                return
+            }
+            is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.NoForegroundOwner,
+            is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.InactiveBridge -> {
+                recordIncident(
+                    type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                    status = AlarmIncidentEvent.STATUS_FAILED,
+                    reasonCode = "LIFO_ELECTION_NO_OWNER",
+                    source = "AlarmService",
+                    alarmId = startGen.alarmId,
+                    fireId = startGen.fireId,
+                    scheduledAt = startGen.scheduledAt
+                )
+                abortIncomingClaim()
+                cleanupRejectedActiveStart(startId)
+                return
+            }
+            is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.ForegroundOwner -> {
+                if (election.session.sessionId != admittedSession.sessionId || !election.isRingingEligible) {
+                    if (election.session.sessionId != admittedSession.sessionId) {
+                        recordIncidentAsync(
+                            type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                            status = AlarmIncidentEvent.STATUS_SUCCEEDED,
+                            reasonCode = "BACKGROUND_REFIRE_LOGICAL_ONLY",
+                            source = "AlarmService",
+                            alarmId = startGen.alarmId,
+                            fireId = startGen.fireId,
+                            scheduledAt = startGen.scheduledAt
+                        )
+                    }
+                    if (priorGen != null &&
+                        priorSession?.sessionId == election.session.sessionId &&
+                        election.isRingingEligible
+                    ) {
+                        if (isServiceDestroyed.get()) {
+                            releaseDestroyedServiceLeaseAndCompensate(
+                                activeBridge = activeBridge,
+                                expectedLease = election.ownerLease,
+                                nowWallClockMs = nowWallMs,
+                                elapsedRealtimeMs = elapsedMs,
+                                bootCount = bootCount,
+                                alarmId = election.session.alarmId,
+                                fireId = election.session.fireId,
+                                scheduledAt = election.session.canonicalBaseTriggerMs
+                            )
+                            return
+                        }
+                        currentCanonicalSession = election.session
+                        currentCanonicalOwnerLease = election.ownerLease
+                        publishCanonicalEnvelope()
+                        return
+                    }
+                    val applied = applyElectedForegroundOwnerLocked(
+                        activeBridge = activeBridge,
+                        electedSession = election.session,
+                        ownerLease = election.ownerLease,
+                        nowWallMs = nowWallMs
+                    )
+                    if (!applied && !isServiceDestroyed.get() && currentGeneration() == null) {
+                        abortIncomingClaim()
+                        cleanupRejectedActiveStart(startId)
+                    }
+                    return
+                }
+            }
+        }
+
+        val electedSession = election.session
+        val electedLease = election.ownerLease
+
+        testBeforeDeliverFiringEffectsHook?.invoke()
+
+        if (isServiceDestroyed.get()) {
+            releaseDestroyedServiceLeaseAndCompensate(
+                activeBridge = activeBridge,
+                expectedLease = electedLease,
+                nowWallClockMs = nowWallMs,
+                elapsedRealtimeMs = elapsedMs,
+                bootCount = bootCount,
+                alarmId = electedSession.alarmId,
+                fireId = electedSession.fireId,
+                scheduledAt = electedSession.canonicalBaseTriggerMs
+            )
+            return
+        }
+
+        val verified = activeBridge.verifyCanonicalForegroundOwnerStillCurrent(electedSession.sessionId, electedLease)
+        if (!verified) {
+            recordIncident(
+                type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = "EFFECT_ABORTED_OWNER_CHANGED_BEFORE_EFFECT",
+                source = "AlarmService",
+                alarmId = startGen.alarmId,
+                fireId = startGen.fireId,
+                scheduledAt = startGen.scheduledAt
+            )
+            abortIncomingClaim()
+            if (priorGen != null) {
+                autoSilenceJob?.cancel()
+                autoSilenceJob = null
+                absoluteTimeoutJob?.cancel()
+                absoluteTimeoutJob = null
+                backupSoundJob?.cancel()
+                backupSoundJob = null
+                flashlightJob?.cancel()
+                flashlightJob = null
+                volumeJob?.cancel()
+                volumeJob = null
+                stopAlarmPlayback(priorGen)
+                currentCanonicalSession = null
+                currentCanonicalOwnerLease = null
+                publishCanonicalEnvelope()
+                currentAlarmId = -1
+                currentScheduledAt = 0L
+                currentFireId = ""
+                currentAlarmDbGeneration = 0
+                isCurrentStartSnoozeRefire = false
+                lastForegroundFsiGen = null
+                updateActiveAlarm(null, targetGen = priorGen)
+            }
+            cleanupRejectedActiveStart(startId)
+            return
+        }
+
+        if (priorGen != null && !priorGen.matches(startGen)) {
+            val preemptedUnlockedNonce = currentUnlockedClaimNonce
+            if (!preemptedUnlockedNonce.isNullOrBlank() && !getGate().isEnabled) {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.completeAndRetireUnlockedTerminal(
+                        this@AlarmService,
+                        OutputOccurrenceKey(priorGen.alarmId, priorGen.scheduledAt, currentWakeConfirmRefireCount),
+                        preemptedUnlockedNonce,
+                        LegacyTerminalOutcome.CONSUMED_PREEMPTED
+                    )
+                }
+            }
+            autoSilenceJob?.cancel()
+            autoSilenceJob = null
+            absoluteTimeoutJob?.cancel()
+            absoluteTimeoutJob = null
+            backupSoundJob?.cancel()
+            backupSoundJob = null
+            flashlightJob?.cancel()
+            flashlightJob = null
+            volumeJob?.cancel()
+            volumeJob = null
+            stopAlarmPlayback(priorGen)
+        }
+
+        currentCanonicalSession = electedSession
+        currentCanonicalOwnerLease = electedLease
+        publishCanonicalEnvelope()
+        val priorSessionToCancel = priorSession ?: currentCanonicalSession
+        if (priorSessionToCancel != null) {
+            SnoozeCountdownReceiver.cancel(this, targetSessionId = priorSessionToCancel.sessionId, targetSessionVersion = priorSessionToCancel.sessionVersion)
+        } else {
+            SnoozeCountdownReceiver.cancel(this)
+        }
+        currentAlarmId = startGen.alarmId
+        currentScheduledAt = startGen.scheduledAt
+        currentFireId = startGen.fireId
+        currentAlarmDbGeneration = if (alarm.isQuickAlarm) 0 else alarm.generation
+        isCurrentStartSnoozeRefire = (bridgeOutcome.action == BridgeAction.SNOOZE_REFIRE)
+        alarmFiredAt = nowWallMs
+        currentSnoozeCount = electedSession.snoozeCount
+        currentWakeConfirmRefireCount = incomingWakeConfirmRefireCount
+        currentClaimNonce = incomingClaimNonce
+        currentUnlockedClaimNonce = incomingUnlockedClaimNonce
+        currentAlarmVolume = alarm.volume
+        clearUiSuppressionForNewStart(startGen)
+        recordIncidentAsync(
+            type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+            status = AlarmIncidentEvent.STATUS_RECEIVED,
+            reasonCode = "START_COMMAND_RECEIVED",
+            source = "AlarmService"
+        )
+        activateAlarmMediaSession("START_COMMAND")
+        startForegroundWithPlaceholder(startGen, alarmFiredAt)
+        updateActiveAlarm(
+            ActiveAlarmSnapshot(
+                alarmId = startGen.alarmId,
+                scheduledAt = startGen.scheduledAt,
+                fireId = startGen.fireId,
+                firedAt = alarmFiredAt,
+                state = "FIRING"
+            ),
+            targetGen = startGen
+        )
+        deliverFiringSideEffects(
+            alarm = alarm,
+            startGen = startGen,
+            settings = settings,
+            activeBridge = activeBridge,
+            expectedOwnerLease = electedLease
+        )
+    }
+
+    @VisibleForTesting
+    internal suspend fun recoverCanonicalForegroundState(): Boolean = activeServiceMutex.withLock {
+        val activeBridge = resolveActiveSessionBridge() ?: return@withLock false
+        val (nowWallMs, elapsedMs, bootCount) = resolveCanonicalClockAndBoot()
+        if (nowWallMs <= 0L || elapsedMs < 0L || bootCount <= 0L) {
+            return@withLock false
+        }
+        return@withLock promoteNextCanonicalForegroundOrStop(
+            activeBridge = activeBridge,
+            endedAlarmId = currentAlarmId,
+            resumePausedChallenge = true
+        )
+    }
+
+    private suspend fun promoteNextCanonicalForegroundOrStop(
+        activeBridge: AlarmSessionRuntimeBridge,
+        endedAlarmId: Long,
+        resumePausedChallenge: Boolean = false
+    ): Boolean {
+        if (isServiceDestroyed.get()) return false
+
+        testBeforeLifoPromotionHook?.invoke()
+
+        if (isServiceDestroyed.get()) return false
+
+        val (promoWallMs, promoElapsedMs, promoBootCount) = resolveCanonicalClockAndBoot()
+        val election = activeBridge.electForegroundOwnerForService(
+            nowWallClockMs = promoWallMs,
+            elapsedRealtimeMs = promoElapsedMs,
+            bootCount = promoBootCount,
+            resumePausedChallenge = resumePausedChallenge,
+            serviceInstanceToken = serviceInstanceToken,
+            isServiceAlive = { !isServiceDestroyed.get() }
+        )
+        if (isServiceDestroyed.get()) {
+            handleDestroyedServiceElectionResult(
+                activeBridge = activeBridge,
+                election = election,
+                nowWallClockMs = promoWallMs,
+                elapsedRealtimeMs = promoElapsedMs,
+                bootCount = promoBootCount,
+                fallbackAlarmId = endedAlarmId
+            )
+            return false
+        }
+        return when (election) {
+            is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.ForegroundOwner -> {
+                val applied = applyElectedForegroundOwnerLocked(
+                    activeBridge = activeBridge,
+                    electedSession = election.session,
+                    ownerLease = election.ownerLease,
+                    nowWallMs = promoWallMs
+                )
+                if (!applied) {
+                    if (isServiceDestroyed.get()) return false
+                    if (isForeground.compareAndSet(true, false)) {
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                    }
+                    testOnStopSelfCalled?.invoke()
+                    stopSelf()
+                }
+                applied
+            }
+            is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.BlockedByUnknownOrQuarantine -> {
+                if (election.reason.contains("UNRESOLVED_COMPENSATION_")) {
+                    val blockingSession = election.blockingSessionId?.let { activeBridge.getSessionById(it) }
+                    val detail = election.reason.substringAfter("UNRESOLVED_COMPENSATION_")
+                    recordIncidentAsync(
+                        type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                        status = AlarmIncidentEvent.STATUS_FAILED,
+                        reasonCode = "DESTROY_COMP_UNRESOLVED_$detail",
+                        source = "AlarmService",
+                        alarmId = blockingSession?.alarmId ?: endedAlarmId,
+                        fireId = blockingSession?.fireId ?: "",
+                        scheduledAt = blockingSession?.canonicalBaseTriggerMs ?: 0L
+                    )
+                } else {
+                    recordIncident(
+                        type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                        status = AlarmIncidentEvent.STATUS_FAILED,
+                        reasonCode = "LIFO_PROMOTION_BLOCKED_UNKNOWN_OR_QUARANTINE",
+                        source = "AlarmService",
+                        alarmId = endedAlarmId
+                    )
+                }
+                currentCanonicalSession = null
+                currentCanonicalOwnerLease = null
+                publishCanonicalEnvelope()
+                currentAlarmId = -1
+                currentScheduledAt = 0L
+                currentFireId = ""
+                currentAlarmDbGeneration = 0
+                isCurrentStartSnoozeRefire = false
+                lastForegroundFsiGen = null
+                updateActiveAlarm(null)
+                stopAlarmPlayback(null)
+                if (isForeground.compareAndSet(true, false)) {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                }
+                testOnStopSelfCalled?.invoke()
+                stopSelf()
+                false
+            }
+            is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.NoForegroundOwner,
+            is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.InactiveBridge -> {
+                if (isForeground.compareAndSet(true, false)) {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                }
+                testOnStopSelfCalled?.invoke()
+                stopSelf()
+                false
+            }
+        }
+    }
+
+    private suspend fun handleDestroyedServiceElectionResult(
+        activeBridge: AlarmSessionRuntimeBridge,
+        election: com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult,
+        nowWallClockMs: Long,
+        elapsedRealtimeMs: Long,
+        bootCount: Long,
+        fallbackAlarmId: Long,
+        fallbackFireId: String = "",
+        fallbackScheduledAt: Long = 0L
+    ) {
+        when (election) {
+            is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.ForegroundOwner -> {
+                releaseDestroyedServiceLeaseAndCompensate(
+                    activeBridge = activeBridge,
+                    expectedLease = election.ownerLease,
+                    nowWallClockMs = nowWallClockMs,
+                    elapsedRealtimeMs = elapsedRealtimeMs,
+                    bootCount = bootCount,
+                    alarmId = election.session.alarmId,
+                    fireId = election.session.fireId,
+                    scheduledAt = election.session.canonicalBaseTriggerMs
+                )
+            }
+            is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.BlockedByUnknownOrQuarantine -> {
+                if (election.reason.contains("UNRESOLVED_COMPENSATION_")) {
+                    withContext(NonCancellable) {
+                        val blockingSession = election.blockingSessionId?.let { activeBridge.getSessionById(it) }
+                        val detail = election.reason.substringAfter("UNRESOLVED_COMPENSATION_")
+                        recordIncidentAsync(
+                            type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                            status = AlarmIncidentEvent.STATUS_FAILED,
+                            reasonCode = "DESTROY_COMP_UNRESOLVED_$detail",
+                            source = "AlarmService",
+                            alarmId = blockingSession?.alarmId ?: fallbackAlarmId,
+                            fireId = blockingSession?.fireId ?: fallbackFireId,
+                            scheduledAt = blockingSession?.canonicalBaseTriggerMs ?: fallbackScheduledAt
+                        )
+                    }
+                }
+            }
+            else -> Unit
+        }
+    }
+
+    private suspend fun releaseDestroyedServiceLeaseAndCompensate(
+        activeBridge: AlarmSessionRuntimeBridge,
+        expectedLease: com.sysadmindoc.alarmclock.domain.session.ForegroundOwnerLease,
+        nowWallClockMs: Long,
+        elapsedRealtimeMs: Long,
+        bootCount: Long,
+        alarmId: Long,
+        fireId: String,
+        scheduledAt: Long
+    ) = withContext(NonCancellable) {
+        val outcome = activeBridge.releaseOwnerLeaseAndPauseUnstartedForegroundOnDestroy(
+            expectedLease = expectedLease,
+            serviceInstanceToken = serviceInstanceToken,
+            nowWallClockMs = nowWallClockMs,
+            elapsedRealtimeMs = elapsedRealtimeMs,
+            bootCount = bootCount
+        )
+        if (outcome is com.sysadmindoc.alarmclock.domain.session.AlarmSessionRuntimeBridge.DestroyCompensationOutcome.UnresolvedRunningSegment) {
+            recordIncidentAsync(
+                type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = "DESTROY_COMP_UNRESOLVED_${outcome.reason}",
+                source = "AlarmService",
+                alarmId = alarmId,
+                fireId = fireId,
+                scheduledAt = scheduledAt
+            )
+        }
+    }
+
+    private suspend fun applyElectedForegroundOwnerLocked(
+        activeBridge: AlarmSessionRuntimeBridge,
+        electedSession: AlarmSessionEntity,
+        ownerLease: com.sysadmindoc.alarmclock.domain.session.ForegroundOwnerLease,
+        nowWallMs: Long
+    ): Boolean {
+        if (isServiceDestroyed.get()) {
+            val (destroyWallMs, destroyElapsedMs, destroyBootCount) = resolveCanonicalClockAndBoot()
+            releaseDestroyedServiceLeaseAndCompensate(
+                activeBridge = activeBridge,
+                expectedLease = ownerLease,
+                nowWallClockMs = if (destroyWallMs > 0L) destroyWallMs else nowWallMs,
+                elapsedRealtimeMs = destroyElapsedMs,
+                bootCount = destroyBootCount,
+                alarmId = electedSession.alarmId,
+                fireId = electedSession.fireId,
+                scheduledAt = electedSession.canonicalBaseTriggerMs
+            )
+            return false
+        }
+        val priorGen = currentGeneration()
+        if (electedSession.sessionState != AlarmSessionState.FIRING.name) {
+            if (isServiceDestroyed.get()) return false
+            if (priorGen != null) {
+                autoSilenceJob?.cancel()
+                autoSilenceJob = null
+                absoluteTimeoutJob?.cancel()
+                absoluteTimeoutJob = null
+                backupSoundJob?.cancel()
+                backupSoundJob = null
+                flashlightJob?.cancel()
+                flashlightJob = null
+                volumeJob?.cancel()
+                volumeJob = null
+                stopAlarmPlayback(priorGen)
+                updateActiveAlarm(null, targetGen = priorGen)
+            }
+            currentCanonicalSession = null
+            currentCanonicalOwnerLease = null
+            publishCanonicalEnvelope()
+            currentAlarmId = -1
+            currentScheduledAt = 0L
+            currentFireId = ""
+            currentAlarmDbGeneration = 0
+            isCurrentStartSnoozeRefire = false
+            lastForegroundFsiGen = null
+            return false
+        }
+        val alarm = repository.getById(electedSession.alarmId)?.sanitized()
+        if (isServiceDestroyed.get()) {
+            val (destroyWallMs, destroyElapsedMs, destroyBootCount) = resolveCanonicalClockAndBoot()
+            releaseDestroyedServiceLeaseAndCompensate(
+                activeBridge = activeBridge,
+                expectedLease = ownerLease,
+                nowWallClockMs = if (destroyWallMs > 0L) destroyWallMs else nowWallMs,
+                elapsedRealtimeMs = destroyElapsedMs,
+                bootCount = destroyBootCount,
+                alarmId = electedSession.alarmId,
+                fireId = electedSession.fireId,
+                scheduledAt = electedSession.canonicalBaseTriggerMs
+            )
+            return false
+        }
+        if (alarm == null) {
+            recordIncident(
+                type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = "PROMOTED_ALARM_ROW_MISSING",
+                source = "AlarmService",
+                alarmId = electedSession.alarmId,
+                fireId = electedSession.fireId,
+                scheduledAt = electedSession.canonicalBaseTriggerMs
+            )
+            return false
+        }
+        val settings = preferencesManager.getCurrentSettings()
+        if (isServiceDestroyed.get()) {
+            val (destroyWallMs, destroyElapsedMs, destroyBootCount) = resolveCanonicalClockAndBoot()
+            releaseDestroyedServiceLeaseAndCompensate(
+                activeBridge = activeBridge,
+                expectedLease = ownerLease,
+                nowWallClockMs = if (destroyWallMs > 0L) destroyWallMs else nowWallMs,
+                elapsedRealtimeMs = destroyElapsedMs,
+                bootCount = destroyBootCount,
+                alarmId = electedSession.alarmId,
+                fireId = electedSession.fireId,
+                scheduledAt = electedSession.canonicalBaseTriggerMs
+            )
+            return false
+        }
+        val promotedGen = AlarmGeneration(
+            electedSession.alarmId,
+            electedSession.canonicalBaseTriggerMs,
+            electedSession.fireId
+        )
+        if (!activeBridge.verifyCanonicalForegroundOwnerStillCurrent(electedSession.sessionId, ownerLease)) {
+            recordIncident(
+                type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = "EFFECT_ABORTED_OWNER_CHANGED_BEFORE_EFFECT",
+                source = "AlarmService",
+                alarmId = promotedGen.alarmId,
+                fireId = promotedGen.fireId,
+                scheduledAt = promotedGen.scheduledAt
+            )
+            return false
+        }
+        if (isServiceDestroyed.get()) {
+            val (destroyWallMs, destroyElapsedMs, destroyBootCount) = resolveCanonicalClockAndBoot()
+            releaseDestroyedServiceLeaseAndCompensate(
+                activeBridge = activeBridge,
+                expectedLease = ownerLease,
+                nowWallClockMs = if (destroyWallMs > 0L) destroyWallMs else nowWallMs,
+                elapsedRealtimeMs = destroyElapsedMs,
+                bootCount = destroyBootCount,
+                alarmId = electedSession.alarmId,
+                fireId = electedSession.fireId,
+                scheduledAt = electedSession.canonicalBaseTriggerMs
+            )
+            return false
+        }
+        if (priorGen != null && !priorGen.matches(promotedGen)) {
+            autoSilenceJob?.cancel()
+            autoSilenceJob = null
+            absoluteTimeoutJob?.cancel()
+            absoluteTimeoutJob = null
+            backupSoundJob?.cancel()
+            backupSoundJob = null
+            flashlightJob?.cancel()
+            flashlightJob = null
+            volumeJob?.cancel()
+            volumeJob = null
+            stopAlarmPlayback(priorGen)
+        }
+        if (currentCanonicalOwnerLease == ownerLease &&
+            priorGen != null &&
+            priorGen.matches(promotedGen) &&
+            activeAlarm.get()?.let { it.matches(promotedGen) && it.state == "FIRING" } == true
+        ) {
+            currentCanonicalSession = electedSession
+            publishCanonicalEnvelope()
+            return true
+        }
+
+        val priorCanonical = currentCanonicalSession
+        currentCanonicalSession = electedSession
+        currentCanonicalOwnerLease = ownerLease
+        publishCanonicalEnvelope()
+        if (priorCanonical != null) {
+            SnoozeCountdownReceiver.cancel(this, targetSessionId = priorCanonical.sessionId, targetSessionVersion = priorCanonical.sessionVersion)
+        } else {
+            SnoozeCountdownReceiver.cancel(this)
+        }
+        currentAlarmId = promotedGen.alarmId
+        currentScheduledAt = promotedGen.scheduledAt
+        currentFireId = promotedGen.fireId
+        currentAlarmDbGeneration = if (alarm.isQuickAlarm) 0 else alarm.generation
+        isCurrentStartSnoozeRefire = electedSession.snoozeCount > 0
+        alarmFiredAt = nowWallMs
+        currentSnoozeCount = electedSession.snoozeCount
+        currentWakeConfirmRefireCount = 0
+        currentClaimNonce = null
+        currentUnlockedClaimNonce = null
+        currentAlarmVolume = alarm.volume
+        clearUiSuppressionForNewStart(promotedGen)
+
+        activateAlarmMediaSession("LIFO_PROMOTE")
+        startForegroundWithPlaceholder(promotedGen, alarmFiredAt)
+        updateActiveAlarm(
+            ActiveAlarmSnapshot(
+                alarmId = promotedGen.alarmId,
+                scheduledAt = promotedGen.scheduledAt,
+                fireId = promotedGen.fireId,
+                firedAt = alarmFiredAt,
+                state = "FIRING"
+            ),
+            targetGen = promotedGen
+        )
+        deliverFiringSideEffects(
+            alarm = alarm,
+            startGen = promotedGen,
+            settings = settings,
+            activeBridge = activeBridge,
+            expectedOwnerLease = ownerLease
+        )
+        return true
+    }
+
+    private suspend fun handleActiveBridgeSnoozeCommand(
+        activeBridge: AlarmSessionRuntimeBridge,
+        startId: Int,
+        incomingGen: AlarmGeneration,
+        intentFiredAt: Long,
+        customMinutes: Int?,
+        snoozeAtMillis: Long?,
+        incomingEnvelope: AlarmFireDismissContract.CanonicalEnvelope? = null,
+        actionRequestId: String = "",
+        submittedVersion: Long = 0L
+    ) {
+        if (incomingEnvelope != null && !incomingEnvelope.hasOperationalLease) {
+            Log.w(TAG, "Rejecting invalid/partial active ACTION_SNOOZE envelope for $incomingGen")
+            recordIncidentAsync(
+                type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = "STALE_SNOOZE_CANONICAL_ENVELOPE",
+                source = "AlarmService",
+                alarmId = incomingGen.alarmId,
+                fireId = incomingGen.fireId,
+                scheduledAt = incomingGen.scheduledAt
+            )
+            canonicalUiActionEvents.tryEmit(
+                CanonicalUiActionEvent.Rejected(
+                    incomingGen.alarmId,
+                    incomingEnvelope.sessionId,
+                    "STALE_SNOOZE_CANONICAL_ENVELOPE",
+                    actionRequestId,
+                    submittedVersion,
+                    action = ACTION_SNOOZE
+                )
+            )
+            stopSelfIfIdle(startId)
+            return
+        }
+        val currentGen = currentGeneration()
+        val cachedSession = currentCanonicalSession
+        if (incomingEnvelope != null && cachedSession != null && !incomingEnvelope.matches(cachedSession)) {
+            Log.w(TAG, "Rejecting stale active ACTION_SNOOZE envelope for $incomingGen")
+            recordIncidentAsync(
+                type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = "STALE_SNOOZE_CANONICAL_ENVELOPE",
+                source = "AlarmService",
+                alarmId = incomingGen.alarmId,
+                fireId = incomingGen.fireId,
+                scheduledAt = incomingGen.scheduledAt
+            )
+            canonicalUiActionEvents.tryEmit(
+                CanonicalUiActionEvent.Rejected(
+                    incomingGen.alarmId,
+                    incomingEnvelope.sessionId,
+                    "STALE_SNOOZE_CANONICAL_ENVELOPE",
+                    actionRequestId,
+                    submittedVersion,
+                    action = ACTION_SNOOZE
+                )
+            )
+            return
+        }
+        val envelopeMatchesCurrentCanonical = incomingEnvelope != null &&
+            cachedSession != null &&
+            incomingEnvelope.matches(cachedSession) &&
+            incomingGen.alarmId == cachedSession.alarmId
+        if (currentGen != null && !currentGen.matches(incomingGen) && !envelopeMatchesCurrentCanonical) {
+            Log.w(TAG, "Rejecting stale active ACTION_SNOOZE for $incomingGen")
+            recordIncidentAsync(
+                type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = "STALE_SNOOZE_GENERATION_MISMATCH",
+                source = "AlarmService",
+                alarmId = incomingGen.alarmId,
+                fireId = incomingGen.fireId,
+                scheduledAt = incomingGen.scheduledAt
+            )
+            canonicalUiActionEvents.tryEmit(
+                CanonicalUiActionEvent.Rejected(
+                    incomingGen.alarmId,
+                    incomingEnvelope?.sessionId,
+                    "STALE_SNOOZE_GENERATION_MISMATCH",
+                    actionRequestId,
+                    submittedVersion,
+                    action = ACTION_SNOOZE
+                )
+            )
+            return
+        }
+
+        val targetSession = resolveCanonicalTargetSession(
+            activeBridge = activeBridge,
+            incomingGen = incomingGen,
+            incomingEnvelope = incomingEnvelope
+        )
+        if (targetSession == null) {
+            val isSnoozed = activeBridge.getActiveSessionsForAlarm(incomingGen.alarmId).any {
+                it.alarmId == incomingGen.alarmId &&
+                    it.sessionState == AlarmSessionState.SNOOZED.name &&
+                    (it.fireId == incomingGen.fireId ||
+                        it.canonicalBaseTriggerMs == incomingGen.scheduledAt ||
+                        (incomingEnvelope != null && incomingEnvelope.sessionId == it.sessionId))
+            } || isUiSuppressedAsSnoozed(incomingGen)
+            if (isSnoozed) {
+                markActionUiClosing(incomingGen, "SNOOZED")
+                recordIncidentAsync(
+                    type = AlarmIncidentEvent.TYPE_USER_ACTION,
+                    status = AlarmIncidentEvent.STATUS_SKIPPED,
+                    reasonCode = "SNOOZE_REJECTED_ALREADY_SNOOZED",
+                    source = "AlarmService",
+                    alarmId = incomingGen.alarmId,
+                    fireId = incomingGen.fireId,
+                    scheduledAt = incomingGen.scheduledAt
+                )
+                canonicalUiActionEvents.tryEmit(
+                    CanonicalUiActionEvent.Rejected(
+                        incomingGen.alarmId,
+                        incomingEnvelope?.sessionId,
+                        "SNOOZE_REJECTED_ALREADY_SNOOZED",
+                        actionRequestId,
+                        submittedVersion
+                    )
+                )
+                stopSelfIfIdle(startId)
+                return
+            }
+            recordIncidentAsync(
+                type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = "RESTART_SNOOZE_REJECTED_NO_ACTIVE_EVIDENCE",
+                source = "AlarmService",
+                alarmId = incomingGen.alarmId,
+                fireId = incomingGen.fireId,
+                scheduledAt = incomingGen.scheduledAt
+            )
+            canonicalUiActionEvents.tryEmit(
+                CanonicalUiActionEvent.Rejected(
+                    incomingGen.alarmId,
+                    incomingEnvelope?.sessionId,
+                    "RESTART_SNOOZE_REJECTED_NO_ACTIVE_EVIDENCE",
+                    actionRequestId,
+                    submittedVersion,
+                    action = ACTION_SNOOZE
+                )
+            )
+            stopSelfIfIdle(startId)
+            return
+        }
+        if (incomingEnvelope != null && !incomingEnvelope.matches(targetSession)) {
+            recordIncidentAsync(
+                type = AlarmIncidentEvent.TYPE_USER_ACTION,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = "STALE_SNOOZE_CANONICAL_ENVELOPE",
+                source = "AlarmService",
+                alarmId = incomingGen.alarmId,
+                fireId = incomingGen.fireId,
+                scheduledAt = incomingGen.scheduledAt
+            )
+            canonicalUiActionEvents.tryEmit(
+                CanonicalUiActionEvent.Rejected(
+                    incomingGen.alarmId,
+                    incomingEnvelope.sessionId,
+                    "STALE_SNOOZE_CANONICAL_ENVELOPE",
+                    actionRequestId,
+                    submittedVersion,
+                    action = ACTION_SNOOZE
+                )
+            )
+            stopSelfIfIdle(startId)
+            return
+        }
+
+        val alarm = repository.getById(incomingGen.alarmId)?.sanitized()
+        if (alarm == null) {
+            recordIncidentAsync(
+                type = AlarmIncidentEvent.TYPE_USER_ACTION,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = "SNOOZE_ALARM_ROW_MISSING",
+                source = "AlarmService",
+                alarmId = incomingGen.alarmId,
+                fireId = incomingGen.fireId,
+                scheduledAt = incomingGen.scheduledAt
+            )
+            canonicalUiActionEvents.tryEmit(
+                CanonicalUiActionEvent.Rejected(
+                    incomingGen.alarmId,
+                    incomingEnvelope?.sessionId ?: targetSession.sessionId,
+                    "SNOOZE_ALARM_ROW_MISSING",
+                    actionRequestId,
+                    submittedVersion,
+                    action = ACTION_SNOOZE
+                )
+            )
+            stopSelfIfIdle(startId)
+            return
+        }
+
+        val (nowWallMs, elapsedMs, bootCount) = resolveCanonicalClockAndBoot()
+        if (nowWallMs <= 0L || elapsedMs < 0L || bootCount <= 0L) {
+            recordIncidentAsync(
+                type = AlarmIncidentEvent.TYPE_USER_ACTION,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = "CANONICAL_CLOCK_OR_BOOT_INVALID",
+                source = "AlarmService",
+                alarmId = alarm.id,
+                fireId = incomingGen.fireId,
+                scheduledAt = incomingGen.scheduledAt
+            )
+            canonicalUiActionEvents.tryEmit(
+                CanonicalUiActionEvent.Rejected(
+                    alarm.id,
+                    incomingEnvelope?.sessionId ?: targetSession.sessionId,
+                    "CANONICAL_CLOCK_OR_BOOT_INVALID",
+                    actionRequestId,
+                    submittedVersion,
+                    action = ACTION_SNOOZE
+                )
+            )
+            return
+        }
+
+        val candidateLease = currentCanonicalOwnerLease ?: activeBridge.currentOwnerLeaseOrNull()
+        if (incomingEnvelope != null) {
+            val observedWatermark = activeBridge.observedSequenceWatermark()
+            if (candidateLease == null || !incomingEnvelope.matchesOwnerAuthorization(candidateLease, observedWatermark)) {
+                recordIncidentAsync(
+                    type = AlarmIncidentEvent.TYPE_USER_ACTION,
+                    status = AlarmIncidentEvent.STATUS_FAILED,
+                    reasonCode = "STALE_SNOOZE_CANONICAL_ENVELOPE",
+                    source = "AlarmService",
+                    alarmId = alarm.id,
+                    fireId = incomingGen.fireId,
+                    scheduledAt = incomingGen.scheduledAt
+                )
+                canonicalUiActionEvents.tryEmit(
+                    CanonicalUiActionEvent.Rejected(
+                        alarm.id,
+                        incomingEnvelope.sessionId,
+                        "STALE_SNOOZE_CANONICAL_ENVELOPE",
+                        actionRequestId,
+                        submittedVersion,
+                        action = ACTION_SNOOZE
+                    )
+                )
+                if (currentGeneration() == null) {
+                    stopSelfIfIdle(startId)
+                }
+                return
+            }
+            if (currentCanonicalOwnerLease == null) {
+                currentCanonicalOwnerLease = candidateLease
+            }
+        }
+
+        val canonicalSnoozeRefused = alarm.isQuickAlarm ||
+            alarm.maxSnoozeCount < 0 ||
+            (SnoozeCapPolicy.isCapped(alarm) && targetSession.snoozeCount >= alarm.maxSnoozeCount)
+        if (canonicalSnoozeRefused) {
+            recordIncident(
+                type = AlarmIncidentEvent.TYPE_USER_ACTION,
+                status = AlarmIncidentEvent.STATUS_SKIPPED,
+                reasonCode = "SNOOZE_CAP_REACHED",
+                source = "AlarmService",
+                alarmId = alarm.id,
+                fireId = incomingGen.fireId,
+                scheduledAt = incomingGen.scheduledAt
+            )
+            canonicalUiActionEvents.tryEmit(
+                CanonicalUiActionEvent.Rejected(
+                    alarm.id,
+                    incomingEnvelope?.sessionId ?: targetSession.sessionId,
+                    "SNOOZE_CAP_REACHED",
+                    actionRequestId,
+                    submittedVersion,
+                    action = ACTION_SNOOZE
+                )
+            )
+            if (currentGeneration()?.matches(incomingGen) == true) {
+                refreshFiringNotification(alarm)
+            }
+            return
+        }
+
+        val effectiveFiredAt = if (intentFiredAt > 0L) {
+            intentFiredAt
+        } else {
+            targetSession.createdAtEpochMs
+        }
+
+        android.util.Log.i("ACX_S0_DIAG", "S0_SNOOZE_PRE_ELECTION: cachedOwnerEpoch=${currentCanonicalOwnerLease?.ownerEpoch} cachedSessionId=${currentCanonicalOwnerLease?.sessionId} cachedVersion=${currentCanonicalOwnerLease?.sessionVersion} targetSessionId=${targetSession.sessionId} targetVersion=${targetSession.sessionVersion}")
+
+        val preElection = activeBridge.electForegroundOwnerForService(
+            nowWallClockMs = nowWallMs,
+            elapsedRealtimeMs = elapsedMs,
+            bootCount = bootCount,
+            serviceInstanceToken = serviceInstanceToken,
+            isServiceAlive = { !isServiceDestroyed.get() }
+        )
+        if (isServiceDestroyed.get()) {
+            handleDestroyedServiceElectionResult(
+                activeBridge = activeBridge,
+                election = preElection,
+                nowWallClockMs = nowWallMs,
+                elapsedRealtimeMs = elapsedMs,
+                bootCount = bootCount,
+                fallbackAlarmId = targetSession.alarmId,
+                fallbackFireId = targetSession.fireId,
+                fallbackScheduledAt = targetSession.canonicalBaseTriggerMs
+            )
+            return
+        }
+
+        val electionTypeName = preElection::class.java.simpleName
+        if (preElection is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.ForegroundOwner) {
+            android.util.Log.i("ACX_S0_DIAG", "S0_SNOOZE_ELECTION_RESULT: result=$electionTypeName electedSessionId=${preElection.session.sessionId} electedVersion=${preElection.session.sessionVersion} electedOwnerEpoch=${preElection.ownerLease.ownerEpoch} isRingingEligible=${preElection.isRingingEligible}")
+        } else {
+            android.util.Log.i("ACX_S0_DIAG", "S0_SNOOZE_ELECTION_RESULT: result=$electionTypeName")
+        }
+
+        if (preElection !is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.ForegroundOwner) {
+            android.util.Log.i("ACX_S0_DIAG", "EXACT_REJECTION: R1_NOT_FOREGROUND_OWNER (result=$electionTypeName)")
+        } else if (preElection.session.sessionId != targetSession.sessionId) {
+            android.util.Log.i("ACX_S0_DIAG", "EXACT_REJECTION: R2_TARGET_SESSION_MISMATCH (target=${targetSession.sessionId}, elected=${preElection.session.sessionId})")
+        } else if (!preElection.isRingingEligible) {
+            android.util.Log.i("ACX_S0_DIAG", "EXACT_REJECTION: R3_NOT_RINGING_ELIGIBLE (sessionState=${preElection.session.sessionState})")
+        }
+
+        if (preElection !is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.ForegroundOwner ||
+            preElection.session.sessionId != targetSession.sessionId ||
+            !preElection.isRingingEligible
+        ) {
+            recordIncident(
+                type = AlarmIncidentEvent.TYPE_USER_ACTION,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = "SNOOZE_CANONICAL_CAS_FAILED",
+                source = "AlarmService",
+                alarmId = alarm.id,
+                fireId = incomingGen.fireId,
+                scheduledAt = incomingGen.scheduledAt
+            )
+            canonicalUiActionEvents.tryEmit(
+                CanonicalUiActionEvent.Rejected(
+                    alarm.id,
+                    incomingEnvelope?.sessionId ?: targetSession.sessionId,
+                    "SNOOZE_CANONICAL_CAS_FAILED",
+                    actionRequestId,
+                    submittedVersion,
+                    action = ACTION_SNOOZE
+                )
+            )
+            if (currentGeneration() == null) {
+                stopSelfIfIdle(startId)
+            }
+            return
+        }
+        val existingLease = currentCanonicalOwnerLease
+        if (existingLease != null && existingLease != preElection.ownerLease) {
+            android.util.Log.i("ACX_S0_DIAG", "EXACT_REJECTION: R4_EXISTING_LEASE_MISMATCH (existingEpoch=${existingLease.ownerEpoch}, electedEpoch=${preElection.ownerLease.ownerEpoch}, existingSession=${existingLease.sessionId}, electedSession=${preElection.ownerLease.sessionId}, existingVer=${existingLease.sessionVersion}, electedVer=${preElection.ownerLease.sessionVersion}, existingWatermark=${existingLease.observedSequenceWatermark}, electedWatermark=${preElection.ownerLease.observedSequenceWatermark})")
+            recordIncident(
+                type = AlarmIncidentEvent.TYPE_USER_ACTION,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = "SNOOZE_CANONICAL_CAS_FAILED",
+                source = "AlarmService",
+                alarmId = alarm.id,
+                fireId = incomingGen.fireId,
+                scheduledAt = incomingGen.scheduledAt
+            )
+            canonicalUiActionEvents.tryEmit(
+                CanonicalUiActionEvent.Rejected(
+                    alarm.id,
+                    incomingEnvelope?.sessionId ?: targetSession.sessionId,
+                    "SNOOZE_CANONICAL_CAS_FAILED",
+                    actionRequestId,
+                    submittedVersion,
+                    action = ACTION_SNOOZE
+                )
+            )
+            return
+        }
+        if (existingLease == null) {
+            currentCanonicalOwnerLease = preElection.ownerLease
+        }
+        if (incomingEnvelope != null) {
+            val observedWatermark = activeBridge.observedSequenceWatermark()
+            if (!incomingEnvelope.matchesOwnerAuthorization(currentCanonicalOwnerLease, observedWatermark)) {
+                recordIncidentAsync(
+                    type = AlarmIncidentEvent.TYPE_USER_ACTION,
+                    status = AlarmIncidentEvent.STATUS_FAILED,
+                    reasonCode = "STALE_SNOOZE_CANONICAL_ENVELOPE",
+                    source = "AlarmService",
+                    alarmId = alarm.id,
+                    fireId = incomingGen.fireId,
+                    scheduledAt = incomingGen.scheduledAt
+                )
+                canonicalUiActionEvents.tryEmit(
+                    CanonicalUiActionEvent.Rejected(
+                        alarm.id,
+                        incomingEnvelope.sessionId,
+                        "STALE_SNOOZE_CANONICAL_ENVELOPE",
+                        actionRequestId,
+                        submittedVersion,
+                        action = ACTION_SNOOZE
+                    )
+                )
+                return
+            }
+        }
+
+        val exactCap = alarmScheduler.canScheduleExactAlarms()
+        android.util.Log.i("ACX_S0_DIAG", "D1_EXACT_CAPABILITY: available=$exactCap")
+        if (!exactCap) {
+            android.util.Log.i("ACX_S0_DIAG", "EXACT_REJECTION: EXACT_ALARM_CAPABILITY_UNAVAILABLE")
+            recordIncidentAsync(
+                type = AlarmIncidentEvent.TYPE_USER_ACTION,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = "SNOOZE_REGISTRATION_FAILED",
+                source = "AlarmService",
+                alarmId = alarm.id,
+                fireId = incomingGen.fireId,
+                scheduledAt = incomingGen.scheduledAt
+            )
+            canonicalUiActionEvents.tryEmit(
+                CanonicalUiActionEvent.Rejected(
+                    alarm.id,
+                    incomingEnvelope?.sessionId ?: targetSession.sessionId,
+                    "SNOOZE_REGISTRATION_FAILED",
+                    actionRequestId,
+                    submittedVersion,
+                    action = ACTION_SNOOZE
+                )
+            )
+            if (currentGeneration()?.matches(incomingGen) == true) {
+                refreshFiringNotification(alarm)
+            }
+            return
+        }
+
+        val authority = activeBridge.activeAuthorityIfEnabled()
+        android.util.Log.i("ACX_S0_DIAG", "D2_ACTIVE_AUTHORITY: available=${authority != null}")
+        if (authority == null) return
+
+        val baseSnoozeMinutes = if (alarm.snoozeDurationMinutes > 0) {
+            alarm.snoozeDurationMinutes
+        } else {
+            preferencesManager.getCurrentSettings().defaultSnoozeDuration
+        }.coerceAtLeast(1)
+        val effectiveSnooze = if (alarm.progressiveSnooze && customMinutes == null && snoozeAtMillis == null) {
+            com.sysadmindoc.alarmclock.domain.session.PureSessionTransitionEvaluator
+                .calculateCanonicalSnoozeDurationMinutes(
+                    baseDurationMinutes = baseSnoozeMinutes,
+                    priorSnoozeCount = targetSession.snoozeCount,
+                    progressiveEnabled = true
+                )
+        } else {
+            customMinutes
+        }
+        val snoozeStartedAt = nowWallMs
+        val defaultSnoozeEndAt = snoozeStartedAt +
+            (effectiveSnooze ?: baseSnoozeMinutes).coerceAtLeast(1) * 60_000L
+        val snoozeEndAt = (snoozeAtMillis?.takeIf { it > snoozeStartedAt } ?: defaultSnoozeEndAt)
+            .coerceAtLeast(snoozeStartedAt + 1_000L)
+        val snoozeIssueToken = java.util.UUID.randomUUID().toString()
+
+        android.util.Log.i("ACX_S0_DIAG", "D3_OS_ARM_ATTEMPT: alarmId=${alarm.id} snoozeEndAt=$snoozeEndAt")
+
+        val armOutcome = try {
+            alarmScheduler.scheduleCanonicalSnoozeTokenized(
+                bridgeAuthority = authority,
+                request = CanonicalSnoozeScheduleRequest(
+                    sessionId = targetSession.sessionId,
+                    sessionAdmissionKey = targetSession.admissionKey,
+                    alarmId = alarm.id,
+                    snoozeAtMillis = snoozeEndAt,
+                    snoozeIssueToken = snoozeIssueToken,
+                    originalFireId = targetSession.fireId,
+                    originalScheduledAt = targetSession.canonicalBaseTriggerMs,
+                    expectedAlarmGeneration = targetSession.generation,
+                    expectedSessionRevision = targetSession.revision,
+                    nowMs = nowWallMs
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            CanonicalSnoozeArmOutcome.OsRegistrationFailed(
+                alarmId = alarm.id,
+                snoozeIssueToken = snoozeIssueToken,
+                cause = e
+            )
+        }
+
+        val outcomeReason = when (armOutcome) {
+            is CanonicalSnoozeArmOutcome.WitnessRejected -> armOutcome.reason
+            is CanonicalSnoozeArmOutcome.PermissionBlocked -> armOutcome.reason
+            is CanonicalSnoozeArmOutcome.OsRegistrationFailed -> armOutcome.cause?.toString() ?: "UNKNOWN_OS_EXCEPTION"
+            is CanonicalSnoozeArmOutcome.CompensationUncertain -> armOutcome.cause?.toString() ?: "UNKNOWN_COMPENSATION_EXCEPTION"
+            else -> "NONE"
+        }
+        android.util.Log.i("ACX_S0_DIAG", "D3_OS_ARM_RESULT: result=${armOutcome::class.java.simpleName} snoozeAtMillis=${(armOutcome as? CanonicalSnoozeArmOutcome.Armed)?.snoozeAtMillis} reason=$outcomeReason")
+        if (armOutcome is CanonicalSnoozeArmOutcome.WitnessRejected) {
+            android.util.Log.i("ACX_S0_DIAG", "D3_WITNESS_REJECTED: reason=${armOutcome.reason}")
+        }
+
+        if (armOutcome !is CanonicalSnoozeArmOutcome.Armed) {
+            val failReason = if (armOutcome is CanonicalSnoozeArmOutcome.CompensationUncertain) {
+                "SNOOZE_COMPENSATION_UNCERTAIN"
+            } else {
+                "SNOOZE_REGISTRATION_FAILED"
+            }
+            recordIncidentAsync(
+                type = AlarmIncidentEvent.TYPE_USER_ACTION,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = failReason,
+                source = "AlarmService",
+                alarmId = alarm.id,
+                fireId = incomingGen.fireId,
+                scheduledAt = incomingGen.scheduledAt
+            )
+            canonicalUiActionEvents.tryEmit(
+                CanonicalUiActionEvent.Rejected(
+                    alarm.id,
+                    incomingEnvelope?.sessionId ?: targetSession.sessionId,
+                    failReason,
+                    actionRequestId,
+                    submittedVersion,
+                    action = ACTION_SNOOZE
+                )
+            )
+            if (currentGeneration()?.matches(incomingGen) == true) {
+                refreshFiringNotification(alarm)
+            }
+            return
+        }
+
+        testBeforeBridgeSnoozeHook?.invoke()
+        testOnBridgeBoundaryChecked?.invoke(BridgeAction.SNOOZE, true)
+
+        android.util.Log.i("ACX_S0_DIAG", "D4_BRIDGE_REQUEST: sessionId=${targetSession.sessionId} version=${targetSession.sessionVersion} state=${targetSession.sessionState} leasePresent=${currentCanonicalOwnerLease != null} leaseEpoch=${currentCanonicalOwnerLease?.ownerEpoch}")
+
+        val snoozeBridgeOutcome = activeBridge.onSnooze(
+            BridgeSnoozeRequest(
+                sessionId = targetSession.sessionId,
+                expectedVersion = targetSession.sessionVersion,
+                expectedState = targetSession.sessionState,
+                expectedAdmissionKey = targetSession.admissionKey,
+                expectedGeneration = targetSession.generation,
+                expectedRevision = targetSession.revision,
+                nowWallClockMs = nowWallMs,
+                elapsedRealtimeMs = elapsedMs,
+                bootCount = bootCount,
+                customMinutes = effectiveSnooze,
+                targetRefireEpochMs = armOutcome.snoozeAtMillis,
+                osRegistrationProof = OsSnoozeRegistrationProof.Proven(
+                    armedTriggerEpochMs = armOutcome.snoozeAtMillis,
+                    snoozeIssueToken = armOutcome.snoozeIssueToken
+                ),
+                expectedOwnerLease = currentCanonicalOwnerLease
+            )
+        )
+
+        android.util.Log.i("ACX_S0_DIAG", "D5_BRIDGE_OUTCOME: result=${snoozeBridgeOutcome::class.java.simpleName} detail=$snoozeBridgeOutcome")
+
+        if (snoozeBridgeOutcome !is SessionBridgeOutcome.CanonicalResult ||
+            snoozeBridgeOutcome.outcome !is SessionTransitionOutcome.Success
+        ) {
+            android.util.Log.i("ACX_S0_DIAG", "D6_COMPENSATION_START: canceling snooze token ${armOutcome.snoozeIssueToken}")
+            val cancelOutcome = alarmScheduler.cancelCanonicalSnoozeTokenized(
+                bridgeAuthority = authority,
+                alarmId = alarm.id,
+                snoozeIssueToken = armOutcome.snoozeIssueToken,
+                expectedAlarmGeneration = targetSession.generation,
+                expectedSessionRevision = targetSession.revision,
+                expectedScheduledAt = armOutcome.snoozeAtMillis
+            )
+            android.util.Log.i("ACX_S0_DIAG", "D6_COMPENSATION_RESULT: result=${cancelOutcome::class.java.simpleName}")
+            val failReason = if (cancelOutcome is CanonicalSnoozeCancelOutcome.OsCancelUncertain) {
+                "SNOOZE_COMPENSATION_UNCERTAIN"
+            } else {
+                "SNOOZE_CANONICAL_CAS_FAILED"
+            }
+            recordIncident(
+                type = AlarmIncidentEvent.TYPE_USER_ACTION,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = failReason,
+                source = "AlarmService",
+                alarmId = alarm.id,
+                fireId = incomingGen.fireId,
+                scheduledAt = incomingGen.scheduledAt
+            )
+            canonicalUiActionEvents.tryEmit(
+                CanonicalUiActionEvent.Rejected(
+                    alarm.id,
+                    incomingEnvelope?.sessionId ?: targetSession.sessionId,
+                    failReason,
+                    actionRequestId,
+                    submittedVersion,
+                    action = ACTION_SNOOZE
+                )
+            )
+            if (currentGeneration()?.matches(incomingGen) == true) {
+                refreshFiringNotification(alarm)
+            } else if (currentGeneration() == null) {
+                currentCanonicalOwnerLease = null
+                publishCanonicalEnvelope()
+                stopSelfIfIdle(startId)
+            }
+            return
+        }
+
+        val committedSession = snoozeBridgeOutcome.outcome.session
+        if (currentGeneration() == null) {
+            currentAlarmId = incomingGen.alarmId
+            currentScheduledAt = incomingGen.scheduledAt
+            currentFireId = incomingGen.fireId
+        }
+        alarmFiredAt = effectiveFiredAt
+
+        val snoozeSnapshot = ActiveAlarmSnapshot(
+            alarmId = alarm.id,
+            scheduledAt = incomingGen.scheduledAt,
+            fireId = incomingGen.fireId,
+            firedAt = alarmFiredAt,
+            state = "SNOOZED",
+            refireAt = armOutcome.snoozeAtMillis
+        )
+        val snoozeAck = CompletableDeferred<PreferencesManager.ActiveAlarmUpdateResult>()
+        val enqueued = updateActiveAlarm(snoozeSnapshot, targetGen = incomingGen, ack = snoozeAck)
+        val snoozeResult = if (enqueued) {
+            try {
+                withTimeout(3000L) { snoozeAck.await() }
+            } catch (_: TimeoutCancellationException) {
+                PreferencesManager.ActiveAlarmUpdateResult.FAILED_COMMIT
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                PreferencesManager.ActiveAlarmUpdateResult.FAILED_COMMIT
+            }
+        } else {
+            PreferencesManager.ActiveAlarmUpdateResult.FAILED_COMMIT
+        }
+        if (snoozeResult == PreferencesManager.ActiveAlarmUpdateResult.FAILED_COMMIT) {
+            retrySnoozeActiveState(incomingGen, snoozeSnapshot)
+        }
+
+        activeAlarm.set(snoozeSnapshot)
+        markActionUiClosing(incomingGen, "SNOOZED")
+        clearFallbackPosted(incomingGen)
+        performOwnerGuardedTeardown(incomingGen)
+
+        cancelGuardianWork(incomingGen.alarmId, incomingGen.scheduledAt)
+        val refireAtSnooze = currentWakeConfirmRefireCount
+        currentWakeConfirmRefireCount = 0
+        if (incomingGen.alarmId > 0L && incomingGen.scheduledAt > 0L) {
+            WorkManager.getInstance(applicationContext).cancelUniqueWork(
+                OwnerWorkIdentity.occurrenceUniqueName(
+                    incomingGen.alarmId,
+                    incomingGen.scheduledAt,
+                    SupportingWorkType.WAKE_CONFIRM
+                )
+            )
+            withContext(Dispatchers.IO) {
+                WakeConfirmOccurrenceStore.cancelOccurrence(
+                    this@AlarmService,
+                    incomingGen.alarmId,
+                    incomingGen.scheduledAt
+                )
+            }
+        }
+        val activeNonce = currentActiveNonce
+        val unlockedNonce = currentUnlockedClaimNonce
+        retireTerminalClaimOnAction(
+            key = OutputOccurrenceKey(alarm.id, incomingGen.scheduledAt, refireAtSnooze),
+            outcome = LegacyTerminalOutcome.CONSUMED_SNOOZED,
+            activeNonce = activeNonce,
+            unlockedNonce = unlockedNonce,
+            wakeConfirm = null
+        )
+        currentActiveNonce = null
+        currentClaimNonce = null
+        currentUnlockedClaimNonce = null
+
+        currentSnoozeCount = committedSession.snoozeCount
+        persistSnoozeCount(alarm.id, currentSnoozeCount)
+        SnoozeCountdownReceiver.schedule(
+            context = this@AlarmService,
+            startAtMillis = snoozeStartedAt,
+            endAtMillis = armOutcome.snoozeAtMillis,
+            sessionId = committedSession.sessionId,
+            sessionVersion = committedSession.sessionVersion,
+            isCanonical = true
+        )
+        recordEventAsync(
+            alarm = alarm,
+            scheduledAt = committedSession.canonicalBaseTriggerMs,
+            firedAt = alarmFiredAt,
+            action = AlarmEvent.ACTION_SNOOZED,
+            snoozeCount = currentSnoozeCount
+        )
+        recordIncidentAsync(
+            type = AlarmIncidentEvent.TYPE_USER_ACTION,
+            status = AlarmIncidentEvent.STATUS_SUCCEEDED,
+            reasonCode = "SNOOZED",
+            source = "AlarmService",
+            alarmId = alarm.id,
+            fireId = incomingGen.fireId,
+            scheduledAt = incomingGen.scheduledAt
+        )
+        webhookService.fireAsync(
+            event = WebhookEvent.AlarmSnoozed,
+            alarmId = alarm.id,
+            label = alarm.label,
+            timeFormatted = wireAlarmTime(alarm),
+            scheduledForMillis = incomingGen.scheduledAt.takeIf { it > 0L },
+            fireId = incomingGen.fireId
+        )
+        AlarmBroadcastContract.send(
+            this@AlarmService,
+            AlarmBroadcastContract.ACTION_ALARM_SNOOZED,
+            alarmId = alarm.id,
+            label = alarm.label,
+            displayTime = wireAlarmTime(alarm),
+            fireId = incomingGen.fireId
+        )
+        wearNextAlarmBridge.publishAlarmIdle(alarm.id)
+        if (currentGeneration()?.matches(incomingGen) != false) {
+            currentCanonicalSession = null
+            currentCanonicalOwnerLease = null
+            publishCanonicalEnvelope()
+            currentAlarmId = -1
+            currentScheduledAt = 0L
+            currentFireId = ""
+            currentAlarmDbGeneration = 0
+            isCurrentStartSnoozeRefire = false
+            lastForegroundFsiGen = null
+        }
+        canonicalUiActionEvents.tryEmit(
+            CanonicalUiActionEvent.Committed(
+                alarmId = alarm.id,
+                sessionId = committedSession.sessionId,
+                action = ACTION_SNOOZE,
+                actionRequestId = actionRequestId,
+                submittedVersion = submittedVersion
+            )
+        )
+        promoteNextCanonicalForegroundOrStop(
+            activeBridge = activeBridge,
+            endedAlarmId = alarm.id
+        )
+    }
+
+    private suspend fun handleActiveBridgeDismissCommand(
+        activeBridge: AlarmSessionRuntimeBridge,
+        startId: Int,
+        incomingGen: AlarmGeneration,
+        intentFiredAt: Long,
+        challengeRetryCount: Int,
+        challengeSolveTimeMs: Long,
+        incomingEnvelope: AlarmFireDismissContract.CanonicalEnvelope? = null,
+        actionRequestId: String = "",
+        submittedVersion: Long = 0L
+    ): Pair<com.sysadmindoc.alarmclock.data.local.entity.AlarmSessionEntity, Long>? {
+        if (incomingEnvelope != null && !incomingEnvelope.hasOperationalLease) {
+            Log.w(TAG, "Rejecting invalid/partial active ACTION_DISMISS envelope for $incomingGen")
+            recordIncidentAsync(
+                type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = "STALE_DISMISS_CANONICAL_ENVELOPE",
+                source = "AlarmService",
+                alarmId = incomingGen.alarmId,
+                fireId = incomingGen.fireId,
+                scheduledAt = incomingGen.scheduledAt
+            )
+            canonicalUiActionEvents.tryEmit(
+                CanonicalUiActionEvent.Rejected(
+                    incomingGen.alarmId,
+                    incomingEnvelope.sessionId,
+                    "STALE_DISMISS_CANONICAL_ENVELOPE",
+                    actionRequestId,
+                    submittedVersion,
+                    action = ACTION_DISMISS
+                )
+            )
+            stopSelfIfIdle(startId)
+            return null
+        }
+        val currentGen = currentGeneration()
+        val cachedSession = currentCanonicalSession
+        if (incomingEnvelope != null && cachedSession != null && !incomingEnvelope.matches(cachedSession)) {
+            Log.w(TAG, "Rejecting stale active ACTION_DISMISS envelope for $incomingGen")
+            recordIncidentAsync(
+                type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = "STALE_DISMISS_CANONICAL_ENVELOPE",
+                source = "AlarmService",
+                alarmId = incomingGen.alarmId,
+                fireId = incomingGen.fireId,
+                scheduledAt = incomingGen.scheduledAt
+            )
+            canonicalUiActionEvents.tryEmit(
+                CanonicalUiActionEvent.Rejected(
+                    incomingGen.alarmId,
+                    incomingEnvelope.sessionId,
+                    "STALE_DISMISS_CANONICAL_ENVELOPE",
+                    actionRequestId,
+                    submittedVersion,
+                    action = ACTION_DISMISS
+                )
+            )
+            return null
+        }
+        val envelopeMatchesCurrentCanonical = incomingEnvelope != null &&
+            cachedSession != null &&
+            incomingEnvelope.matches(cachedSession) &&
+            incomingGen.alarmId == cachedSession.alarmId
+        if (currentGen != null && !currentGen.matches(incomingGen) && !envelopeMatchesCurrentCanonical) {
+            Log.w(TAG, "Rejecting stale active ACTION_DISMISS for $incomingGen")
+            recordIncidentAsync(
+                type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = "STALE_DISMISS_GENERATION_MISMATCH",
+                source = "AlarmService",
+                alarmId = incomingGen.alarmId,
+                fireId = incomingGen.fireId,
+                scheduledAt = incomingGen.scheduledAt
+            )
+            canonicalUiActionEvents.tryEmit(
+                CanonicalUiActionEvent.Rejected(
+                    incomingGen.alarmId,
+                    incomingEnvelope?.sessionId,
+                    "STALE_DISMISS_GENERATION_MISMATCH",
+                    actionRequestId,
+                    submittedVersion,
+                    action = ACTION_DISMISS
+                )
+            )
+            return null
+        }
+
+        val cachedTarget = cachedSession?.let { cached ->
+            resolveMatchingFiringSession(listOf(cached), incomingGen, incomingEnvelope)
+        }
+        val activeSessions = if (cachedTarget == null) {
+            activeBridge.getActiveSessionsForAlarm(incomingGen.alarmId)
+        } else {
+            emptyList()
+        }
+        val firingTarget = cachedTarget ?: resolveMatchingFiringSession(activeSessions, incomingGen, incomingEnvelope)
+        val snoozedTarget = if (firingTarget == null && incomingEnvelope != null && incomingEnvelope.hasOperationalLease) {
+            activeSessions.firstOrNull {
+                it.alarmId == incomingGen.alarmId &&
+                    it.sessionState == AlarmSessionState.SNOOZED.name &&
+                    incomingEnvelope.matches(it)
+            }
+        } else {
+            null
+        }
+        val targetSession = firingTarget ?: snoozedTarget
+        if (targetSession == null) {
+            val isSnoozed = activeSessions.any {
+                it.alarmId == incomingGen.alarmId &&
+                    it.sessionState == AlarmSessionState.SNOOZED.name &&
+                    (it.fireId == incomingGen.fireId ||
+                        it.canonicalBaseTriggerMs == incomingGen.scheduledAt ||
+                        (incomingEnvelope != null && incomingEnvelope.sessionId == it.sessionId))
+            } || isUiSuppressedAsSnoozed(incomingGen)
+            val reasonCode = if (isSnoozed) {
+                "DISMISS_REJECTED_ALREADY_SNOOZED"
+            } else {
+                "RESTART_DISMISS_REJECTED_NO_ACTIVE_EVIDENCE"
+            }
+            recordIncidentAsync(
+                type = AlarmIncidentEvent.TYPE_USER_ACTION,
+                status = if (isSnoozed) AlarmIncidentEvent.STATUS_SKIPPED else AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = reasonCode,
+                source = "AlarmService",
+                alarmId = incomingGen.alarmId,
+                fireId = incomingGen.fireId,
+                scheduledAt = incomingGen.scheduledAt
+            )
+            canonicalUiActionEvents.tryEmit(
+                CanonicalUiActionEvent.Rejected(
+                    incomingGen.alarmId,
+                    incomingEnvelope?.sessionId,
+                    reasonCode,
+                    actionRequestId,
+                    submittedVersion,
+                    action = ACTION_DISMISS
+                )
+            )
+            stopSelfIfIdle(startId)
+            return null
+        }
+        if (incomingEnvelope != null && !incomingEnvelope.matches(targetSession)) {
+            recordIncidentAsync(
+                type = AlarmIncidentEvent.TYPE_USER_ACTION,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = "STALE_DISMISS_CANONICAL_ENVELOPE",
+                source = "AlarmService",
+                alarmId = incomingGen.alarmId,
+                fireId = incomingGen.fireId,
+                scheduledAt = incomingGen.scheduledAt
+            )
+            canonicalUiActionEvents.tryEmit(
+                CanonicalUiActionEvent.Rejected(
+                    incomingGen.alarmId,
+                    incomingEnvelope.sessionId,
+                    "STALE_DISMISS_CANONICAL_ENVELOPE",
+                    actionRequestId,
+                    submittedVersion,
+                    action = ACTION_DISMISS
+                )
+            )
+            stopSelfIfIdle(startId)
+            return null
+        }
+
+        val (nowWallMs, elapsedMs, bootCount) = resolveCanonicalClockAndBoot()
+        if (nowWallMs <= 0L || elapsedMs < 0L || bootCount <= 0L) {
+            recordIncidentAsync(
+                type = AlarmIncidentEvent.TYPE_USER_ACTION,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = "CANONICAL_CLOCK_OR_BOOT_INVALID",
+                source = "AlarmService",
+                alarmId = incomingGen.alarmId,
+                fireId = incomingGen.fireId,
+                scheduledAt = incomingGen.scheduledAt
+            )
+            canonicalUiActionEvents.tryEmit(
+                CanonicalUiActionEvent.Rejected(
+                    incomingGen.alarmId,
+                    incomingEnvelope?.sessionId ?: targetSession.sessionId,
+                    "CANONICAL_CLOCK_OR_BOOT_INVALID",
+                    actionRequestId,
+                    submittedVersion,
+                    action = ACTION_DISMISS
+                )
+            )
+            return null
+        }
+
+        val candidateLease = currentCanonicalOwnerLease ?: activeBridge.currentOwnerLeaseOrNull()
+        val isSnoozedTarget = targetSession.sessionState == AlarmSessionState.SNOOZED.name
+        if (incomingEnvelope != null) {
+            val observedWatermark = activeBridge.observedSequenceWatermark()
+            if (candidateLease == null || !incomingEnvelope.matchesOwnerAuthorization(candidateLease, observedWatermark)) {
+                recordIncidentAsync(
+                    type = AlarmIncidentEvent.TYPE_USER_ACTION,
+                    status = AlarmIncidentEvent.STATUS_FAILED,
+                    reasonCode = "STALE_DISMISS_CANONICAL_ENVELOPE",
+                    source = "AlarmService",
+                    alarmId = incomingGen.alarmId,
+                    fireId = incomingGen.fireId,
+                    scheduledAt = incomingGen.scheduledAt
+                )
+                canonicalUiActionEvents.tryEmit(
+                    CanonicalUiActionEvent.Rejected(
+                        incomingGen.alarmId,
+                        incomingEnvelope.sessionId,
+                        "STALE_DISMISS_CANONICAL_ENVELOPE",
+                        actionRequestId,
+                        submittedVersion,
+                        action = ACTION_DISMISS
+                    )
+                )
+                stopSelfIfIdle(startId)
+                return null
+            }
+            if (!activeBridge.verifyCanonicalForegroundOwnerStillCurrent(
+                    expectedSessionId = targetSession.sessionId,
+                    expectedLease = candidateLease,
+                    allowSnoozedForeground = isSnoozedTarget
+                )
+            ) {
+                recordIncidentAsync(
+                    type = AlarmIncidentEvent.TYPE_USER_ACTION,
+                    status = AlarmIncidentEvent.STATUS_FAILED,
+                    reasonCode = "STALE_DISMISS_CANONICAL_ENVELOPE",
+                    source = "AlarmService",
+                    alarmId = incomingGen.alarmId,
+                    fireId = incomingGen.fireId,
+                    scheduledAt = incomingGen.scheduledAt
+                )
+                canonicalUiActionEvents.tryEmit(
+                    CanonicalUiActionEvent.Rejected(
+                        incomingGen.alarmId,
+                        incomingEnvelope.sessionId,
+                        "STALE_DISMISS_CANONICAL_ENVELOPE",
+                        actionRequestId,
+                        submittedVersion,
+                        action = ACTION_DISMISS
+                    )
+                )
+                stopSelfIfIdle(startId)
+                return null
+            }
+            if (currentCanonicalOwnerLease == null) {
+                currentCanonicalOwnerLease = candidateLease
+            }
+        } else if (currentCanonicalOwnerLease == null && currentGeneration() == null) {
+            val preElection = activeBridge.electForegroundOwnerForService(
+                nowWallClockMs = nowWallMs,
+                elapsedRealtimeMs = elapsedMs,
+                bootCount = bootCount,
+                serviceInstanceToken = serviceInstanceToken,
+                isServiceAlive = { !isServiceDestroyed.get() }
+            )
+            if (isServiceDestroyed.get()) {
+                handleDestroyedServiceElectionResult(
+                    activeBridge = activeBridge,
+                    election = preElection,
+                    nowWallClockMs = nowWallMs,
+                    elapsedRealtimeMs = elapsedMs,
+                    bootCount = bootCount,
+                    fallbackAlarmId = targetSession.alarmId,
+                    fallbackFireId = targetSession.fireId,
+                    fallbackScheduledAt = targetSession.canonicalBaseTriggerMs
+                )
+                return null
+            }
+            if (preElection !is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.ForegroundOwner ||
+                preElection.session.sessionId != targetSession.sessionId ||
+                !preElection.isRingingEligible
+            ) {
+                recordIncident(
+                    type = AlarmIncidentEvent.TYPE_USER_ACTION,
+                    status = AlarmIncidentEvent.STATUS_FAILED,
+                    reasonCode = "DISMISS_CANONICAL_CAS_FAILED",
+                    source = "AlarmService",
+                    alarmId = incomingGen.alarmId,
+                    fireId = incomingGen.fireId,
+                    scheduledAt = incomingGen.scheduledAt
+                )
+                canonicalUiActionEvents.tryEmit(
+                    CanonicalUiActionEvent.Rejected(
+                        incomingGen.alarmId,
+                        targetSession.sessionId,
+                        "DISMISS_CANONICAL_CAS_FAILED",
+                        actionRequestId,
+                        submittedVersion,
+                        action = ACTION_DISMISS
+                    )
+                )
+                stopSelfIfIdle(startId)
+                return null
+            }
+            currentCanonicalOwnerLease = preElection.ownerLease
+        }
+
+        val snoozedActiveToken = if (isSnoozedTarget) {
+            activeBridge.findActiveSnoozeTokenForSession(targetSession)
+        } else {
+            null
+        }
+        val snoozedAuthority = if (snoozedActiveToken != null) {
+            activeBridge.activeAuthorityIfEnabled() ?: run {
+                recordIncidentAsync(
+                    type = AlarmIncidentEvent.TYPE_USER_ACTION,
+                    status = AlarmIncidentEvent.STATUS_FAILED,
+                    reasonCode = "DISMISS_SNOOZED_AUTHORITY_MISSING",
+                    source = "AlarmService",
+                    alarmId = incomingGen.alarmId,
+                    fireId = incomingGen.fireId,
+                    scheduledAt = incomingGen.scheduledAt
+                )
+                canonicalUiActionEvents.tryEmit(
+                    CanonicalUiActionEvent.Rejected(
+                        incomingGen.alarmId,
+                        incomingEnvelope?.sessionId ?: targetSession.sessionId,
+                        "DISMISS_SNOOZED_AUTHORITY_MISSING",
+                        actionRequestId,
+                        submittedVersion,
+                        action = ACTION_DISMISS
+                    )
+                )
+                stopSelfIfIdle(startId)
+                return null
+            }
+        } else {
+            null
+        }
+
+        testOnBridgeBoundaryChecked?.invoke(BridgeAction.STOP, true)
+        val stopOutcome = activeBridge.onStop(
+            BridgeTerminalRequest(
+                sessionId = targetSession.sessionId,
+                expectedVersion = targetSession.sessionVersion,
+                expectedState = targetSession.sessionState,
+                expectedAdmissionKey = targetSession.admissionKey,
+                expectedGeneration = targetSession.generation,
+                expectedRevision = targetSession.revision,
+                nowWallClockMs = nowWallMs,
+                elapsedRealtimeMs = elapsedMs,
+                bootCount = bootCount,
+                expectedOwnerLease = currentCanonicalOwnerLease
+            )
+        )
+        if (stopOutcome !is SessionBridgeOutcome.CanonicalResult ||
+            stopOutcome.outcome !is SessionTransitionOutcome.Success
+        ) {
+            recordIncident(
+                type = AlarmIncidentEvent.TYPE_USER_ACTION,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = "DISMISS_CANONICAL_CAS_FAILED",
+                source = "AlarmService",
+                alarmId = incomingGen.alarmId,
+                fireId = incomingGen.fireId,
+                scheduledAt = incomingGen.scheduledAt
+            )
+            canonicalUiActionEvents.tryEmit(
+                CanonicalUiActionEvent.Rejected(
+                    incomingGen.alarmId,
+                    incomingEnvelope?.sessionId ?: targetSession.sessionId,
+                    "DISMISS_CANONICAL_CAS_FAILED",
+                    actionRequestId,
+                    submittedVersion,
+                    action = ACTION_DISMISS
+                )
+            )
+            if (currentGeneration() == null) {
+                currentCanonicalOwnerLease = null
+                publishCanonicalEnvelope()
+                stopSelfIfIdle(startId)
+            }
+            return null
+        }
+
+        val committedSession = stopOutcome.outcome.session
+        SnoozeCountdownReceiver.cancel(
+            context = this@AlarmService,
+            targetSessionId = targetSession.sessionId,
+            targetSessionVersion = targetSession.sessionVersion
+        )
+        if (snoozedActiveToken != null && snoozedAuthority != null) {
+            alarmScheduler.cancelCanonicalSnoozeTokenized(
+                bridgeAuthority = snoozedAuthority,
+                alarmId = incomingGen.alarmId,
+                snoozeIssueToken = snoozedActiveToken,
+                expectedAlarmGeneration = targetSession.generation,
+                expectedSessionRevision = targetSession.revision,
+                expectedScheduledAt = targetSession.refireEpochMs
+            )
+        }
+
+        if (currentGeneration() == null) {
+            currentAlarmId = incomingGen.alarmId
+            currentScheduledAt = incomingGen.scheduledAt
+            currentFireId = incomingGen.fireId
+        }
+        val effectiveFiredAt = if (intentFiredAt > 0L) {
+            intentFiredAt
+        } else {
+            targetSession.createdAtEpochMs
+        }
+        alarmFiredAt = effectiveFiredAt
+        currentSnoozeCount = targetSession.snoozeCount
+
+        performOwnerGuardedTeardown(incomingGen)
+
+        if (committedSession.sessionState == AlarmSessionState.WAKE_CHECK_WAITING.name) {
+            cancelGuardianWork(incomingGen.alarmId, incomingGen.scheduledAt)
+            markActionUiClosing(incomingGen, "WAKE_CHECK_WAITING")
+            clearFallbackPosted(incomingGen)
+            clearAlarmRuntimeState(incomingGen.alarmId)
+            currentCanonicalSession = null
+            currentWakeConfirmRefireCount = 0
+            currentSnoozeCount = 0
+            currentAlarmId = -1
+            currentScheduledAt = 0L
+            currentFireId = ""
+            currentAlarmDbGeneration = 0
+            isCurrentStartSnoozeRefire = false
+            lastForegroundFsiGen = null
+
+            val clearAck = CompletableDeferred<PreferencesManager.ActiveAlarmUpdateResult>()
+            val enqueued = updateActiveAlarm(null, targetGen = incomingGen, ack = clearAck)
+            val clearResult = if (enqueued) {
+                try {
+                    withTimeout(3000L) { clearAck.await() }
+                } catch (_: TimeoutCancellationException) {
+                    PreferencesManager.ActiveAlarmUpdateResult.FAILED_COMMIT
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    PreferencesManager.ActiveAlarmUpdateResult.FAILED_COMMIT
+                }
+            } else {
+                PreferencesManager.ActiveAlarmUpdateResult.FAILED_COMMIT
+            }
+            if (clearResult == PreferencesManager.ActiveAlarmUpdateResult.FAILED_COMMIT) {
+                retryDismissTerminalClear(incomingGen)
+            }
+
+            wearNextAlarmBridge.publishAlarmIdle(incomingGen.alarmId)
+            if (currentGeneration()?.matches(incomingGen) != false) {
+                currentCanonicalOwnerLease = null
+            }
+            publishCanonicalEnvelope()
+            canonicalUiActionEvents.tryEmit(
+                CanonicalUiActionEvent.Committed(
+                    alarmId = incomingGen.alarmId,
+                    sessionId = committedSession.sessionId,
+                    action = ACTION_DISMISS,
+                    actionRequestId = actionRequestId,
+                    submittedVersion = submittedVersion
+                )
+            )
+            promoteNextCanonicalForegroundOrStop(
+                activeBridge = activeBridge,
+                endedAlarmId = incomingGen.alarmId
+            )
+            return Pair(committedSession, nowWallMs)
+        }
+
+        val alarm = repository.getById(incomingGen.alarmId)?.sanitized()
+        if (alarm != null) {
+            val refireAtDismiss = currentWakeConfirmRefireCount
+            val dismissEvent = AlarmFireDismissContract.alarmEvent(
+                alarm = alarm,
+                scheduledAt = committedSession.canonicalBaseTriggerMs,
+                firedAt = alarmFiredAt,
+                action = AlarmEvent.ACTION_DISMISSED,
+                actionAt = nowWallMs,
+                challengeRetryCount = challengeRetryCount,
+                challengeSolveTimeMs = challengeSolveTimeMs,
+                snoozeCount = currentSnoozeCount
+            )
+            withContext(Dispatchers.IO) {
+                runCatching { eventRepository.record(dismissEvent) }
+            }
+            recordIncidentAsync(
+                type = AlarmIncidentEvent.TYPE_USER_ACTION,
+                status = AlarmIncidentEvent.STATUS_SUCCEEDED,
+                reasonCode = "DISMISSED",
+                source = "AlarmService",
+                alarmId = alarm.id,
+                fireId = incomingGen.fireId,
+                scheduledAt = incomingGen.scheduledAt
+            )
+            cancelGuardianWork(incomingGen.alarmId, incomingGen.scheduledAt)
+            markActionUiClosing(incomingGen, "DISMISSED")
+            clearFallbackPosted(incomingGen)
+            clearAlarmRuntimeState(alarm.id)
+            currentCanonicalSession = null
+            currentWakeConfirmRefireCount = 0
+            currentSnoozeCount = 0
+            currentAlarmId = -1
+            currentScheduledAt = 0L
+            currentFireId = ""
+            currentAlarmDbGeneration = 0
+            isCurrentStartSnoozeRefire = false
+            lastForegroundFsiGen = null
+
+            val clearAck = CompletableDeferred<PreferencesManager.ActiveAlarmUpdateResult>()
+            val enqueued = updateActiveAlarm(null, targetGen = incomingGen, ack = clearAck)
+            val clearResult = if (enqueued) {
+                try {
+                    withTimeout(3000L) { clearAck.await() }
+                } catch (_: TimeoutCancellationException) {
+                    PreferencesManager.ActiveAlarmUpdateResult.FAILED_COMMIT
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    PreferencesManager.ActiveAlarmUpdateResult.FAILED_COMMIT
+                }
+            } else {
+                PreferencesManager.ActiveAlarmUpdateResult.FAILED_COMMIT
+            }
+            if (clearResult == PreferencesManager.ActiveAlarmUpdateResult.FAILED_COMMIT) {
+                retryDismissTerminalClear(incomingGen)
+            }
+
+            webhookService.fireAsync(
+                event = WebhookEvent.AlarmDismissed,
+                alarmId = alarm.id,
+                label = alarm.label,
+                timeFormatted = wireAlarmTime(alarm),
+                scheduledForMillis = incomingGen.scheduledAt.takeIf { it > 0L },
+                fireId = incomingGen.fireId
+            )
+            AlarmBroadcastContract.send(
+                this@AlarmService,
+                AlarmBroadcastContract.ACTION_ALARM_DISMISSED,
+                alarmId = alarm.id,
+                label = alarm.label,
+                displayTime = wireAlarmTime(alarm),
+                fireId = incomingGen.fireId
+            )
+            dismissActionExecutor.executeAsync(alarm)
+            if (AlarmPostDismissController.shouldSpeakMorningAnnouncement(alarm)) {
+                speakMorningAnnouncement()
+            }
+            showMorningBriefing(alarm)
+            val activeNonce = currentActiveNonce
+            val unlockedNonce = currentUnlockedClaimNonce
+            retireTerminalClaimOnAction(
+                key = OutputOccurrenceKey(alarm.id, incomingGen.scheduledAt, refireAtDismiss),
+                outcome = LegacyTerminalOutcome.CONSUMED_DISMISSED,
+                activeNonce = activeNonce,
+                unlockedNonce = unlockedNonce,
+                wakeConfirm = null
+            )
+            currentActiveNonce = null
+            currentClaimNonce = null
+            currentUnlockedClaimNonce = null
+        } else {
+            val refireAtDismiss = currentWakeConfirmRefireCount
+            val activeNonce = currentActiveNonce
+            val unlockedNonce = currentUnlockedClaimNonce
+            recordIncident(
+                type = AlarmIncidentEvent.TYPE_USER_ACTION,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = "DISMISS_ALARM_ROW_MISSING",
+                source = "AlarmService",
+                alarmId = incomingGen.alarmId
+            )
+            cancelGuardianWork(incomingGen.alarmId, incomingGen.scheduledAt)
+            markActionUiClosing(incomingGen, "DISMISSED")
+            clearFallbackPosted(incomingGen)
+            clearAlarmRuntimeState(incomingGen.alarmId)
+            currentCanonicalSession = null
+            currentWakeConfirmRefireCount = 0
+            currentSnoozeCount = 0
+            currentAlarmId = -1
+            currentScheduledAt = 0L
+            currentFireId = ""
+            currentAlarmDbGeneration = 0
+            isCurrentStartSnoozeRefire = false
+            lastForegroundFsiGen = null
+            retireTerminalClaimOnAction(
+                key = OutputOccurrenceKey(incomingGen.alarmId, incomingGen.scheduledAt, refireAtDismiss),
+                outcome = LegacyTerminalOutcome.CONSUMED_DISMISSED,
+                activeNonce = activeNonce,
+                unlockedNonce = unlockedNonce,
+                wakeConfirm = null
+            )
+            currentActiveNonce = null
+            currentClaimNonce = null
+            currentUnlockedClaimNonce = null
+            updateActiveAlarm(null, targetGen = incomingGen)
+        }
+
+        if (committedSession.sessionState == AlarmSessionState.COMPLETED.name) {
+            val isQuickTerminal = alarm?.isQuickAlarm ?: committedSession.originKind.equals("QUICK", ignoreCase = true)
+            if (isQuickTerminal) {
+                val quickDeleted = resolveQuickAlarmScheduler().deleteCompletedQuickIfIdentityMatches(
+                    incomingGen.alarmId,
+                    incomingGen.scheduledAt
+                )
+                if (!quickDeleted) {
+                    recordIncident(
+                        type = AlarmIncidentEvent.TYPE_USER_ACTION,
+                        status = AlarmIncidentEvent.STATUS_FAILED,
+                        reasonCode = "QUICK_COMPLETED_CLEANUP_FAILED",
+                        source = "AlarmService",
+                        alarmId = incomingGen.alarmId,
+                        fireId = incomingGen.fireId,
+                        scheduledAt = incomingGen.scheduledAt
+                    )
+                }
+            } else {
+                alarmScheduler.handleAlarmFired(incomingGen.alarmId, incomingGen.scheduledAt)
+            }
+        }
+        wearNextAlarmBridge.publishAlarmIdle(incomingGen.alarmId)
+        if (currentGeneration()?.matches(incomingGen) != false) {
+            currentCanonicalOwnerLease = null
+        }
+        publishCanonicalEnvelope()
+        canonicalUiActionEvents.tryEmit(
+            CanonicalUiActionEvent.Committed(
+                alarmId = incomingGen.alarmId,
+                sessionId = committedSession.sessionId,
+                action = ACTION_DISMISS,
+                actionRequestId = actionRequestId,
+                submittedVersion = submittedVersion
+            )
+        )
+        promoteNextCanonicalForegroundOrStop(
+            activeBridge = activeBridge,
+            endedAlarmId = incomingGen.alarmId
+        )
+        return null
+    }
+
+    private suspend fun handleActiveBridgeWakeUpCommand(
+        activeBridge: AlarmSessionRuntimeBridge,
+        startId: Int,
+        incomingGen: AlarmGeneration,
+        intentFiredAt: Long,
+        incomingEnvelope: AlarmFireDismissContract.CanonicalEnvelope?,
+        actionRequestId: String = "",
+        submittedVersion: Long = 0L
+    ) {
+        if (incomingEnvelope == null || !incomingEnvelope.hasOperationalLease) {
+            recordIncidentAsync(
+                type = AlarmIncidentEvent.TYPE_USER_ACTION,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = "STALE_WAKE_UP_CANONICAL_ENVELOPE",
+                source = "AlarmService",
+                alarmId = incomingGen.alarmId,
+                fireId = incomingGen.fireId,
+                scheduledAt = incomingGen.scheduledAt
+            )
+            canonicalUiActionEvents.tryEmit(
+                CanonicalUiActionEvent.Rejected(
+                    incomingGen.alarmId,
+                    incomingEnvelope?.sessionId,
+                    "STALE_WAKE_UP_CANONICAL_ENVELOPE",
+                    actionRequestId,
+                    submittedVersion,
+                    action = ACTION_WAKE_UP
+                )
+            )
+            cleanupRejectedActiveStart(startId)
+            return
+        }
+
+        val activeSessions = activeBridge.getActiveSessionsForAlarm(incomingGen.alarmId)
+        val targetSession = activeSessions.firstOrNull {
+            it.sessionState == AlarmSessionState.WAKE_CHECK_ACTIVE.name &&
+                incomingEnvelope.matches(it)
+        }
+        if (targetSession == null) {
+            recordIncidentAsync(
+                type = AlarmIncidentEvent.TYPE_USER_ACTION,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = "STALE_WAKE_UP_CANONICAL_ENVELOPE",
+                source = "AlarmService",
+                alarmId = incomingGen.alarmId,
+                fireId = incomingGen.fireId,
+                scheduledAt = incomingGen.scheduledAt
+            )
+            canonicalUiActionEvents.tryEmit(
+                CanonicalUiActionEvent.Rejected(
+                    incomingGen.alarmId,
+                    incomingEnvelope.sessionId,
+                    "STALE_WAKE_UP_CANONICAL_ENVELOPE",
+                    actionRequestId,
+                    submittedVersion,
+                    action = ACTION_WAKE_UP
+                )
+            )
+            cleanupRejectedActiveStart(startId)
+            return
+        }
+
+        val (nowWallMs, elapsedMs, bootCount) = resolveCanonicalClockAndBoot()
+        if (nowWallMs <= 0L || elapsedMs < 0L || bootCount <= 0L) {
+            recordIncidentAsync(
+                type = AlarmIncidentEvent.TYPE_USER_ACTION,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = "CANONICAL_CLOCK_OR_BOOT_INVALID",
+                source = "AlarmService",
+                alarmId = incomingGen.alarmId,
+                fireId = incomingGen.fireId,
+                scheduledAt = incomingGen.scheduledAt
+            )
+            canonicalUiActionEvents.tryEmit(
+                CanonicalUiActionEvent.Rejected(
+                    incomingGen.alarmId,
+                    targetSession.sessionId,
+                    "CANONICAL_CLOCK_OR_BOOT_INVALID",
+                    actionRequestId,
+                    submittedVersion,
+                    action = ACTION_WAKE_UP
+                )
+            )
+            cleanupRejectedActiveStart(startId)
+            return
+        }
+
+        val candidateLease = currentCanonicalOwnerLease ?: activeBridge.currentOwnerLeaseOrNull()
+        val observedWatermark = activeBridge.observedSequenceWatermark()
+        if (candidateLease == null ||
+            !incomingEnvelope.matchesOwnerAuthorization(candidateLease, observedWatermark) ||
+            !activeBridge.verifyCanonicalForegroundOwnerStillCurrent(
+                expectedSessionId = targetSession.sessionId,
+                expectedLease = candidateLease,
+                allowWakeCheckActiveForeground = true
+            )
+        ) {
+            recordIncidentAsync(
+                type = AlarmIncidentEvent.TYPE_USER_ACTION,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = "STALE_WAKE_UP_CANONICAL_ENVELOPE",
+                source = "AlarmService",
+                alarmId = incomingGen.alarmId,
+                fireId = incomingGen.fireId,
+                scheduledAt = incomingGen.scheduledAt
+            )
+            canonicalUiActionEvents.tryEmit(
+                CanonicalUiActionEvent.Rejected(
+                    incomingGen.alarmId,
+                    incomingEnvelope.sessionId,
+                    "STALE_WAKE_UP_CANONICAL_ENVELOPE",
+                    actionRequestId,
+                    submittedVersion,
+                    action = ACTION_WAKE_UP
+                )
+            )
+            cleanupRejectedActiveStart(startId)
+            return
+        }
+
+        val wakeUpOutcome = activeBridge.onWakeCheckPassed(
+            BridgeTerminalRequest(
+                sessionId = targetSession.sessionId,
+                expectedVersion = targetSession.sessionVersion,
+                expectedState = targetSession.sessionState,
+                expectedAdmissionKey = targetSession.admissionKey,
+                expectedGeneration = targetSession.generation,
+                expectedRevision = targetSession.revision,
+                nowWallClockMs = nowWallMs,
+                elapsedRealtimeMs = elapsedMs,
+                bootCount = bootCount,
+                expectedOwnerLease = candidateLease
+            )
+        )
+        if (wakeUpOutcome !is SessionBridgeOutcome.CanonicalResult ||
+            wakeUpOutcome.outcome !is SessionTransitionOutcome.Success
+        ) {
+            recordIncidentAsync(
+                type = AlarmIncidentEvent.TYPE_USER_ACTION,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = "WAKE_UP_CANONICAL_CAS_FAILED",
+                source = "AlarmService",
+                alarmId = incomingGen.alarmId,
+                fireId = incomingGen.fireId,
+                scheduledAt = incomingGen.scheduledAt
+            )
+            canonicalUiActionEvents.tryEmit(
+                CanonicalUiActionEvent.Rejected(
+                    incomingGen.alarmId,
+                    targetSession.sessionId,
+                    "WAKE_UP_CANONICAL_CAS_FAILED",
+                    actionRequestId,
+                    submittedVersion,
+                    action = ACTION_WAKE_UP
+                )
+            )
+            cleanupRejectedActiveStart(startId)
+            return
+        }
+
+        val committedSession = wakeUpOutcome.outcome.session
+        com.sysadmindoc.alarmclock.worker.WakeConfirmWorker.cancelCanonicalWork(
+            applicationContext,
+            targetSession.sessionId,
+            targetSession.sessionVersion
+        )
+        com.sysadmindoc.alarmclock.worker.WakeConfirmWorker.cancelCanonicalPrompt(
+            applicationContext,
+            targetSession.sessionId,
+            targetSession.sessionVersion
+        )
+
+        val effectiveFiredAt = if (intentFiredAt > 0L) intentFiredAt else targetSession.createdAtEpochMs
+        val alarm = repository.getById(incomingGen.alarmId)?.sanitized()
+        if (alarm != null) {
+            val dismissEvent = AlarmFireDismissContract.alarmEvent(
+                alarm = alarm,
+                scheduledAt = committedSession.canonicalBaseTriggerMs,
+                firedAt = effectiveFiredAt,
+                action = AlarmEvent.ACTION_DISMISSED,
+                actionAt = nowWallMs,
+                snoozeCount = targetSession.snoozeCount
+            )
+            withContext(Dispatchers.IO) {
+                runCatching { eventRepository.record(dismissEvent) }
+            }
+            recordIncidentAsync(
+                type = AlarmIncidentEvent.TYPE_USER_ACTION,
+                status = AlarmIncidentEvent.STATUS_SUCCEEDED,
+                reasonCode = "WAKE_CHECK_PASSED",
+                source = "AlarmService",
+                alarmId = alarm.id,
+                fireId = incomingGen.fireId,
+                scheduledAt = incomingGen.scheduledAt
+            )
+            webhookService.fireAsync(
+                event = WebhookEvent.AlarmDismissed,
+                alarmId = alarm.id,
+                label = alarm.label,
+                timeFormatted = wireAlarmTime(alarm),
+                scheduledForMillis = incomingGen.scheduledAt.takeIf { it > 0L },
+                fireId = incomingGen.fireId
+            )
+            AlarmBroadcastContract.send(
+                this@AlarmService,
+                AlarmBroadcastContract.ACTION_ALARM_DISMISSED,
+                alarmId = alarm.id,
+                label = alarm.label,
+                displayTime = wireAlarmTime(alarm),
+                fireId = incomingGen.fireId
+            )
+            dismissActionExecutor.executeAsync(alarm)
+            if (AlarmPostDismissController.shouldSpeakMorningAnnouncement(alarm)) {
+                speakMorningAnnouncement()
+            }
+            showMorningBriefing(alarm)
+        }
+
+        val isQuickTerminal = alarm?.isQuickAlarm ?: committedSession.originKind.equals("QUICK", ignoreCase = true)
+        if (isQuickTerminal) {
+            resolveQuickAlarmScheduler().deleteCompletedQuickIfIdentityMatches(
+                incomingGen.alarmId,
+                incomingGen.scheduledAt
+            )
+        } else {
+            alarmScheduler.handleAlarmFired(incomingGen.alarmId, incomingGen.scheduledAt)
+        }
+
+        markActionUiClosing(incomingGen, "DISMISSED")
+        clearFallbackPosted(incomingGen)
+        cancelGuardianWork(incomingGen.alarmId, incomingGen.scheduledAt)
+        clearAlarmRuntimeState(incomingGen.alarmId)
+        currentCanonicalSession = null
+        currentCanonicalOwnerLease = null
+        currentWakeConfirmRefireCount = 0
+        currentSnoozeCount = 0
+        currentAlarmId = -1
+        currentScheduledAt = 0L
+        currentFireId = ""
+        currentAlarmDbGeneration = 0
+        isCurrentStartSnoozeRefire = false
+        lastForegroundFsiGen = null
+        clearExternalCanonicalEnvelopeIfMatching(targetSession.sessionId)
+        publishCanonicalEnvelope()
+        updateActiveAlarm(null, targetGen = incomingGen)
+        wearNextAlarmBridge.publishAlarmIdle(incomingGen.alarmId)
+        canonicalUiActionEvents.tryEmit(
+            CanonicalUiActionEvent.Committed(
+                alarmId = incomingGen.alarmId,
+                sessionId = committedSession.sessionId,
+                action = ACTION_WAKE_UP,
+                actionRequestId = actionRequestId,
+                submittedVersion = submittedVersion
+            )
+        )
+        promoteNextCanonicalForegroundOrStop(
+            activeBridge = activeBridge,
+            endedAlarmId = incomingGen.alarmId
+        )
+    }
+
+    private suspend fun handleActiveBridgeWakeCheckRefireCommand(
+        activeBridge: AlarmSessionRuntimeBridge,
+        startId: Int,
+        incomingGen: AlarmGeneration,
+        expectedSessionId: String,
+        expectedCycleVersion: Long
+    ) {
+        val (nowWallMs, elapsedMs, bootCount) = resolveCanonicalClockAndBoot()
+        if (nowWallMs <= 0L || elapsedMs < 0L || bootCount <= 0L) {
+            recordIncidentAsync(
+                type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = "CANONICAL_CLOCK_OR_BOOT_INVALID",
+                source = "AlarmService",
+                alarmId = incomingGen.alarmId,
+                fireId = incomingGen.fireId,
+                scheduledAt = incomingGen.scheduledAt
+            )
+            cleanupRejectedActiveStart(startId)
+            return
+        }
+
+        val election = activeBridge.electForegroundOwnerForService(
+            nowWallClockMs = nowWallMs,
+            elapsedRealtimeMs = elapsedMs,
+            bootCount = bootCount,
+            serviceInstanceToken = serviceInstanceToken,
+            isServiceAlive = { !isServiceDestroyed.get() }
+        )
+        if (isServiceDestroyed.get()) {
+            handleDestroyedServiceElectionResult(
+                activeBridge = activeBridge,
+                election = election,
+                nowWallClockMs = nowWallMs,
+                elapsedRealtimeMs = elapsedMs,
+                bootCount = bootCount,
+                fallbackAlarmId = incomingGen.alarmId,
+                fallbackFireId = incomingGen.fireId,
+                fallbackScheduledAt = incomingGen.scheduledAt
+            )
+            return
+        }
+        if (election !is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.ForegroundOwner ||
+            !election.isRingingEligible
+        ) {
+            recordIncidentAsync(
+                type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                status = AlarmIncidentEvent.STATUS_SKIPPED,
+                reasonCode = "WAKE_CHECK_REFIRE_NOT_FOREGROUND_OR_STALE",
+                source = "AlarmService",
+                alarmId = incomingGen.alarmId,
+                fireId = incomingGen.fireId,
+                scheduledAt = incomingGen.scheduledAt
+            )
+            cleanupRejectedActiveStart(startId)
+            return
+        }
+        val electedSession = election.session
+        val electedGen = AlarmGeneration(
+            electedSession.alarmId,
+            electedSession.canonicalBaseTriggerMs,
+            electedSession.fireId
+        )
+        val refireAuthorized = electedGen.matches(incomingGen) &&
+            (expectedSessionId.isNotBlank() && electedSession.sessionId == expectedSessionId) &&
+            (expectedCycleVersion <= 0L || electedSession.sessionVersion == expectedCycleVersion) &&
+            activeBridge.verifyCanonicalForegroundOwnerStillCurrent(
+                expectedSessionId = electedSession.sessionId,
+                expectedLease = election.ownerLease
+            )
+        if (isServiceDestroyed.get()) {
+            releaseDestroyedServiceLeaseAndCompensate(
+                activeBridge = activeBridge,
+                expectedLease = election.ownerLease,
+                nowWallClockMs = nowWallMs,
+                elapsedRealtimeMs = elapsedMs,
+                bootCount = bootCount,
+                alarmId = electedSession.alarmId,
+                fireId = electedSession.fireId,
+                scheduledAt = electedSession.canonicalBaseTriggerMs
+            )
+            return
+        }
+        if (!refireAuthorized) {
+            recordIncidentAsync(
+                type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                status = AlarmIncidentEvent.STATUS_SKIPPED,
+                reasonCode = "WAKE_CHECK_REFIRE_NOT_FOREGROUND_OR_STALE",
+                source = "AlarmService",
+                alarmId = incomingGen.alarmId,
+                fireId = incomingGen.fireId,
+                scheduledAt = incomingGen.scheduledAt
+            )
+            cleanupRejectedActiveStart(startId)
+            return
+        }
+
+        clearUiSuppressionForNewStart(electedGen)
+        val applied = applyElectedForegroundOwnerLocked(
+            activeBridge = activeBridge,
+            electedSession = electedSession,
+            ownerLease = election.ownerLease,
+            nowWallMs = nowWallMs
+        )
+        if (!applied && !isServiceDestroyed.get() && currentGeneration() == null) {
+            cleanupRejectedActiveStart(startId)
+        }
+    }
+
+    private suspend fun handleActiveBridgeChallengeLifecycleCommand(
+        activeBridge: AlarmSessionRuntimeBridge,
+        actionName: String?,
+        startId: Int,
+        incomingGen: AlarmGeneration,
+        incomingEnvelope: AlarmFireDismissContract.CanonicalEnvelope
+    ) {
+        val currentGen = currentGeneration()
+        val isTerminalOrSuppressed = AlarmServiceCallbackPolicy.defaultTracker.isFinalized(incomingGen) ||
+            isUiSuppressedForGeneration(incomingGen)
+        val cachedSession = currentCanonicalSession
+        val cachedLease = currentCanonicalOwnerLease
+        val ownerCurrent = !isServiceDestroyed.get() &&
+            currentGen?.matches(incomingGen) == true &&
+            !isTerminalOrSuppressed &&
+            cachedSession != null &&
+            cachedSession.sessionState == AlarmSessionState.FIRING.name &&
+            cachedLease != null &&
+            incomingEnvelope.matches(cachedSession) &&
+            activeBridge.verifyCanonicalForegroundOwnerStillCurrent(cachedSession.sessionId, cachedLease) &&
+            incomingEnvelope.matchesOwnerAuthorization(
+                cachedLease,
+                activeBridge.observedSequenceWatermark()
+            )
+        if (!ownerCurrent) {
+            recordIncidentAsync(
+                type = AlarmIncidentEvent.TYPE_USER_ACTION,
+                status = AlarmIncidentEvent.STATUS_SKIPPED,
+                reasonCode = "CHALLENGE_ACTION_REJECTED_AUTHORIZATION",
+                source = "AlarmService",
+                alarmId = incomingGen.alarmId,
+                fireId = incomingGen.fireId,
+                scheduledAt = incomingGen.scheduledAt
+            )
+            if (currentGeneration() == null) {
+                stopSelfIfIdle(startId)
+            }
+            return
+        }
+
+        val (nowWallMs, elapsedMs, bootCount) = resolveCanonicalClockAndBoot()
+        if (nowWallMs <= 0L || elapsedMs < 0L || bootCount <= 0L) {
+            recordIncidentAsync(
+                type = AlarmIncidentEvent.TYPE_USER_ACTION,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = "CANONICAL_CLOCK_OR_BOOT_INVALID",
+                source = "AlarmService",
+                alarmId = incomingGen.alarmId,
+                fireId = incomingGen.fireId,
+                scheduledAt = incomingGen.scheduledAt
+            )
+            return
+        }
+
+        val request = BridgeTerminalRequest(
+            sessionId = cachedSession.sessionId,
+            expectedVersion = cachedSession.sessionVersion,
+            expectedState = cachedSession.sessionState,
+            expectedAdmissionKey = cachedSession.admissionKey,
+            expectedGeneration = cachedSession.generation,
+            expectedRevision = cachedSession.revision,
+            nowWallClockMs = nowWallMs,
+            elapsedRealtimeMs = elapsedMs,
+            bootCount = bootCount,
+            expectedOwnerLease = cachedLease
+        )
+
+        val bridgeOutcome = when (actionName) {
+            ACTION_CHALLENGE_ATTEMPT_PAUSE -> {
+                testOnBridgeBoundaryChecked?.invoke(BridgeAction.CHALLENGE_ATTEMPT_PAUSE, true)
+                activeBridge.onChallengeAttemptPause(request)
+            }
+            ACTION_CHALLENGE_ATTEMPT_RESUME -> {
+                testOnBridgeBoundaryChecked?.invoke(BridgeAction.CHALLENGE_ATTEMPT_RESUME, true)
+                activeBridge.onChallengeAttemptResume(request)
+            }
+            ACTION_CHALLENGE_UNLOCK -> {
+                testOnBridgeBoundaryChecked?.invoke(BridgeAction.CHALLENGE_UNLOCK, true)
+                activeBridge.onChallengeUnlock(request)
+            }
+            else -> return
+        }
+
+        if (bridgeOutcome is SessionBridgeOutcome.CanonicalResult &&
+            bridgeOutcome.outcome is SessionTransitionOutcome.Success
+        ) {
+            val updatedSession = bridgeOutcome.outcome.session
+            currentCanonicalSession = updatedSession
+            currentCanonicalOwnerLease = activeBridge.currentOwnerLeaseOrNull()
+            publishCanonicalEnvelope()
+
+            val alarm = repository.getById(updatedSession.alarmId)?.sanitized()
+            if (alarm != null) {
+                refreshFiringNotification(alarm)
+                if (actionName == ACTION_CHALLENGE_ATTEMPT_PAUSE) {
+                    autoSilenceJob?.cancel()
+                    autoSilenceJob = null
+                } else {
+                    val refreshedLease = currentCanonicalOwnerLease
+                    if (refreshedLease != null) {
+                        scheduleCanonicalAutoEndIfNeeded(
+                            alarm = alarm,
+                            startGen = incomingGen,
+                            activeBridge = activeBridge,
+                            expectedOwnerLease = refreshedLease,
+                            session = updatedSession
+                        )
+                    }
+                }
+            }
+            recordIncidentAsync(
+                type = AlarmIncidentEvent.TYPE_USER_ACTION,
+                status = AlarmIncidentEvent.STATUS_SUCCEEDED,
+                reasonCode = "CHALLENGE_ACTION_${actionName.substringAfterLast('.')}",
+                source = "AlarmService",
+                alarmId = incomingGen.alarmId,
+                fireId = incomingGen.fireId,
+                scheduledAt = incomingGen.scheduledAt
+            )
+        } else {
+            currentCanonicalOwnerLease = activeBridge.currentOwnerLeaseOrNull()
+            publishCanonicalEnvelope()
+            recordIncidentAsync(
+                type = AlarmIncidentEvent.TYPE_USER_ACTION,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = "CHALLENGE_ACTION_CAS_FAILED",
+                source = "AlarmService",
+                alarmId = incomingGen.alarmId,
+                fireId = incomingGen.fireId,
+                scheduledAt = incomingGen.scheduledAt
+            )
+        }
+    }
+
+    private fun parseSnapshotFromSession(
+        session: AlarmSessionEntity
+    ): com.sysadmindoc.alarmclock.data.local.entity.AlarmConfigurationSnapshot? {
+        return runCatching {
+            com.squareup.moshi.Moshi.Builder().build()
+                .adapter(com.sysadmindoc.alarmclock.data.local.entity.AlarmConfigurationSnapshot::class.java)
+                .fromJson(session.configurationSnapshotJson)
+        }.getOrNull()
+    }
+
+    private suspend fun scheduleCanonicalAutoEndIfNeeded(
+        alarm: Alarm,
+        startGen: AlarmGeneration,
+        activeBridge: AlarmSessionRuntimeBridge,
+        expectedOwnerLease: com.sysadmindoc.alarmclock.domain.session.ForegroundOwnerLease,
+        session: AlarmSessionEntity?
+    ) {
+        autoSilenceJob?.cancel()
+        autoSilenceJob = null
+        val targetSession = session ?: currentCanonicalSession ?: return
+        if (targetSession.sessionState != AlarmSessionState.FIRING.name) return
+        if (targetSession.fgTimerState != "RUNNING") return
+
+        val snapshot = parseSnapshotFromSession(targetSession)
+        val isQuick = alarm.isQuickAlarm ||
+            targetSession.originKind.equals("QUICK", ignoreCase = true) ||
+            snapshot?.kind == "QUICK"
+        val budgetMinutes = if (snapshot != null) {
+            if (isQuick) snapshot.quickAutoSilenceMinutes else snapshot.autoSilenceMinutes
+        } else {
+            preferencesManager.getCurrentSettings().autoSilenceMinutes
+        }
+        if (budgetMinutes <= 0) return
+
+        val (_, nowElapsed, nowBoot) = resolveCanonicalClockAndBoot()
+        if (nowBoot <= 0L ||
+            targetSession.fgSegmentBootCount != nowBoot ||
+            targetSession.fgSegmentStartElapsedMs < 0L ||
+            nowElapsed < targetSession.fgSegmentStartElapsedMs
+        ) {
+            return
+        }
+        val budgetMs = budgetMinutes.toLong() * 60_000L
+        val currentTotalElapsed = targetSession.fgAccumulatedElapsedMs +
+            (nowElapsed - targetSession.fgSegmentStartElapsedMs)
+        var remainingMs = (budgetMs - currentTotalElapsed).coerceAtLeast(0L)
+
+        autoSilenceJob = serviceScope.launch {
+            var prematureRetries = 0
+            while (true) {
+                if (remainingMs > 0L) {
+                    kotlinx.coroutines.delay(remainingMs)
+                }
+                var shouldRetry = false
+                activeServiceMutex.withLock {
+                    if (currentCanonicalOwnerLease != expectedOwnerLease ||
+                        !isActiveCanonicalOwner(startGen, activeBridge, expectedOwnerLease)
+                    ) {
+                        return@withLock
+                    }
+                    val activeSession = resolveCanonicalTargetSession(
+                        activeBridge = activeBridge,
+                        incomingGen = startGen
+                    )?.takeIf { it.sessionId == expectedOwnerLease.sessionId } ?: return@withLock
+                    if (activeSession.sessionState != AlarmSessionState.FIRING.name ||
+                        activeSession.fgTimerState != "RUNNING"
+                    ) {
+                        return@withLock
+                    }
+                    val (nowWallMs, elapsedMs, bootCount) = resolveCanonicalClockAndBoot()
+                    if (nowWallMs <= 0L || elapsedMs < 0L || bootCount <= 0L ||
+                        activeSession.fgSegmentBootCount != bootCount ||
+                        activeSession.fgSegmentStartElapsedMs < 0L ||
+                        elapsedMs < activeSession.fgSegmentStartElapsedMs
+                    ) {
+                        return@withLock
+                    }
+                    val totalElapsed = activeSession.fgAccumulatedElapsedMs +
+                        (elapsedMs - activeSession.fgSegmentStartElapsedMs)
+                    if (totalElapsed < budgetMs) {
+                        if (prematureRetries < 3) {
+                            prematureRetries++
+                            remainingMs = (budgetMs - totalElapsed).coerceAtLeast(50L)
+                            shouldRetry = true
+                        }
+                        return@withLock
+                    }
+
+                    testOnBridgeBoundaryChecked?.invoke(BridgeAction.AUTO_END_TIMEOUT, true)
+                    val timeoutOutcome = activeBridge.onAutoEndTimeout(
+                        BridgeTerminalRequest(
+                            sessionId = activeSession.sessionId,
+                            expectedVersion = activeSession.sessionVersion,
+                            expectedState = activeSession.sessionState,
+                            expectedAdmissionKey = activeSession.admissionKey,
+                            expectedGeneration = activeSession.generation,
+                            expectedRevision = activeSession.revision,
+                            nowWallClockMs = nowWallMs,
+                            elapsedRealtimeMs = elapsedMs,
+                            bootCount = bootCount,
+                            expectedOwnerLease = expectedOwnerLease
+                        )
+                    )
+                    if (timeoutOutcome is SessionBridgeOutcome.CanonicalResult &&
+                        timeoutOutcome.outcome is SessionTransitionOutcome.Success
+                    ) {
+                        completeCanonicalAutoEndOrAbsoluteTimeoutLocked(
+                            activeBridge = activeBridge,
+                            startGen = startGen,
+                            committedSession = timeoutOutcome.outcome.session,
+                            autoSilenceMinutes = budgetMinutes.toLong(),
+                            isAutoEnd = true,
+                            nowWallMs = nowWallMs,
+                            elapsedMs = elapsedMs,
+                            bootCount = bootCount
+                        )
+                        return@launch
+                    }
+                    val rejectReason = (timeoutOutcome as? SessionBridgeOutcome.CanonicalResult)
+                        ?.let { it.outcome as? SessionTransitionOutcome.StaleEventRejected }
+                        ?.reason
+                    if (rejectReason == "PREMATURE_AUTO_END" && prematureRetries < 3) {
+                        prematureRetries++
+                        remainingMs = 100L
+                        shouldRetry = true
+                    }
+                }
+                if (!shouldRetry) break
+            }
+        }
+    }
+
+    private fun scheduleCanonicalAbsoluteTimeoutIfNeeded(
+        startGen: AlarmGeneration,
+        activeBridge: AlarmSessionRuntimeBridge,
+        expectedOwnerLease: com.sysadmindoc.alarmclock.domain.session.ForegroundOwnerLease,
+        session: AlarmSessionEntity?
+    ) {
+        absoluteTimeoutJob?.cancel()
+        absoluteTimeoutJob = null
+        val targetSession = session ?: currentCanonicalSession ?: return
+        if (targetSession.sessionState != AlarmSessionState.FIRING.name) return
+
+        val (initialWall, initialElapsed, initialBoot) = resolveCanonicalClockAndBoot()
+        val remainingElapsed = if (initialBoot > 0L &&
+            targetSession.bootCount == initialBoot &&
+            targetSession.createdElapsedRealtimeMs >= 0L &&
+            initialElapsed >= targetSession.createdElapsedRealtimeMs
+        ) {
+            (targetSession.createdElapsedRealtimeMs + 18_000_000L - initialElapsed).coerceAtLeast(0L)
+        } else {
+            null
+        }
+        val remainingWall = if (targetSession.absoluteDeadlineEpochMs > 0L && initialWall > 0L) {
+            (targetSession.absoluteDeadlineEpochMs - initialWall).coerceAtLeast(0L)
+        } else {
+            null
+        }
+        var waitMs = minOf(
+            remainingElapsed ?: Long.MAX_VALUE,
+            remainingWall ?: Long.MAX_VALUE
+        ).let { if (it == Long.MAX_VALUE) 18_000_000L else it }
+
+        absoluteTimeoutJob = serviceScope.launch {
+            var prematureRetries = 0
+            while (true) {
+                if (waitMs > 0L) {
+                    kotlinx.coroutines.delay(waitMs)
+                }
+                var shouldRetry = false
+                activeServiceMutex.withLock {
+                    if (currentCanonicalOwnerLease != expectedOwnerLease ||
+                        !isActiveCanonicalOwner(startGen, activeBridge, expectedOwnerLease)
+                    ) {
+                        return@withLock
+                    }
+                    val activeSession = resolveCanonicalTargetSession(
+                        activeBridge = activeBridge,
+                        incomingGen = startGen
+                    )?.takeIf { it.sessionId == expectedOwnerLease.sessionId } ?: return@withLock
+                    if (activeSession.sessionState != AlarmSessionState.FIRING.name) {
+                        return@withLock
+                    }
+                    val (nowWallMs, elapsedMs, bootCount) = resolveCanonicalClockAndBoot()
+                    if (nowWallMs <= 0L || elapsedMs < 0L || bootCount <= 0L) {
+                        return@withLock
+                    }
+                    val monotonicRem = if (activeSession.bootCount == bootCount &&
+                        activeSession.createdElapsedRealtimeMs >= 0L &&
+                        elapsedMs >= activeSession.createdElapsedRealtimeMs
+                    ) {
+                        (activeSession.createdElapsedRealtimeMs + 18_000_000L - elapsedMs).coerceAtLeast(0L)
+                    } else {
+                        Long.MAX_VALUE
+                    }
+                    val wallRem = if (activeSession.absoluteDeadlineEpochMs > 0L) {
+                        (activeSession.absoluteDeadlineEpochMs - nowWallMs).coerceAtLeast(0L)
+                    } else {
+                        Long.MAX_VALUE
+                    }
+                    val minRem = minOf(monotonicRem, wallRem)
+                    if (minRem > 0L && minRem != Long.MAX_VALUE) {
+                        if (prematureRetries < 3) {
+                            prematureRetries++
+                            waitMs = minRem.coerceAtLeast(50L)
+                            shouldRetry = true
+                        }
+                        return@withLock
+                    }
+
+                    testOnBridgeBoundaryChecked?.invoke(BridgeAction.ABSOLUTE_TIMEOUT, true)
+                    val timeoutOutcome = activeBridge.onAbsoluteTimeout(
+                        request = BridgeTerminalRequest(
+                            sessionId = activeSession.sessionId,
+                            expectedVersion = activeSession.sessionVersion,
+                            expectedState = activeSession.sessionState,
+                            expectedAdmissionKey = activeSession.admissionKey,
+                            expectedGeneration = activeSession.generation,
+                            expectedRevision = activeSession.revision,
+                            nowWallClockMs = nowWallMs,
+                            elapsedRealtimeMs = elapsedMs,
+                            bootCount = bootCount,
+                            expectedOwnerLease = expectedOwnerLease
+                        ),
+                        reason = "ABSOLUTE_TIMEOUT"
+                    )
+                    if (timeoutOutcome is SessionBridgeOutcome.CanonicalResult &&
+                        timeoutOutcome.outcome is SessionTransitionOutcome.Success
+                    ) {
+                        completeCanonicalAutoEndOrAbsoluteTimeoutLocked(
+                            activeBridge = activeBridge,
+                            startGen = startGen,
+                            committedSession = timeoutOutcome.outcome.session,
+                            autoSilenceMinutes = 300L,
+                            isAutoEnd = false,
+                            nowWallMs = nowWallMs,
+                            elapsedMs = elapsedMs,
+                            bootCount = bootCount
+                        )
+                        return@launch
+                    }
+                }
+                if (!shouldRetry) break
+            }
+        }
+    }
+
+    private suspend fun completeCanonicalAutoEndOrAbsoluteTimeoutLocked(
+        activeBridge: AlarmSessionRuntimeBridge,
+        startGen: AlarmGeneration,
+        committedSession: AlarmSessionEntity,
+        autoSilenceMinutes: Long,
+        isAutoEnd: Boolean,
+        nowWallMs: Long,
+        elapsedMs: Long,
+        bootCount: Long
+    ) {
+        withContext(NonCancellable) {
+            if (isAutoEnd) {
+                absoluteTimeoutJob?.cancel()
+                absoluteTimeoutJob = null
+            } else {
+                autoSilenceJob?.cancel()
+                autoSilenceJob = null
+            }
+            val missedAlarm = repository.getById(startGen.alarmId)?.sanitized()
+            if (missedAlarm != null) {
+                eventRepository.record(
+                    AlarmFireDismissContract.alarmEvent(
+                        alarm = missedAlarm,
+                        scheduledAt = committedSession.canonicalBaseTriggerMs,
+                        firedAt = alarmFiredAt,
+                        action = com.sysadmindoc.alarmclock.data.local.entity.AlarmEvent.ACTION_MISSED,
+                        actionAt = nowWallMs,
+                        snoozeCount = currentSnoozeCount
+                    )
+                )
+                recordIncident(
+                    type = AlarmIncidentEvent.TYPE_AUTO_SILENCE,
+                    status = AlarmIncidentEvent.STATUS_SUCCEEDED,
+                    reasonCode = if (isAutoEnd) {
+                        "AUTO_SILENCED_AFTER_${autoSilenceMinutes}_MINUTES"
+                    } else {
+                        "ABSOLUTE_TIMEOUT_5H"
+                    },
+                    source = "AlarmService",
+                    alarmId = startGen.alarmId,
+                    fireId = startGen.fireId,
+                    scheduledAt = startGen.scheduledAt
+                )
+                webhookService.fireAsync(
+                    event = WebhookEvent.AlarmMissed,
+                    alarmId = missedAlarm.id,
+                    label = missedAlarm.label,
+                    timeFormatted = wireAlarmTime(missedAlarm),
+                    scheduledForMillis = startGen.scheduledAt,
+                    fireId = startGen.fireId
+                )
+                AlarmBroadcastContract.send(
+                    this@AlarmService,
+                    AlarmBroadcastContract.ACTION_ALARM_MISSED,
+                    alarmId = missedAlarm.id,
+                    label = missedAlarm.label,
+                    displayTime = wireAlarmTime(missedAlarm),
+                    fireId = startGen.fireId
+                )
+                showMissedNotification(missedAlarm, autoSilenceMinutes)
+            }
+
+            val priorCanonicalOriginKind = currentCanonicalSession?.originKind
+            val refireAtSilence = currentWakeConfirmRefireCount
+            markActionUiClosing(startGen, if (isAutoEnd) "AUTO_SILENCED" else "ABSOLUTE_TIMEOUT")
+            clearFallbackPosted(startGen)
+            cancelGuardianWork(startGen.alarmId, startGen.scheduledAt)
+            clearAlarmRuntimeState(startGen.alarmId)
+            currentCanonicalSession = null
+            currentCanonicalOwnerLease = null
+            publishCanonicalEnvelope()
+            currentWakeConfirmRefireCount = 0
+            currentSnoozeCount = 0
+            currentAlarmId = -1
+            currentScheduledAt = 0L
+            currentFireId = ""
+            currentAlarmDbGeneration = 0
+            isCurrentStartSnoozeRefire = false
+            lastForegroundFsiGen = null
+
+            val activeNonceAtSilence = currentActiveNonce
+            val unlockedNonceAtSilence = currentUnlockedClaimNonce
+            retireTerminalClaimOnAction(
+                key = OutputOccurrenceKey(startGen.alarmId, startGen.scheduledAt, refireAtSilence),
+                outcome = LegacyTerminalOutcome.CONSUMED_AUTO_SILENCED,
+                activeNonce = activeNonceAtSilence,
+                unlockedNonce = unlockedNonceAtSilence,
+                wakeConfirm = null
+            )
+            currentActiveNonce = null
+            currentClaimNonce = null
+            currentUnlockedClaimNonce = null
+            updateActiveAlarm(null, targetGen = startGen)
+            val isQuickTerminal = missedAlarm?.isQuickAlarm ?: priorCanonicalOriginKind.equals("QUICK", ignoreCase = true)
+            if (isQuickTerminal) {
+                val quickDeleted = resolveQuickAlarmScheduler().deleteCompletedQuickIfIdentityMatches(
+                    startGen.alarmId,
+                    startGen.scheduledAt
+                )
+                if (!quickDeleted) {
+                    recordIncident(
+                        type = AlarmIncidentEvent.TYPE_AUTO_SILENCE,
+                        status = AlarmIncidentEvent.STATUS_FAILED,
+                        reasonCode = "QUICK_COMPLETED_CLEANUP_FAILED",
+                        source = "AlarmService",
+                        alarmId = startGen.alarmId,
+                        fireId = startGen.fireId,
+                        scheduledAt = startGen.scheduledAt
+                    )
+                }
+            } else {
+                alarmScheduler.handleAlarmFired(startGen.alarmId, startGen.scheduledAt)
+            }
+            wearNextAlarmBridge.publishAlarmIdle(startGen.alarmId)
+            withContext(Dispatchers.Main.immediate) {
+                stopAlarmPlayback(startGen)
+                promoteNextCanonicalForegroundOrStop(
+                    activeBridge = activeBridge,
+                    endedAlarmId = startGen.alarmId
+                )
+            }
+        }
+    }
+
     /**
      * Completes the lifecycle of an alarm that was still ringing when a
      * different alarm's ACTION_START_ALARM preempted it: records the missed
@@ -4308,6 +9091,8 @@ class AlarmService : Service() {
                 Log.i(TAG, "Skipping duplicate preemption finalization for $preemptedGen")
                 return
             }
+            // Canonical Session Bridge boundary (R3-P3-B): strictly OFF in production (no active writes)
+            checkCanonicalSessionBridgeBoundary(BridgeAction.SUPERSEDE)
 
             val alarm = repository.getById(alarmId)?.sanitized()
             if (alarm != null) {
@@ -4519,16 +9304,40 @@ class AlarmService : Service() {
         nm.notify(MISSED_NOTIFICATION_ID, notification)
     }
 
-    private fun startFlashlightStrobe(plan: AlarmFlashlightStrobePlan) {
+    private fun startFlashlightStrobe(
+        plan: AlarmFlashlightStrobePlan,
+        startGen: AlarmGeneration,
+        expectedDeliveryEpoch: Long,
+        activeBridge: AlarmSessionRuntimeBridge? = null,
+        expectedOwnerLease: com.sysadmindoc.alarmclock.domain.session.ForegroundOwnerLease? = null
+    ) {
         try {
             val cameraManager = getSystemService(Context.CAMERA_SERVICE) as android.hardware.camera2.CameraManager
             val cameraId = cameraManager.cameraIdList.firstOrNull() ?: return
             flashlightJob = serviceScope.launch {
                 try {
-                    while (isActive) {
+                    while (
+                        isActive &&
+                        isDeliveryEpochCurrent(expectedDeliveryEpoch, startGen) &&
+                        isPlaybackOwnerStillCurrent() &&
+                        isActiveCanonicalOwner(startGen, activeBridge, expectedOwnerLease)
+                    ) {
                         try {
+                            if (!isDeliveryEpochCurrent(expectedDeliveryEpoch, startGen) ||
+                                !isPlaybackOwnerStillCurrent() ||
+                                !isActiveCanonicalOwner(startGen, activeBridge, expectedOwnerLease)
+                            ) break
                             cameraManager.setTorchMode(cameraId, true)
                             delay(plan.onMillis)
+                            if (!isDeliveryEpochCurrent(expectedDeliveryEpoch, startGen) ||
+                                !isPlaybackOwnerStillCurrent() ||
+                                !isActiveCanonicalOwner(startGen, activeBridge, expectedOwnerLease)
+                            ) {
+                                if (currentGeneration()?.matches(startGen) != false) {
+                                    cameraManager.setTorchMode(cameraId, false)
+                                }
+                                break
+                            }
                             cameraManager.setTorchMode(cameraId, false)
                             delay(plan.offMillis)
                         } catch (_: Exception) {
@@ -4539,14 +9348,24 @@ class AlarmService : Service() {
                     }
                 } finally {
                     // v1.5.1: Always ensure the torch ends up OFF, even if the
-                    // loop broke after a successful "on" call.
-                    try { cameraManager.setTorchMode(cameraId, false) } catch (_: Exception) {}
+                    // loop broke after a successful "on" call, unless a newer owner replaced us.
+                    val activeGen = currentGeneration()
+                    if (activeGen == null || activeGen.matches(startGen)) {
+                        try { cameraManager.setTorchMode(cameraId, false) } catch (_: Exception) {}
+                    }
                 }
             }
         } catch (_: Exception) {}
     }
 
     private fun stopAlarmPlayback(targetGen: AlarmGeneration? = null) {
+        val activeGen = currentGeneration()
+        if (targetGen != null && activeGen != null && !activeGen.matches(targetGen)) {
+            Log.i(TAG, "Ignoring stale stopAlarmPlayback for $targetGen; active generation is $activeGen")
+            return
+        }
+        deliveryEpoch.incrementAndGet()
+        shutdownAllActiveTts()
         testAudioStarted.set(false)
         testVibrationStarted.set(false)
         currentActiveNonce?.let { nonce ->
@@ -4661,6 +9480,7 @@ class AlarmService : Service() {
      * tactile wake cues don't interrupt the call audio.
      */
     private fun applyCallStateMute(state: Int) {
+        if (!isPlaybackOwnerStillCurrent() || alarmPlayback == null) return
         val onCall = state == TelephonyManager.CALL_STATE_OFFHOOK ||
             state == TelephonyManager.CALL_STATE_RINGING
         if (onCall && !callMutedAudio) {
@@ -4684,12 +9504,50 @@ class AlarmService : Service() {
     }
 
     override fun onDestroy() {
+        isServiceDestroyed.set(true)
+        deliveryEpoch.incrementAndGet()
+        shutdownAllActiveTts()
         try {
             coldStartClaimedGenerations.clear()
             val destroyGen = currentGeneration()
             autoSilenceJob?.cancel()
+            autoSilenceJob = null
+            absoluteTimeoutJob?.cancel()
+            absoluteTimeoutJob = null
             backupSoundJob?.cancel()
             flashlightJob?.cancel()
+            val destroyLease = currentCanonicalOwnerLease
+            if (currentAlarmId > 0L && currentScheduledAt > 0L) {
+                val destroyKey = OutputOccurrenceKey(
+                    alarmId = currentAlarmId,
+                    scheduledAt = currentScheduledAt,
+                    refireCount = currentWakeConfirmRefireCount
+                )
+                if (getGate().isEnabled || currentActiveNonce != null || currentClaimNonce != null) {
+                    com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.markActiveClaimUnknownOnDestroy(
+                        context = this,
+                        key = destroyKey,
+                        keyName = com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.KEY_LEGACY_CLAIM_STORE_PAYLOAD
+                    )
+                    currentActiveNonce?.let { nonce ->
+                        getGate().arbiter.releaseIfMatches(destroyKey, nonce)
+                    }
+                    currentActiveNonce = null
+                    currentClaimNonce = null
+                }
+                if (currentUnlockedClaimNonce != null) {
+                    com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.markActiveClaimUnknownOnDestroy(
+                        context = this,
+                        key = destroyKey,
+                        keyName = com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.KEY_UNLOCKED_LEGACY_CLAIM
+                    )
+                    currentUnlockedClaimNonce = null
+                }
+            }
+            currentCanonicalSession = null
+            currentCanonicalOwnerLease = null
+            publishCanonicalEnvelope()
+            resolveActiveSessionBridge()?.releaseOwnerLeaseOnServiceDestroy(destroyLease, serviceInstanceToken)
             stopAlarmPlayback(destroyGen)
         } finally {
             releaseWakeLockSafely()

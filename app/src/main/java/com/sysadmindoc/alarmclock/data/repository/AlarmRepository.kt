@@ -14,18 +14,36 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import com.sysadmindoc.alarmclock.domain.projection.InvalidationReason
 import com.sysadmindoc.alarmclock.domain.projection.UpcomingScheduleReconcileCoordinator
+import com.sysadmindoc.alarmclock.domain.session.SessionRuntimeBridgeAuthority
 import javax.inject.Inject
 import javax.inject.Singleton
 
 class StaleAlarmException(message: String) : IllegalStateException(message)
+
+class ActiveSessionMutationBlockedException(
+    val alarmId: Long,
+    message: String = "Cannot modify alarm $alarmId while a canonical session is active"
+) : IllegalStateException(message)
 
 @Singleton
 class AlarmRepository @Inject constructor(
     val database: AlarmDatabase,
     private val dao: AlarmDao,
     private val groupDao: AlarmGroupDao,
-    private val coordinator: UpcomingScheduleReconcileCoordinator? = null
+    private val coordinator: UpcomingScheduleReconcileCoordinator? = null,
+    private val sessionBridgeAuthority: SessionRuntimeBridgeAuthority? = null
 ) {
+    private suspend fun ensureNoActiveCanonicalSessionInTx(alarmId: Long, operation: String) {
+        if (sessionBridgeAuthority?.isBridgeActive() == true && alarmId > 0L) {
+            val active = database.alarmSessionDao().getActiveSessionsForAlarm(alarmId)
+            if (active.isNotEmpty()) {
+                throw ActiveSessionMutationBlockedException(
+                    alarmId = alarmId,
+                    message = "Cannot $operation alarm $alarmId while canonical session ${active.first().sessionId} is active (${active.first().sessionState})"
+                )
+            }
+        }
+    }
     var clockMillis: () -> Long = { System.currentTimeMillis() }
     fun observeAll(): Flow<List<Alarm>> = dao.observeAll()
     fun observeEnabled(): Flow<List<Alarm>> = dao.observeEnabled()
@@ -54,6 +72,23 @@ class AlarmRepository @Inject constructor(
     suspend fun getAll(): List<Alarm> = dao.getAll()
     suspend fun getAllNormalAlarms(): List<Alarm> = dao.getAll().filter { it.kind == Alarm.KIND_NORMAL || it.kind.isBlank() }
     suspend fun getPendingQuickAlarms(): List<Alarm> = dao.getPendingQuickAlarms()
+    suspend fun disableQuickIfIdentityMatches(id: Long, expectedTriggerEpochMs: Long): Int =
+        dao.disableQuickIfIdentityMatches(id, expectedTriggerEpochMs)
+
+    suspend fun deleteQuickIfIdentityMatches(id: Long, expectedTriggerEpochMs: Long): Int {
+        if (id <= 0L || expectedTriggerEpochMs <= 0L) return 0
+        val deletedRows = database.withTransaction {
+            val rows = dao.deleteQuickIfIdentityMatches(id, expectedTriggerEpochMs)
+            if (rows > 0) {
+                database.scheduleExceptionDao().deleteForAlarm(id)
+            }
+            rows
+        }
+        if (deletedRows > 0) {
+            coordinator?.invalidateAlarm(id, InvalidationReason.ALARM_DEFINITION_CHANGED)
+        }
+        return deletedRows
+    }
     suspend fun getAuthorityByAlarmId(alarmId: Long) = database.scheduleAuthorityDao().getAuthorityByAlarmId(alarmId)
     fun issuedOccurrenceDao(): com.sysadmindoc.alarmclock.data.local.IssuedOccurrenceDao = database.issuedOccurrenceDao()
     fun durableOperationIntentDao(): com.sysadmindoc.alarmclock.data.local.DurableOperationIntentDao = database.durableOperationIntentDao()
@@ -62,6 +97,9 @@ class AlarmRepository @Inject constructor(
         alarm.requireValidHolidayPolicy()
         val savedId = database.withTransaction {
             val isTrueNewAlarm = (alarm.id == 0L)
+            if (!isTrueNewAlarm && alarm.id > 0L) {
+                ensureNoActiveCanonicalSessionInTx(alarm.id, "save")
+            }
             val existing = if (!isTrueNewAlarm) dao.getById(alarm.id) else null
             val versioned = prepareVersionedAlarmForSave(alarm, existing)
             val sanitized = versioned.sanitized()
@@ -150,6 +188,7 @@ class AlarmRepository @Inject constructor(
     suspend fun update(alarm: Alarm) {
         alarm.requireValidHolidayPolicy()
         database.withTransaction {
+            ensureNoActiveCanonicalSessionInTx(alarm.id, "update")
             val existing = if (alarm.id != 0L) dao.getById(alarm.id) else null
             val versioned = prepareVersionedAlarmForUpdate(alarm, existing)
             val sanitized = versioned.sanitized()
@@ -163,6 +202,7 @@ class AlarmRepository @Inject constructor(
     ): LegacyV1CancelWitnessPersistResult {
         alarm.requireValidHolidayPolicy()
         val result = database.withTransaction {
+            ensureNoActiveCanonicalSessionInTx(alarm.id, "disable")
             val existing = if (alarm.id != 0L) dao.getById(alarm.id) else null
             val versioned = prepareVersionedAlarmForUpdate(alarm, existing)
             val sanitized = versioned.sanitized()
@@ -480,6 +520,9 @@ class AlarmRepository @Inject constructor(
 
     suspend fun deleteGroupWithAlarms(groupName: String) {
         database.withTransaction {
+            dao.getAlarmsByGroup(groupName).forEach { alarm ->
+                ensureNoActiveCanonicalSessionInTx(alarm.id, "delete group")
+            }
             dao.clearGroupFromAlarms(groupName)
             groupDao.delete(AlarmGroup(groupName))
         }
@@ -534,6 +577,7 @@ class AlarmRepository @Inject constructor(
     }
     suspend fun delete(alarm: Alarm) {
         database.withTransaction {
+            ensureNoActiveCanonicalSessionInTx(alarm.id, "delete")
             database.scheduleExceptionDao().deleteForAlarm(alarm.id)
             dao.delete(alarm)
         }
@@ -542,6 +586,7 @@ class AlarmRepository @Inject constructor(
 
     suspend fun deleteById(id: Long) {
         database.withTransaction {
+            ensureNoActiveCanonicalSessionInTx(id, "delete")
             database.scheduleExceptionDao().deleteForAlarm(id)
             dao.deleteById(id)
         }
@@ -550,6 +595,7 @@ class AlarmRepository @Inject constructor(
 
     suspend fun deleteWithCleanup(alarm: Alarm) {
         database.withTransaction {
+            ensureNoActiveCanonicalSessionInTx(alarm.id, "delete")
             database.scheduleExceptionDao().deleteForAlarm(alarm.id)
             dao.delete(alarm)
             val groupName = alarm.group
@@ -562,6 +608,7 @@ class AlarmRepository @Inject constructor(
 
     suspend fun setEnabled(id: Long, enabled: Boolean, nextTrigger: Long) {
         database.withTransaction {
+            ensureNoActiveCanonicalSessionInTx(id, if (enabled) "enable" else "disable")
             dao.setEnabled(id, enabled, nextTrigger)
 
             val authorityDao = database.scheduleAuthorityDao()
@@ -593,6 +640,7 @@ class AlarmRepository @Inject constructor(
             val alarms = alarmIds.mapNotNull { dao.getById(it) }
             for (alarm in alarms) {
                 if (alarm.isQuickAlarm) continue
+                ensureNoActiveCanonicalSessionInTx(alarm.id, if (enabled) "enable" else "disable")
                 val nextTrigger = if (enabled) triggerTimeCalculator(alarm) else 0L
                 val updatedAlarm = alarm.copy(isEnabled = enabled, nextTriggerTime = nextTrigger)
                 dao.update(updatedAlarm)
@@ -706,6 +754,9 @@ class AlarmRepository @Inject constructor(
 
     suspend fun updateAlarmsEnabledTransaction(alarms: List<Alarm>) {
         database.withTransaction {
+            alarms.forEach { alarm ->
+                ensureNoActiveCanonicalSessionInTx(alarm.id, if (alarm.isEnabled) "enable" else "disable")
+            }
             dao.updateAlarmsEnabled(alarms)
         }
     }

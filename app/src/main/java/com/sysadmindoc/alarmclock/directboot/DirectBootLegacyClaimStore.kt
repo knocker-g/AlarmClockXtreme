@@ -212,10 +212,39 @@ sealed class LegacyMigrationResult {
     data class Rejected(val reason: String) : LegacyMigrationResult()
 }
 
+internal enum class QuickClaimOutputStatus {
+    NONE_OR_PRE_OUTPUT,
+    OUTPUT_OBSERVED_OR_CONSUMED,
+    UNCERTAIN_OR_CORRUPT
+}
+
+internal sealed class CrossLaneLegacyClaimStatus {
+    object Clear : CrossLaneLegacyClaimStatus()
+    data class BlockedByClaim(val keyName: String, val record: LegacyClaimRecord) : CrossLaneLegacyClaimStatus()
+    data class StorageUnverifiable(
+        val storeDomain: String,
+        val reason: String,
+        val isUnsupportedSchema: Boolean = false,
+        val foundVersion: Int = 0,
+        val expectedVersion: Int = 0
+    ) : CrossLaneLegacyClaimStatus()
+}
+
+internal sealed class UnlockedNormalReserveResult {
+    data class Reserved(val claimNonce: String, val key: OutputOccurrenceKey) : UnlockedNormalReserveResult()
+    data class Rejected(val reason: String) : UnlockedNormalReserveResult()
+}
+
+internal sealed class QuickAtomicCommitResult {
+    data class Committed(val claimNonce: String, val recordId: String) : QuickAtomicCommitResult()
+    data class Rejected(val reason: String) : QuickAtomicCommitResult()
+}
+
 object DirectBootLegacyClaimStore {
     private const val TAG = "DirectBootLegacyClaimStore"
     const val PREFS_NAME = "direct_boot_next_alarm"
     const val KEY_LEGACY_CLAIM_STORE_PAYLOAD = "direct_boot_legacy_claim_store_payload"
+    const val KEY_UNLOCKED_LEGACY_CLAIM = "direct_boot_unlocked_legacy_claim_store_payload"
     const val MAX_CAPACITY = 32
     const val CURRENT_SCHEMA_VERSION = 1
 
@@ -243,7 +272,9 @@ object DirectBootLegacyClaimStore {
 
     @VisibleForTesting
     internal fun prefs(context: Context): SharedPreferences {
-        val storageContext = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
+        val storageContext = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N &&
+            !context.isDeviceProtectedStorage
+        ) {
             context.createDeviceProtectedStorageContext()
         } else {
             context
@@ -251,9 +282,16 @@ object DirectBootLegacyClaimStore {
         return storageContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     }
 
-    fun inspectStorageState(context: Context): LegacyClaimStorageState {
+    fun inspectStorageState(context: Context): LegacyClaimStorageState =
+        inspectStorageStateForKey(context, KEY_LEGACY_CLAIM_STORE_PAYLOAD)
+
+    fun inspectUnlockedStorageState(context: Context): LegacyClaimStorageState =
+        inspectStorageStateForKey(context, KEY_UNLOCKED_LEGACY_CLAIM)
+
+    internal fun inspectStorageStateForKey(context: Context, keyName: String): LegacyClaimStorageState {
         val raw = try {
-            readbackSeam(prefs(context))
+            val p = prefs(context)
+            if (keyName == KEY_LEGACY_CLAIM_STORE_PAYLOAD) readbackSeam(p) else p.getString(keyName, null)
         } catch (e: Exception) {
             return LegacyClaimStorageState.Corrupt("Readback failed: ${e.message}")
         } ?: return LegacyClaimStorageState.Absent
@@ -298,6 +336,58 @@ object DirectBootLegacyClaimStore {
             }
         } catch (e: Exception) {
             LegacyClaimStorageState.Corrupt(e.message ?: "Malformed JSON payload")
+        }
+    }
+
+    internal fun inspectQuickClaimOutputStatus(
+        context: Context,
+        alarmId: Long,
+        scheduledAt: Long
+    ): QuickClaimOutputStatus {
+        if (alarmId <= 0L || scheduledAt <= 0L) {
+            return QuickClaimOutputStatus.NONE_OR_PRE_OUTPUT
+        }
+        synchronized(storageLock) {
+            var observed = false
+            val keys = listOf(KEY_LEGACY_CLAIM_STORE_PAYLOAD, KEY_UNLOCKED_LEGACY_CLAIM)
+            for (keyName in keys) {
+                when (val state = inspectStorageStateForKey(context, keyName)) {
+                    is LegacyClaimStorageState.Corrupt,
+                    is LegacyClaimStorageState.UnsupportedSchema ->
+                        return QuickClaimOutputStatus.UNCERTAIN_OR_CORRUPT
+                    is LegacyClaimStorageState.Absent,
+                    is LegacyClaimStorageState.ValidEmpty -> Unit
+                    is LegacyClaimStorageState.ValidWithRecords -> {
+                        val matching = state.records.filter {
+                            it.alarmId == alarmId && it.scheduledAt == scheduledAt
+                        }
+                        if (matching.any { it.state == LegacyClaimState.UNKNOWN }) {
+                            return QuickClaimOutputStatus.UNCERTAIN_OR_CORRUPT
+                        }
+                        if (matching.any { rec ->
+                                rec.state == LegacyClaimState.OUTPUT_OBSERVED || (
+                                    rec.state == LegacyClaimState.TERMINAL &&
+                                        rec.terminalOutcome in setOf(
+                                            LegacyTerminalOutcome.CONSUMED_DISMISSED,
+                                            LegacyTerminalOutcome.CONSUMED_SNOOZED,
+                                            LegacyTerminalOutcome.CONSUMED_AUTO_SILENCED,
+                                            LegacyTerminalOutcome.CONSUMED_PREEMPTED,
+                                            LegacyTerminalOutcome.RECONCILED_CE,
+                                            LegacyTerminalOutcome.MIGRATED_RETIRED
+                                        )
+                                    )
+                            }
+                        ) {
+                            observed = true
+                        }
+                    }
+                }
+            }
+            return if (observed) {
+                QuickClaimOutputStatus.OUTPUT_OBSERVED_OR_CONSUMED
+            } else {
+                QuickClaimOutputStatus.NONE_OR_PRE_OUTPUT
+            }
         }
     }
 
@@ -692,6 +782,574 @@ object DirectBootLegacyClaimStore {
         }
     }
 
+    internal fun inspectCrossLaneLegacyClaimStatusLocked(
+        context: Context,
+        alarmId: Long,
+        triggerTime: Long
+    ): CrossLaneLegacyClaimStatus {
+        synchronized(storageLock) {
+            val stores = listOf(
+                KEY_LEGACY_CLAIM_STORE_PAYLOAD to "LegacyClaim",
+                KEY_UNLOCKED_LEGACY_CLAIM to "UnlockedLegacyClaim"
+            )
+            for ((keyName, domain) in stores) {
+                when (val state = inspectStorageStateForKey(context, keyName)) {
+                    is LegacyClaimStorageState.Corrupt ->
+                        return CrossLaneLegacyClaimStatus.StorageUnverifiable(domain, state.reason)
+                    is LegacyClaimStorageState.UnsupportedSchema ->
+                        return CrossLaneLegacyClaimStatus.StorageUnverifiable(
+                            storeDomain = domain,
+                            reason = "Unsupported schema ${state.foundVersion}",
+                            isUnsupportedSchema = true,
+                            foundVersion = state.foundVersion,
+                            expectedVersion = state.expectedVersion
+                        )
+                    is LegacyClaimStorageState.ValidWithRecords -> {
+                        val blocking = state.records.firstOrNull {
+                            it.alarmId == alarmId &&
+                                it.scheduledAt == triggerTime &&
+                                it.state != LegacyClaimState.TERMINAL
+                        }
+                        if (blocking != null) {
+                            return CrossLaneLegacyClaimStatus.BlockedByClaim(keyName, blocking)
+                        }
+                    }
+                    is LegacyClaimStorageState.Absent,
+                    is LegacyClaimStorageState.ValidEmpty -> Unit
+                }
+            }
+            return CrossLaneLegacyClaimStatus.Clear
+        }
+    }
+
+    internal fun inspectV2CrossLaneBlockingLocked(
+        context: Context,
+        alarmId: Long,
+        triggerTime: Long,
+        deliveryKind: String = DirectBootDeliveryRecord.KIND_NORMAL
+    ): String? {
+        synchronized(storageLock) {
+            when (val queueState = DirectBootAlarmCache.inspectQueueStorageState(context)) {
+                is QueueStorageState.Absent,
+                is QueueStorageState.ValidEmpty -> Unit
+                is QueueStorageState.Corrupt ->
+                    return "V2 queue corrupt: ${queueState.reason}"
+                is QueueStorageState.UnsupportedSchema ->
+                    return "V2 queue unsupported schema: ${queueState.foundVersion}"
+                is QueueStorageState.ValidWithItems -> {
+                    if (queueState.items.any { it.alarmId == alarmId && it.triggerTime == triggerTime }) {
+                        return "Occurrence present in V2 candidate queue"
+                    }
+                }
+            }
+
+            when (val ownerState = DirectBootDurableOwnerStore.read(context)) {
+                is OwnerReadResult.Absent -> Unit
+                is OwnerReadResult.Corrupt ->
+                    return "V2 durable owner corrupt: ${ownerState.reason}"
+                is OwnerReadResult.UnsupportedSchema ->
+                    return "V2 durable owner unsupported schema: ${ownerState.foundVersion}"
+                is OwnerReadResult.Success -> {
+                    val owner = ownerState.owner
+                    val inClaim = owner.handoverClaim?.let { it.alarmId == alarmId && it.triggerTime == triggerTime } ?: false
+                    val inSession = owner.activeSession?.let { it.alarmId == alarmId && it.triggerTime == triggerTime } ?: false
+                    if (inClaim || inSession) {
+                        return "Occurrence owned by V2 DurableOwner"
+                    }
+                }
+            }
+
+            when (val ledgerState = DirectBootDeliveryLedger.inspectStorageState(context)) {
+                is LedgerStorageState.Absent,
+                is LedgerStorageState.ValidEmpty -> Unit
+                is LedgerStorageState.Corrupt ->
+                    return "DeliveryLedger corrupt: ${ledgerState.reason}"
+                is LedgerStorageState.UnsupportedSchema ->
+                    return "DeliveryLedger unsupported schema: ${ledgerState.foundVersion}"
+                is LedgerStorageState.ValidWithRecords -> {
+                    val blocked = if (deliveryKind == DirectBootDeliveryRecord.KIND_QUICK) {
+                        ledgerState.records.any {
+                            it.kind == DirectBootDeliveryRecord.KIND_QUICK &&
+                                it.alarmId == alarmId &&
+                                it.triggerTime == triggerTime
+                        }
+                    } else {
+                        ledgerState.records.any {
+                            it.alarmId == alarmId && it.triggerTime == triggerTime
+                        }
+                    }
+                    if (blocked) {
+                        return "Occurrence already recorded in DeliveryLedger"
+                    }
+                }
+            }
+
+            when (val missedState = DirectBootMissedStore.readUnacknowledgedRecords(context)) {
+                is MissedStoreStorageState.Absent,
+                is MissedStoreStorageState.ValidEmpty -> Unit
+                is MissedStoreStorageState.Corrupt ->
+                    return "V2 missed store corrupt: ${missedState.reason}"
+                is MissedStoreStorageState.UnsupportedSchema ->
+                    return "V2 missed store unsupported schema: ${missedState.foundVersion}"
+                is MissedStoreStorageState.PersistenceUncertain ->
+                    return "V2 missed store uncertain: ${missedState.reason}"
+                is MissedStoreStorageState.ValidWithRecords -> {
+                    if (missedState.records.any { it.alarmId == alarmId && it.triggerTime == triggerTime }) {
+                        return "Occurrence recorded in V2 MissedStore"
+                    }
+                }
+            }
+
+            when (val witnessState = DirectBootFiredWitnessLedger.readWitnesses(context)) {
+                is WitnessLedgerState.Absent,
+                is WitnessLedgerState.ValidEmpty -> Unit
+                is WitnessLedgerState.Corrupt ->
+                    return "V2 witness ledger corrupt: ${witnessState.reason}"
+                is WitnessLedgerState.UnsupportedSchema ->
+                    return "V2 witness ledger unsupported schema: ${witnessState.foundVersion}"
+                is WitnessLedgerState.ValidWithRecords -> {
+                    if (witnessState.records.any { it.alarmId == alarmId && it.triggerTime == triggerTime }) {
+                        return "Occurrence recorded in V2 FiredWitnessLedger"
+                    }
+                }
+            }
+
+            return null
+        }
+    }
+
+    internal fun reserveUnlockedNormalClaim(
+        context: Context,
+        alarmId: Long,
+        scheduledAt: Long,
+        source: LegacyClaimSource,
+        claimNonce: String,
+        processSessionToken: String,
+        bootCount: Long
+    ): UnlockedNormalReserveResult {
+        if (alarmId <= 0L || scheduledAt <= 0L || claimNonce.isBlank() || processSessionToken.isBlank() || bootCount < 0L) {
+            return UnlockedNormalReserveResult.Rejected("Invalid occurrence or provenance")
+        }
+        val key = OutputOccurrenceKey(alarmId, scheduledAt, 0)
+        synchronized(storageLock) {
+            inspectV2CrossLaneBlockingLocked(context, alarmId, scheduledAt, DirectBootDeliveryRecord.KIND_NORMAL)?.let {
+                return UnlockedNormalReserveResult.Rejected(it)
+            }
+
+            when (val gated = inspectStorageStateForKey(context, KEY_LEGACY_CLAIM_STORE_PAYLOAD)) {
+                is LegacyClaimStorageState.Corrupt ->
+                    return UnlockedNormalReserveResult.Rejected("Gated claim store corrupt: ${gated.reason}")
+                is LegacyClaimStorageState.UnsupportedSchema ->
+                    return UnlockedNormalReserveResult.Rejected("Gated claim store unsupported schema: ${gated.foundVersion}")
+                is LegacyClaimStorageState.ValidWithRecords -> {
+                    if (gated.records.any { it.key == key }) {
+                        return UnlockedNormalReserveResult.Rejected("Occurrence $key already claimed in gated store")
+                    }
+                }
+                is LegacyClaimStorageState.Absent,
+                is LegacyClaimStorageState.ValidEmpty -> Unit
+            }
+
+            val currentUnlocked = when (val unlocked = inspectStorageStateForKey(context, KEY_UNLOCKED_LEGACY_CLAIM)) {
+                is LegacyClaimStorageState.Absent,
+                is LegacyClaimStorageState.ValidEmpty -> emptyList()
+                is LegacyClaimStorageState.ValidWithRecords -> unlocked.records
+                is LegacyClaimStorageState.Corrupt ->
+                    return UnlockedNormalReserveResult.Rejected("Unlocked claim store corrupt: ${unlocked.reason}")
+                is LegacyClaimStorageState.UnsupportedSchema ->
+                    return UnlockedNormalReserveResult.Rejected("Unlocked claim store unsupported schema: ${unlocked.foundVersion}")
+            }
+
+            if (currentUnlocked.any { it.key == key }) {
+                return UnlockedNormalReserveResult.Rejected("Occurrence $key already claimed in unlocked store")
+            }
+            if (currentUnlocked.size >= MAX_CAPACITY) {
+                return UnlockedNormalReserveResult.Rejected("Unlocked claim store at capacity (${currentUnlocked.size}/$MAX_CAPACITY)")
+            }
+
+            val record = LegacyClaimRecord(
+                alarmId = alarmId,
+                scheduledAt = scheduledAt,
+                refireCount = 0,
+                source = source,
+                claimNonce = claimNonce,
+                processSessionToken = processSessionToken,
+                bootCount = bootCount,
+                state = LegacyClaimState.START_REQUESTED
+            )
+            commitAndVerifyKey(context, KEY_UNLOCKED_LEGACY_CLAIM, currentUnlocked + record)?.let { failure ->
+                return UnlockedNormalReserveResult.Rejected("Persistence failed: ${failure.reason}")
+            }
+            return UnlockedNormalReserveResult.Reserved(claimNonce, key)
+        }
+    }
+
+    internal fun transitionUnlockedClaim(
+        context: Context,
+        key: OutputOccurrenceKey,
+        expectedFrom: LegacyClaimState,
+        toState: LegacyClaimState,
+        expectedNonce: String?,
+        newNonce: String,
+        processSessionToken: String,
+        bootCount: Long,
+        terminalOutcome: LegacyTerminalOutcome? = null
+    ): LegacyClaimWriteResult {
+        if (newNonce.isBlank() || processSessionToken.isBlank() || bootCount < 0L) {
+            return LegacyClaimWriteResult.RejectedInvalidTransition(expectedFrom, toState, "Invalid provenance/nonce")
+        }
+        synchronized(storageLock) {
+            val currentRecords = when (val state = inspectStorageStateForKey(context, KEY_UNLOCKED_LEGACY_CLAIM)) {
+                is LegacyClaimStorageState.Absent,
+                is LegacyClaimStorageState.ValidEmpty ->
+                    return LegacyClaimWriteResult.RejectedInvalidTransition(null, toState, "Unlocked store empty")
+                is LegacyClaimStorageState.ValidWithRecords -> state.records
+                is LegacyClaimStorageState.Corrupt ->
+                    return LegacyClaimWriteResult.RejectedStorageCorrupt(state.reason)
+                is LegacyClaimStorageState.UnsupportedSchema ->
+                    return LegacyClaimWriteResult.RejectedUnsupportedSchema(state.foundVersion, state.expectedVersion)
+            }
+            val idx = currentRecords.indexOfFirst { it.key == key }
+            if (idx < 0) {
+                return LegacyClaimWriteResult.RejectedInvalidTransition(null, toState, "Missing unlocked claim for $key")
+            }
+            val existing = currentRecords[idx]
+            if (existing.state != expectedFrom) {
+                return LegacyClaimWriteResult.RejectedInvalidTransition(
+                    existing.state,
+                    toState,
+                    "Expected $expectedFrom but found ${existing.state}"
+                )
+            }
+            if (expectedNonce.isNullOrBlank() || existing.claimNonce != expectedNonce) {
+                return LegacyClaimWriteResult.RejectedInvalidTransition(existing.state, toState, "ClaimNonce mismatch")
+            }
+            if (!isTransitionAllowed(existing.state, toState, terminalOutcome)) {
+                return LegacyClaimWriteResult.RejectedInvalidTransition(
+                    existing.state,
+                    toState,
+                    "Disallowed state transition ${existing.state} -> $toState"
+                )
+            }
+            val updatedRecord = existing.copy(
+                claimNonce = newNonce,
+                processSessionToken = processSessionToken,
+                bootCount = bootCount,
+                state = toState,
+                terminalOutcome = terminalOutcome
+            )
+            updatedRecord.validate()?.let { err ->
+                return LegacyClaimWriteResult.RejectedInvalidTransition(existing.state, toState, err)
+            }
+            val updatedList = currentRecords.toMutableList().apply { set(idx, updatedRecord) }
+            commitAndVerifyKey(context, KEY_UNLOCKED_LEGACY_CLAIM, updatedList)?.let { failure ->
+                return failure
+            }
+            return LegacyClaimWriteResult.Committed(updatedRecord, updatedList.size)
+        }
+    }
+
+    internal fun completeAndRetireUnlockedTerminal(
+        context: Context,
+        key: OutputOccurrenceKey,
+        expectedNonce: String,
+        outcome: LegacyTerminalOutcome
+    ): Boolean {
+        if (expectedNonce.isBlank()) return false
+        synchronized(storageLock) {
+            val currentRecords = when (val state = inspectStorageStateForKey(context, KEY_UNLOCKED_LEGACY_CLAIM)) {
+                is LegacyClaimStorageState.ValidWithRecords -> state.records
+                is LegacyClaimStorageState.Absent,
+                is LegacyClaimStorageState.ValidEmpty,
+                is LegacyClaimStorageState.Corrupt,
+                is LegacyClaimStorageState.UnsupportedSchema -> return false
+            }
+            val existing = currentRecords.firstOrNull { it.key == key } ?: return false
+            if (existing.state == LegacyClaimState.UNKNOWN || existing.state == LegacyClaimState.TERMINAL) {
+                return false
+            }
+            if (existing.claimNonce != expectedNonce) {
+                return false
+            }
+            val terminalCandidate = existing.copy(
+                state = LegacyClaimState.TERMINAL,
+                terminalOutcome = outcome
+            )
+            if (terminalCandidate.validate() != null) return false
+            val remaining = currentRecords.filterNot { it.key == key }
+            return retireClaimWithOptionalQuickLedgerLocked(context, KEY_UNLOCKED_LEGACY_CLAIM, key, remaining) == null
+        }
+    }
+
+    internal fun abortAndRetireUnlockedClaim(
+        context: Context,
+        key: OutputOccurrenceKey,
+        expectedNonce: String,
+        outcome: LegacyTerminalOutcome = LegacyTerminalOutcome.REJECTED_NO_OUTPUT
+    ): Boolean = completeAndRetireUnlockedTerminal(context, key, expectedNonce, outcome)
+
+    internal fun retireCompletedLegacyClaim(
+        context: Context,
+        key: OutputOccurrenceKey,
+        keyName: String = KEY_LEGACY_CLAIM_STORE_PAYLOAD
+    ): LegacyClaimRetirementResult {
+        synchronized(storageLock) {
+            val currentRecords = when (val state = inspectStorageStateForKey(context, keyName)) {
+                is LegacyClaimStorageState.Absent,
+                is LegacyClaimStorageState.ValidEmpty ->
+                    return LegacyClaimRetirementResult.Rejected("No records to retire")
+                is LegacyClaimStorageState.ValidWithRecords -> state.records
+                is LegacyClaimStorageState.Corrupt ->
+                    return LegacyClaimRetirementResult.Rejected("Storage corrupt: ${state.reason}")
+                is LegacyClaimStorageState.UnsupportedSchema ->
+                    return LegacyClaimRetirementResult.Rejected("Unsupported schema: ${state.foundVersion}")
+            }
+            val existing = currentRecords.firstOrNull { it.key == key }
+                ?: return LegacyClaimRetirementResult.Rejected("Record not found for $key")
+            if (existing.state != LegacyClaimState.TERMINAL) {
+                return LegacyClaimRetirementResult.Rejected("Only TERMINAL claims may retire; found ${existing.state}")
+            }
+            val remaining = currentRecords.filterNot { it.key == key }
+            retireClaimWithOptionalQuickLedgerLocked(context, keyName, key, remaining)?.let { failure ->
+                return LegacyClaimRetirementResult.Rejected("Persistence failed during retirement: $failure")
+            }
+            return LegacyClaimRetirementResult.Retired(key, remaining.size)
+        }
+    }
+
+    private fun retireClaimWithOptionalQuickLedgerLocked(
+        context: Context,
+        keyName: String,
+        key: OutputOccurrenceKey,
+        remainingClaims: List<LegacyClaimRecord>
+    ): LegacyClaimWriteResult.RejectedPersistenceFailed? {
+        if (key.refireCount == 0) {
+            val ledgerRecords = when (val ledgerState = DirectBootDeliveryLedger.inspectStorageState(context)) {
+                is LedgerStorageState.Absent,
+                is LedgerStorageState.ValidEmpty -> emptyList()
+                is LedgerStorageState.ValidWithRecords -> ledgerState.records
+                is LedgerStorageState.Corrupt ->
+                    return LegacyClaimWriteResult.RejectedPersistenceFailed("DeliveryLedger corrupt: ${ledgerState.reason}")
+                is LedgerStorageState.UnsupportedSchema ->
+                    return LegacyClaimWriteResult.RejectedPersistenceFailed("DeliveryLedger unsupported schema: ${ledgerState.foundVersion}")
+            }
+            val expectedQuickRecordId = DirectBootDeliveryRecord.computeRecordId(
+                kind = DirectBootDeliveryRecord.KIND_QUICK,
+                alarmId = key.alarmId,
+                triggerTime = key.scheduledAt,
+                generation = 0,
+                instanceToken = ""
+            )
+            val matchingQuickLedger = ledgerRecords.firstOrNull { rec ->
+                rec.recordId == expectedQuickRecordId &&
+                    rec.kind == DirectBootDeliveryRecord.KIND_QUICK &&
+                    rec.alarmId == key.alarmId &&
+                    rec.triggerTime == key.scheduledAt &&
+                    rec.generation == 0 &&
+                    rec.instanceToken.isEmpty() &&
+                    rec.provenance == DirectBootDeliveryRecord.PROVENANCE_LEGACY_DELIVERY
+            }
+            if (matchingQuickLedger != null) {
+                val remainingLedger = ledgerRecords.filterNot { it.recordId == matchingQuickLedger.recordId }
+                val claimPayload = serializeRecordsToJson(remainingClaims)
+                val ledgerPayload = DirectBootDeliveryLedger.serializeRecordsToJson(remainingLedger)
+                val p = prefs(context)
+                val committed = try {
+                    p.edit()
+                        .putString(keyName, claimPayload)
+                        .putString(DirectBootDeliveryLedger.KEY_DELIVERY_LEDGER_PAYLOAD, ledgerPayload)
+                        .commit()
+                } catch (e: Exception) {
+                    return LegacyClaimWriteResult.RejectedPersistenceFailed("Atomic Quick retirement commit threw: ${e.message}")
+                }
+                if (!committed) {
+                    return LegacyClaimWriteResult.RejectedPersistenceFailed("Atomic Quick retirement commit returned false")
+                }
+                val rbClaim = try {
+                    if (keyName == KEY_LEGACY_CLAIM_STORE_PAYLOAD) readbackSeam(p) else p.getString(keyName, null)
+                } catch (e: Exception) {
+                    return LegacyClaimWriteResult.RejectedPersistenceFailed(
+                        "Quick retirement claim readback threw: ${e.message}",
+                        isReadbackMismatch = true
+                    )
+                }
+                val rbLedger = try {
+                    DirectBootDeliveryLedger.readbackSeam(p)
+                } catch (e: Exception) {
+                    return LegacyClaimWriteResult.RejectedPersistenceFailed(
+                        "Quick retirement ledger readback threw: ${e.message}",
+                        isReadbackMismatch = true
+                    )
+                }
+                if (rbClaim != claimPayload || rbLedger != ledgerPayload) {
+                    return LegacyClaimWriteResult.RejectedPersistenceFailed(
+                        "Quick retirement dual-key readback mismatch",
+                        isReadbackMismatch = true
+                    )
+                }
+                return null
+            }
+        }
+        return commitAndVerifyKey(context, keyName, remainingClaims)
+    }
+
+    internal fun markActiveClaimUnknownOnDestroy(
+        context: Context,
+        key: OutputOccurrenceKey,
+        keyName: String
+    ): Boolean {
+        synchronized(storageLock) {
+            val currentRecords = when (val state = inspectStorageStateForKey(context, keyName)) {
+                is LegacyClaimStorageState.ValidWithRecords -> state.records
+                is LegacyClaimStorageState.Absent,
+                is LegacyClaimStorageState.ValidEmpty,
+                is LegacyClaimStorageState.Corrupt,
+                is LegacyClaimStorageState.UnsupportedSchema -> return false
+            }
+            val idx = currentRecords.indexOfFirst { it.key == key }
+            if (idx < 0) return false
+            val existing = currentRecords[idx]
+            if (existing.state !in setOf(
+                    LegacyClaimState.CLAIMED_RECEIVER,
+                    LegacyClaimState.START_REQUESTED,
+                    LegacyClaimState.SERVICE_ACCEPTED,
+                    LegacyClaimState.OUTPUT_CLAIMING,
+                    LegacyClaimState.OUTPUT_OBSERVED
+                )
+            ) {
+                return false
+            }
+            val updatedRecord = existing.copy(
+                state = LegacyClaimState.UNKNOWN,
+                terminalOutcome = null
+            )
+            val updatedList = currentRecords.toMutableList().apply { set(idx, updatedRecord) }
+            return commitAndVerifyKey(context, keyName, updatedList) == null
+        }
+    }
+
+    internal fun commitQuickLegacyClaimAndLedgerAtomically(
+        context: Context,
+        alarmId: Long,
+        scheduledAt: Long,
+        source: LegacyClaimSource,
+        claimNonce: String,
+        processSessionToken: String,
+        bootCount: Long,
+        gateEnabled: Boolean
+    ): QuickAtomicCommitResult {
+        if (alarmId <= 0L || scheduledAt <= 0L || claimNonce.isBlank() || processSessionToken.isBlank() || bootCount < 0L) {
+            return QuickAtomicCommitResult.Rejected("Invalid Quick occurrence or provenance")
+        }
+        val key = OutputOccurrenceKey(alarmId, scheduledAt, 0)
+        synchronized(storageLock) {
+            inspectV2CrossLaneBlockingLocked(context, alarmId, scheduledAt, DirectBootDeliveryRecord.KIND_QUICK)?.let {
+                return QuickAtomicCommitResult.Rejected(it)
+            }
+
+            val ledgerRecords = when (val ledgerState = DirectBootDeliveryLedger.inspectStorageState(context)) {
+                is LedgerStorageState.Absent,
+                is LedgerStorageState.ValidEmpty -> emptyList()
+                is LedgerStorageState.ValidWithRecords -> ledgerState.records
+                is LedgerStorageState.Corrupt ->
+                    return QuickAtomicCommitResult.Rejected("DeliveryLedger corrupt: ${ledgerState.reason}")
+                is LedgerStorageState.UnsupportedSchema ->
+                    return QuickAtomicCommitResult.Rejected("DeliveryLedger unsupported schema: ${ledgerState.foundVersion}")
+            }
+            if (ledgerRecords.size >= DirectBootDeliveryLedger.MAX_CAPACITY) {
+                return QuickAtomicCommitResult.Rejected("DeliveryLedger capacity exhausted")
+            }
+
+            val gatedRecords = when (val gated = inspectStorageStateForKey(context, KEY_LEGACY_CLAIM_STORE_PAYLOAD)) {
+                is LegacyClaimStorageState.Absent,
+                is LegacyClaimStorageState.ValidEmpty -> emptyList()
+                is LegacyClaimStorageState.ValidWithRecords -> gated.records
+                is LegacyClaimStorageState.Corrupt ->
+                    return QuickAtomicCommitResult.Rejected("Gated claim store corrupt: ${gated.reason}")
+                is LegacyClaimStorageState.UnsupportedSchema ->
+                    return QuickAtomicCommitResult.Rejected("Gated claim store unsupported schema: ${gated.foundVersion}")
+            }
+            val unlockedRecords = when (val unlocked = inspectStorageStateForKey(context, KEY_UNLOCKED_LEGACY_CLAIM)) {
+                is LegacyClaimStorageState.Absent,
+                is LegacyClaimStorageState.ValidEmpty -> emptyList()
+                is LegacyClaimStorageState.ValidWithRecords -> unlocked.records
+                is LegacyClaimStorageState.Corrupt ->
+                    return QuickAtomicCommitResult.Rejected("Unlocked claim store corrupt: ${unlocked.reason}")
+                is LegacyClaimStorageState.UnsupportedSchema ->
+                    return QuickAtomicCommitResult.Rejected("Unlocked claim store unsupported schema: ${unlocked.foundVersion}")
+            }
+            if (gatedRecords.any { it.key == key } || unlockedRecords.any { it.key == key }) {
+                return QuickAtomicCommitResult.Rejected("Quick occurrence $key already claimed")
+            }
+
+            val targetKey = if (gateEnabled) KEY_LEGACY_CLAIM_STORE_PAYLOAD else KEY_UNLOCKED_LEGACY_CLAIM
+            val targetRecords = if (gateEnabled) gatedRecords else unlockedRecords
+            if (targetRecords.size >= MAX_CAPACITY) {
+                return QuickAtomicCommitResult.Rejected("Claim store at capacity ($MAX_CAPACITY)")
+            }
+
+            val ledgerRecord = DirectBootDeliveryRecord.createQuick(
+                alarmId = alarmId,
+                triggerTime = scheduledAt,
+                deliveredAt = System.currentTimeMillis(),
+                provenance = DirectBootDeliveryRecord.PROVENANCE_LEGACY_DELIVERY
+            )
+            if (ledgerRecords.any { it.recordId == ledgerRecord.recordId }) {
+                return QuickAtomicCommitResult.Rejected("Duplicate Quick ledger recordId ${ledgerRecord.recordId}")
+            }
+            val claimRecord = LegacyClaimRecord(
+                alarmId = alarmId,
+                scheduledAt = scheduledAt,
+                refireCount = 0,
+                source = source,
+                claimNonce = claimNonce,
+                processSessionToken = processSessionToken,
+                bootCount = bootCount,
+                state = LegacyClaimState.START_REQUESTED
+            )
+
+            val ledgerPayload = DirectBootDeliveryLedger.serializeRecordsToJson(ledgerRecords + ledgerRecord)
+            val claimPayload = serializeRecordsToJson(targetRecords + claimRecord)
+
+            val p = prefs(context)
+            val committed = try {
+                p.edit()
+                    .putString(DirectBootDeliveryLedger.KEY_DELIVERY_LEDGER_PAYLOAD, ledgerPayload)
+                    .putString(targetKey, claimPayload)
+                    .commit()
+            } catch (e: Exception) {
+                return QuickAtomicCommitResult.Rejected("Atomic Quick commit threw: ${e.message}")
+            }
+            if (!committed) {
+                return QuickAtomicCommitResult.Rejected("Atomic Quick commit returned false")
+            }
+            val rbLedger = try {
+                DirectBootDeliveryLedger.readbackSeam(p)
+            } catch (e: Exception) {
+                return QuickAtomicCommitResult.Rejected("Atomic Quick ledger readback threw: ${e.message}")
+            }
+            val rbClaim = try {
+                if (targetKey == KEY_LEGACY_CLAIM_STORE_PAYLOAD) readbackSeam(p) else p.getString(targetKey, null)
+            } catch (e: Exception) {
+                return QuickAtomicCommitResult.Rejected("Atomic Quick claim readback threw: ${e.message}")
+            }
+            if (rbLedger != ledgerPayload || rbClaim != claimPayload) {
+                return QuickAtomicCommitResult.Rejected("Atomic Quick commit readback mismatch")
+            }
+            return QuickAtomicCommitResult.Committed(claimNonce, ledgerRecord.recordId)
+        }
+    }
+
+    internal fun serializeRecordsToJson(records: List<LegacyClaimRecord>): String {
+        val root = JSONObject().apply {
+            put("schemaVersion", CURRENT_SCHEMA_VERSION)
+            val arr = JSONArray()
+            records.forEach { arr.put(it.toJson()) }
+            put("records", arr)
+        }
+        return root.toString()
+    }
+
     private fun isTransitionAllowed(
         from: LegacyClaimState,
         to: LegacyClaimState,
@@ -724,17 +1382,22 @@ object DirectBootLegacyClaimStore {
     private fun commitAndVerify(
         context: Context,
         records: List<LegacyClaimRecord>
+    ): LegacyClaimWriteResult.RejectedPersistenceFailed? =
+        commitAndVerifyKey(context, KEY_LEGACY_CLAIM_STORE_PAYLOAD, records)
+
+    private fun commitAndVerifyKey(
+        context: Context,
+        keyName: String,
+        records: List<LegacyClaimRecord>
     ): LegacyClaimWriteResult.RejectedPersistenceFailed? {
-        val root = JSONObject().apply {
-            put("schemaVersion", CURRENT_SCHEMA_VERSION)
-            val arr = JSONArray()
-            records.forEach { arr.put(it.toJson()) }
-            put("records", arr)
-        }
-        val encoded = root.toString()
+        val encoded = serializeRecordsToJson(records)
         val prefs = prefs(context)
         val committed = try {
-            commitSeam(prefs, encoded)
+            if (keyName == KEY_LEGACY_CLAIM_STORE_PAYLOAD) {
+                commitSeam(prefs, encoded)
+            } else {
+                prefs.edit().putString(keyName, encoded).commit()
+            }
         } catch (e: Exception) {
             return LegacyClaimWriteResult.RejectedPersistenceFailed("commitSeam threw: ${e.message}")
         }
@@ -742,7 +1405,11 @@ object DirectBootLegacyClaimStore {
             return LegacyClaimWriteResult.RejectedPersistenceFailed("commitSeam returned false")
         }
         val readback = try {
-            readbackSeam(prefs)
+            if (keyName == KEY_LEGACY_CLAIM_STORE_PAYLOAD) {
+                readbackSeam(prefs)
+            } else {
+                prefs.getString(keyName, null)
+            }
         } catch (e: Exception) {
             return LegacyClaimWriteResult.RejectedPersistenceFailed("readbackSeam threw: ${e.message}", isReadbackMismatch = true)
         }
