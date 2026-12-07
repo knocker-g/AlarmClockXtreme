@@ -1,7 +1,6 @@
 package com.sysadmindoc.alarmclock.worker
 
 import android.content.Context
-import android.content.Intent
 import androidx.hilt.work.HiltWorker
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
@@ -143,11 +142,14 @@ class FireWatchdogWorker @AssistedInject constructor(
         // diverge from a normal fire. This goes straight to the service (not via
         // AlarmReceiver), so it writes no BROADCAST incident and cannot trigger a
         // second watchdog.
-        val startIntent = Intent(context, AlarmService::class.java).apply {
-            action = AlarmService.ACTION_START_ALARM
-            putExtra(AlarmScheduler.EXTRA_ALARM_ID, alarmId)
-            putExtra(AlarmScheduler.EXTRA_SCHEDULED_AT, scheduledAt)
-            putExtra(AlarmScheduler.EXTRA_ALARM_FIRE_ID, fireId)
+        val startIntent = com.sysadmindoc.alarmclock.service.AlarmFireDismissContract.startServiceIntent(
+            context = context,
+            alarmId = alarmId,
+            scheduledAt = scheduledAt,
+            fireId = fireId,
+            restoreEpoch = expectedRestoreEpoch,
+            expectedGeneration = expectedGeneration
+        ).apply {
             if (claimNonce != null) {
                 putExtra(AlarmService.EXTRA_CLAIM_NONCE, claimNonce)
             }

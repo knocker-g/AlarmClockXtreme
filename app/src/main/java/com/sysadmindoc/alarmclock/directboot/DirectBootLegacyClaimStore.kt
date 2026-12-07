@@ -212,6 +212,12 @@ sealed class LegacyMigrationResult {
     data class Rejected(val reason: String) : LegacyMigrationResult()
 }
 
+internal enum class QuickClaimOutputStatus {
+    NONE_OR_PRE_OUTPUT,
+    OUTPUT_OBSERVED_OR_CONSUMED,
+    UNCERTAIN_OR_CORRUPT
+}
+
 object DirectBootLegacyClaimStore {
     private const val TAG = "DirectBootLegacyClaimStore"
     const val PREFS_NAME = "direct_boot_next_alarm"
@@ -298,6 +304,47 @@ object DirectBootLegacyClaimStore {
             }
         } catch (e: Exception) {
             LegacyClaimStorageState.Corrupt(e.message ?: "Malformed JSON payload")
+        }
+    }
+
+    internal fun inspectQuickClaimOutputStatus(
+        context: Context,
+        alarmId: Long,
+        scheduledAt: Long
+    ): QuickClaimOutputStatus {
+        if (alarmId <= 0L || scheduledAt <= 0L) {
+            return QuickClaimOutputStatus.NONE_OR_PRE_OUTPUT
+        }
+        synchronized(storageLock) {
+            return when (val state = inspectStorageState(context)) {
+                is LegacyClaimStorageState.Corrupt,
+                is LegacyClaimStorageState.UnsupportedSchema -> QuickClaimOutputStatus.UNCERTAIN_OR_CORRUPT
+                is LegacyClaimStorageState.Absent,
+                is LegacyClaimStorageState.ValidEmpty -> QuickClaimOutputStatus.NONE_OR_PRE_OUTPUT
+                is LegacyClaimStorageState.ValidWithRecords -> {
+                    val matching = state.records.filter {
+                        it.alarmId == alarmId && it.scheduledAt == scheduledAt
+                    }
+                    when {
+                        matching.any { it.state == LegacyClaimState.UNKNOWN } ->
+                            QuickClaimOutputStatus.UNCERTAIN_OR_CORRUPT
+                        matching.any { rec ->
+                            rec.state == LegacyClaimState.OUTPUT_OBSERVED || (
+                                rec.state == LegacyClaimState.TERMINAL &&
+                                    rec.terminalOutcome in setOf(
+                                        LegacyTerminalOutcome.CONSUMED_DISMISSED,
+                                        LegacyTerminalOutcome.CONSUMED_SNOOZED,
+                                        LegacyTerminalOutcome.CONSUMED_AUTO_SILENCED,
+                                        LegacyTerminalOutcome.CONSUMED_PREEMPTED,
+                                        LegacyTerminalOutcome.RECONCILED_CE,
+                                        LegacyTerminalOutcome.MIGRATED_RETIRED
+                                    )
+                                )
+                        } -> QuickClaimOutputStatus.OUTPUT_OBSERVED_OR_CONSUMED
+                        else -> QuickClaimOutputStatus.NONE_OR_PRE_OUTPUT
+                    }
+                }
+            }
         }
     }
 

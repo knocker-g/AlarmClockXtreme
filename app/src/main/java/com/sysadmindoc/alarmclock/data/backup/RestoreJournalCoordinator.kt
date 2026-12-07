@@ -8,11 +8,13 @@ import com.squareup.moshi.Moshi
 import com.sysadmindoc.alarmclock.data.holiday.ManualHolidayOverrideStore
 import com.sysadmindoc.alarmclock.data.local.AlarmDatabase
 import com.sysadmindoc.alarmclock.data.local.entity.AlarmGroup
+import com.sysadmindoc.alarmclock.data.local.entity.AlarmIncidentEvent
 import com.sysadmindoc.alarmclock.data.local.entity.IssueSlot
 import com.sysadmindoc.alarmclock.data.local.entity.ScheduleAuthority
 import com.sysadmindoc.alarmclock.data.model.Alarm
 import com.sysadmindoc.alarmclock.data.preferences.AppSettings
 import com.sysadmindoc.alarmclock.data.preferences.PreferencesManager
+import com.sysadmindoc.alarmclock.data.repository.AlarmIncidentRepository
 import com.sysadmindoc.alarmclock.data.repository.AlarmRepository
 import com.sysadmindoc.alarmclock.data.repository.HolidayReconcileCoordinator
 import com.sysadmindoc.alarmclock.data.repository.HolidayReconcileResult
@@ -22,6 +24,8 @@ import com.sysadmindoc.alarmclock.domain.QuickAlarmScheduler
 import com.sysadmindoc.alarmclock.domain.QuickReconcileReport
 import com.sysadmindoc.alarmclock.domain.ReconcileEntrySource
 import com.sysadmindoc.alarmclock.domain.ScheduleAuthorityBootstrapAdapter
+import com.sysadmindoc.alarmclock.domain.session.SessionRuntimeBridgeAuthority
+import com.sysadmindoc.alarmclock.worker.BootRescheduleWorker
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.asContextElement
@@ -102,8 +106,18 @@ class RestoreJournalCoordinator @Inject constructor(
     moshi: Moshi,
     private val manualHolidayOverrideStore: ManualHolidayOverrideStore? = null,
     private val holidayReconcileCoordinator: HolidayReconcileCoordinator? = null,
-    private val quickAlarmScheduler: QuickAlarmScheduler? = null
+    private val quickAlarmScheduler: QuickAlarmScheduler? = null,
+    private val sessionRuntimeBridgeAuthority: SessionRuntimeBridgeAuthority = SessionRuntimeBridgeAuthority()
 ) {
+    @androidx.annotation.VisibleForTesting
+    internal var testSessionRuntimeBridgeAuthorityOverride: SessionRuntimeBridgeAuthority? = null
+
+    @androidx.annotation.VisibleForTesting
+    internal var postRestoreEnqueueOverrideForTest: (suspend (Context) -> BootRescheduleWorker.PostRestoreEnqueueOutcome)? = null
+
+    @androidx.annotation.VisibleForTesting
+    internal var lastPostRestoreEnqueueOutcome: BootRescheduleWorker.PostRestoreEnqueueOutcome? = null
+
     private val journalFile = File(context.filesDir, JOURNAL_FILENAME)
     private val bakFile = File(context.filesDir, "$JOURNAL_FILENAME.bak")
     private val canonicalPath = journalFile.canonicalPath
@@ -326,7 +340,49 @@ class RestoreJournalCoordinator @Inject constructor(
      */
     internal var onPostDurableCommittedHookForTest: (() -> Unit)? = null
 
-    suspend fun checkAndRecover(): RecoveryOutcome = recoveryMutex.withLock {
+    suspend fun checkAndRecover(): RecoveryOutcome {
+        var shouldEnqueuePostRestoreRecovery = false
+        val outcome = recoveryMutex.withLock {
+            checkAndRecoverLocked().also { resolved ->
+                shouldEnqueuePostRestoreRecovery =
+                    (resolved == RecoveryOutcome.RESTORED_OLD ||
+                        resolved == RecoveryOutcome.RECOVERED_NEW) &&
+                        !hasJournalOrBak()
+            }
+        }
+        val effectiveAuthority = testSessionRuntimeBridgeAuthorityOverride ?: sessionRuntimeBridgeAuthority
+        if (shouldEnqueuePostRestoreRecovery && effectiveAuthority.isBridgeActive()) {
+            val enqueueOutcome = postRestoreEnqueueOverrideForTest?.invoke(context)
+                ?: BootRescheduleWorker.enqueuePostRestoreRecovery(context)
+            lastPostRestoreEnqueueOutcome = enqueueOutcome
+            if (enqueueOutcome is BootRescheduleWorker.PostRestoreEnqueueOutcome.EnqueueFailed) {
+                android.util.Log.e(
+                    "RestoreJournalCoordinator",
+                    "Post-restore canonical snooze recovery re-enqueue failed after $outcome",
+                    enqueueOutcome.cause
+                )
+                try {
+                    AlarmIncidentRepository(database.alarmIncidentEventDao(), context).record(
+                        alarmId = 0L,
+                        fireId = AlarmIncidentEvent.fireIdFor(0L, 0L),
+                        scheduledAt = System.currentTimeMillis(),
+                        type = AlarmIncidentEvent.TYPE_SCHEDULE,
+                        status = AlarmIncidentEvent.STATUS_FAILED,
+                        reasonCode = "CANONICAL_SNOOZE_POST_RESTORE_ENQUEUE_FAILED",
+                        source = "RestoreJournalCoordinator",
+                        algorithmVersion = "CANONICAL_SNOOZE_RECOVERY_X1"
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    // Best-effort diagnostic persistence; restore already finalized.
+                }
+            }
+        }
+        return outcome
+    }
+
+    private suspend fun checkAndRecoverLocked(): RecoveryOutcome {
         if (!hasJournalOrBak()) return RecoveryOutcome.NONE
 
         val jsonStr = runCatching { readJournalString() }.getOrElse {

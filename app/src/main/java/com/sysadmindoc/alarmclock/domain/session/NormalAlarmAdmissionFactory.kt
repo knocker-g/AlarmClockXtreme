@@ -79,7 +79,26 @@ open class NormalAlarmAdmissionFactory(
             configurationSnapshotJson = snapshotJson,
             snapshotVersion = 1,
             terminalReason = null,
-            completedAtEpochMs = null
+            completedAtEpochMs = null,
+            fgAccumulatedElapsedMs = 0L,
+            fgSegmentStartElapsedMs = if (event.elapsedRealtimeMs > 0L && event.bootCount > 0L && !event.deferFgTimerStartUntilElection) {
+                event.elapsedRealtimeMs
+            } else {
+                -1L
+            },
+            fgSegmentBootCount = if (event.elapsedRealtimeMs > 0L && event.bootCount > 0L && !event.deferFgTimerStartUntilElection) {
+                event.bootCount
+            } else {
+                -1L
+            },
+            fgTimerState = when {
+                event.elapsedRealtimeMs <= 0L || event.bootCount <= 0L -> "UNINITIALIZED"
+                event.deferFgTimerStartUntilElection -> "PAUSED_BG"
+                else -> "RUNNING"
+            },
+            wakeCheckDeadlineElapsedMs = -1L,
+            wakeCheckDeadlineEpochMs = 0L,
+            wakeCheckBootCount = -1L
         )
 
         val tombstoneEntity = AlarmAdmissionTombstoneEntity(

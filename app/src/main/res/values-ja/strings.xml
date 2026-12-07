@@ -125,6 +125,9 @@
     <plurals name="firing_retry_count">
         <item quantity="other">再試行: %1$d回</item>
     </plurals>
+    <plurals name="firing_background_waiting_count">
+        <item quantity="other">待機中のアラーム: %1$d件</item>
+    </plurals>
     <string name="firing_default_snooze_minutes">デフォルトスヌーズ %1$d分</string>
     <string name="firing_ready_title">アラーム停止の準備ができました</string>
     <string name="firing_ready_hold_description">必須ステップ完了。停止を長押しして終了、休むならスヌーズ。</string>
@@ -2607,4 +2610,12 @@
     <string name="upcoming_timeline_future_readonly">以降の予定（閲覧のみ）</string>
     <string name="alarm_edit_view_upcoming_timeline">今後の鳴動予定タイムラインを表示</string>
     <string name="alarm_edit_view_holiday_calendar">祝日カレンダーを表示</string>
+    <!-- Canonical Wake Check & Active Session Lock (KNO-42) -->
+    <string name="wake_check_notification_body">%1$d秒以内に確認しない場合、アラームが再鳴動します。</string>
+    <string name="wake_check_title">起床確認</string>
+    <string name="wake_check_started_at">元のアラーム: %1$s</string>
+    <string name="wake_check_remaining_seconds">残り %1$d秒</string>
+    <string name="wake_check_action_wake_up">起きました</string>
+    <string name="active_session_lock_banner">このアラームは実行中のため、完了するまで編集・無効化・削除できません。</string>
+    <string name="active_session_mutation_blocked">実行中のアラームは完了するまで変更できません。</string>
 </resources>

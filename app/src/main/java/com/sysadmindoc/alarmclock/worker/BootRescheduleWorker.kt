@@ -1,7 +1,10 @@
 package com.sysadmindoc.alarmclock.worker
 
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.os.SystemClock
+import android.provider.Settings
 import android.util.Log
 import androidx.hilt.work.HiltWorker
 import androidx.work.BackoffPolicy
@@ -9,21 +12,71 @@ import androidx.work.CoroutineWorker
 import androidx.work.Data
 import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.Operation
 import androidx.work.OutOfQuotaPolicy
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import com.sysadmindoc.alarmclock.AlarmClockApp
+import com.sysadmindoc.alarmclock.data.backup.JournalDiskState
+import com.sysadmindoc.alarmclock.data.backup.RecoveryOutcome
+import com.sysadmindoc.alarmclock.data.backup.RestoreJournalCoordinator
+import com.sysadmindoc.alarmclock.data.local.DatabaseCompatibilityGate
+import com.sysadmindoc.alarmclock.data.local.DatabaseCompatibilityStatus
+import com.sysadmindoc.alarmclock.data.local.entity.AlarmSessionEntity
+import com.sysadmindoc.alarmclock.data.local.entity.DurableOperationIntent
+import com.sysadmindoc.alarmclock.data.local.entity.IssuedOccurrence
+import com.sysadmindoc.alarmclock.data.preferences.AppSettings
+import com.sysadmindoc.alarmclock.data.preferences.PreferencesManager
 import com.sysadmindoc.alarmclock.data.repository.AlarmRepository
+import com.sysadmindoc.alarmclock.data.repository.AlarmSessionRepository
+import com.sysadmindoc.alarmclock.di.CanonicalSessionEntryPoint
+import com.sysadmindoc.alarmclock.directboot.DirectBootEventConsumerEngine
+import com.sysadmindoc.alarmclock.directboot.DirectBootUnlockReceiver
 import com.sysadmindoc.alarmclock.domain.AlarmScheduler
+import com.sysadmindoc.alarmclock.domain.CanonicalSnoozeRecoverySweepOutcome
+import com.sysadmindoc.alarmclock.domain.QuickAlarmScheduler
+import com.sysadmindoc.alarmclock.domain.QuickReconcileReport
+import com.sysadmindoc.alarmclock.domain.ScheduleAuthorityOwner
 import com.sysadmindoc.alarmclock.domain.ScheduleAuthorityReconciler
+import com.sysadmindoc.alarmclock.domain.ScheduleOutcome
+import com.sysadmindoc.alarmclock.domain.session.AlarmSessionRuntimeBridge
+import com.sysadmindoc.alarmclock.domain.session.AlarmSessionState
+import com.sysadmindoc.alarmclock.domain.session.AlarmSessionTransitionEngine
+import com.sysadmindoc.alarmclock.domain.session.AuthoritativeSessionCasReconciler
+import com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult
+import com.sysadmindoc.alarmclock.domain.session.PureSessionReconcileClassification
+import com.sysadmindoc.alarmclock.domain.session.ReconcileCasResult
+import com.sysadmindoc.alarmclock.domain.session.SessionRuntimeBridgeAuthority
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedInject
+import dagger.hilt.android.EntryPointAccessors
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.EmptyCoroutineContext
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlin.time.Duration.Companion.milliseconds
 
 /**
- * Re-registers enabled alarms after boot, package replacement, or clock
- * changes. Runs outside [android.content.BroadcastReceiver] so large alarm
- * libraries are not constrained by the broadcast ANR window.
+ * Re-registers enabled alarms after boot, package replacement, process start,
+ * unlock, restore, or clock changes. Runs outside [android.content.BroadcastReceiver]
+ * so large alarm libraries are not constrained by the broadcast ANR window.
+ *
+ * When [SessionRuntimeBridgeAuthority.isBridgeActive] is false (Production OFF /
+ * LEGACY_ONLY), preserves the legacy execution order and outcome rules verbatim.
+ * When active, executes the canonical 6-step recovery contract:
+ * 1. CE Unlock / DB Compatibility / Restore Gate
+ * 2. DE/CE witness health & authorization
+ * 3. KNO-163 Session Recovery (CAS reconcile + R01..R06 snooze witness sweep)
+ * 4. KNO-164 LIFO Ownership election
+ * 5. Normal / Quick recovery & OS Projection (+ WakeConfirm / Holiday / Upcoming)
+ * 6. Outcome aggregation & bounded retry
  */
 @HiltWorker
 class BootRescheduleWorker @AssistedInject constructor(
@@ -32,18 +85,102 @@ class BootRescheduleWorker @AssistedInject constructor(
     private val alarmScheduler: AlarmScheduler,
     private val scheduleAuthorityReconciler: ScheduleAuthorityReconciler? = null,
     private val routeAuthority: com.sysadmindoc.alarmclock.domain.ProductionSchedulingRouteAuthority = com.sysadmindoc.alarmclock.domain.ProductionSchedulingRouteAuthority(),
-    private val quickAlarmScheduler: com.sysadmindoc.alarmclock.domain.QuickAlarmScheduler? = null,
+    private val quickAlarmScheduler: QuickAlarmScheduler? = null,
     private val holidayReconcileCoordinator: com.sysadmindoc.alarmclock.data.repository.HolidayReconcileCoordinator? = null,
     private val upcomingCoordinator: com.sysadmindoc.alarmclock.domain.projection.UpcomingScheduleReconcileCoordinator? = null,
     private val alarmRepository: AlarmRepository? = null,
-    private val directBootNormalProjectorProvider: javax.inject.Provider<com.sysadmindoc.alarmclock.directboot.DirectBootNormalProjector>? = null
+    private val directBootNormalProjectorProvider: javax.inject.Provider<com.sysadmindoc.alarmclock.directboot.DirectBootNormalProjector>? = null,
+    private val sessionRuntimeBridgeAuthority: SessionRuntimeBridgeAuthority? = null,
+    private val alarmSessionRepository: AlarmSessionRepository? = null,
+    private val alarmSessionTransitionEngine: AlarmSessionTransitionEngine? = null,
+    private val alarmSessionRuntimeBridge: AlarmSessionRuntimeBridge? = null,
+    private val scheduleAuthorityOwnerProvider: javax.inject.Provider<ScheduleAuthorityOwner>? = null,
+    private val restoreJournalCoordinator: RestoreJournalCoordinator? = null,
+    private val preferencesManager: PreferencesManager? = null
 ) : CoroutineWorker(context, workerParams) {
+
+    internal enum class CanonicalRecoveryStep {
+        STEP_1_CE_DB_RESTORE_GATE,
+        STEP_2_DE_CE_HEALTH_HANDOFF,
+        STEP_3_SESSION_RECOVERY,
+        STEP_4_LIFO_OWNERSHIP,
+        STEP_5_NORMAL_QUICK_PROJECTION,
+        STEP_6_OUTCOME_AGGREGATION
+    }
+
+    internal data class CanonicalRecoverySummary(
+        val sourceAction: String,
+        val executedSteps: List<CanonicalRecoveryStep>,
+        val ceUnlocked: Boolean,
+        val dbCompatible: Boolean,
+        val blockedByRestoreFence: Boolean,
+        val restoreOutcome: RecoveryOutcome? = null,
+        val missingRequiredDependencies: List<String> = emptyList(),
+        val deCeHandoffError: String? = null,
+        val deCeConsumerResult: DirectBootEventConsumerEngine.ConsumerExecutionResult? = null,
+        val deCeDependentEffectsBlocked: Boolean = false,
+        val sessionCasSucceededCount: Int = 0,
+        val sessionCasConflictCount: Int = 0,
+        val sessionCasFailedCount: Int = 0,
+        val sessionCasQuarantinedCount: Int = 0,
+        val snoozeWitnessOutcome: CanonicalSnoozeRecoverySweepOutcome? = null,
+        val lifoElectionResult: LifoForegroundElectionResult? = null,
+        val quickReport: QuickReconcileReport? = null,
+        val batchResult: ScheduleOutcome.BatchResult? = null,
+        val projectionOutcome: AlarmScheduler.DirectBootProjectionHookOutcome? = null,
+        val holidayResult: com.sysadmindoc.alarmclock.data.repository.HolidayReconcileResult? = null,
+        val isCleanCompletion: Boolean = false,
+        val workerResult: Result,
+        val unexpectedError: String? = null,
+        val quickBoundedLateEligibleCount: Int = 0,
+        val quickBoundedLateAdmittedCount: Int = 0,
+        val quickDuplicateSuppressedCount: Int = 0,
+        val quickBoundedLateFailedCount: Int = 0,
+        val quickDeRecordsRetiredCount: Int = 0
+    )
 
     @androidx.annotation.VisibleForTesting
     internal var lastDirectBootProjectionOutcome: AlarmScheduler.DirectBootProjectionHookOutcome? = null
 
     @androidx.annotation.VisibleForTesting
     internal var onDirectBootProjectionOutcome: ((AlarmScheduler.DirectBootProjectionHookOutcome) -> Unit)? = null
+
+    @androidx.annotation.VisibleForTesting
+    internal var lastCanonicalSnoozeRecoveryOutcome: CanonicalSnoozeRecoverySweepOutcome? = null
+
+    @androidx.annotation.VisibleForTesting
+    internal var onCanonicalSnoozeRecoveryOutcome: ((CanonicalSnoozeRecoverySweepOutcome) -> Unit)? = null
+
+    @androidx.annotation.VisibleForTesting
+    internal var testCanonicalBridgeAuthorityOverride: SessionRuntimeBridgeAuthority? = null
+
+    @androidx.annotation.VisibleForTesting
+    internal var testAuthoritativeSessionCasReconciler: AuthoritativeSessionCasReconciler? = null
+
+    @androidx.annotation.VisibleForTesting
+    internal var lastCanonicalRecoverySummary: CanonicalRecoverySummary? = null
+
+    @androidx.annotation.VisibleForTesting
+    internal var onCanonicalRecoveryStep: ((CanonicalRecoveryStep) -> Unit)? = null
+
+    @androidx.annotation.VisibleForTesting
+    internal var canonicalWallClockProvider: () -> Long = { System.currentTimeMillis() }
+
+    @androidx.annotation.VisibleForTesting
+    internal var canonicalElapsedRealtimeProvider: () -> Long = { SystemClock.elapsedRealtime() }
+
+    @androidx.annotation.VisibleForTesting
+    internal var canonicalBootCountProvider: () -> Long = {
+        runCatching {
+            Settings.Global.getLong(applicationContext.contentResolver, Settings.Global.BOOT_COUNT)
+        }.getOrDefault(-1L)
+    }
+
+    @androidx.annotation.VisibleForTesting
+    internal var testExternalOutputUnknownReasonProvider: () -> String? = { null }
+
+    @androidx.annotation.VisibleForTesting
+    internal var canonicalSnoozeOsSlotVerifier: ((AlarmSessionEntity, String, PendingIntent) -> Boolean)? = null
 
     @androidx.annotation.VisibleForTesting
     internal var v2RegistrationCapableProvider: () -> Boolean = { false }
@@ -53,6 +190,12 @@ class BootRescheduleWorker @AssistedInject constructor(
 
     @androidx.annotation.VisibleForTesting
     internal var lastDirectBootReconcileResult: com.sysadmindoc.alarmclock.directboot.ReconcilerResult? = null
+
+    @androidx.annotation.VisibleForTesting
+    internal var settingsLoadTimeoutMs: Long = 1_500L
+
+    @androidx.annotation.VisibleForTesting
+    internal var allowPartialCanonicalTestHarness: Boolean = false
 
     private suspend fun runDirectBootProjectionHook(
         sourceAction: String
@@ -117,10 +260,37 @@ class BootRescheduleWorker @AssistedInject constructor(
         return outcome
     }
 
+    private suspend fun runCanonicalSnoozeWitnessRecoveryHook(
+        authority: SessionRuntimeBridgeAuthority?
+    ): CanonicalSnoozeRecoverySweepOutcome {
+        val outcome: CanonicalSnoozeRecoverySweepOutcome =
+            if (authority == null || !authority.isBridgeActive()) {
+                CanonicalSnoozeRecoverySweepOutcome.BridgeInactive
+            } else {
+                alarmScheduler.recoverCanonicalSnoozeWitnesses(bridgeAuthority = authority)
+            }
+        lastCanonicalSnoozeRecoveryOutcome = outcome
+        onCanonicalSnoozeRecoveryOutcome?.invoke(outcome)
+        return outcome
+    }
+
     override suspend fun doWork(): Result {
         val sourceAction = inputData.getString(KEY_SOURCE_ACTION).orEmpty()
         val forceRecalculate = inputData.getBoolean(KEY_FORCE_RECALCULATE, false)
+        val authority = testCanonicalBridgeAuthorityOverride ?: sessionRuntimeBridgeAuthority
+        if (authority == null || !authority.isBridgeActive()) {
+            return doWorkLegacy(sourceAction, forceRecalculate, authority)
+        }
+        return canonicalRecoveryMutex.withLock {
+            doWorkCanonical(sourceAction, forceRecalculate, authority)
+        }
+    }
 
+    private suspend fun doWorkLegacy(
+        sourceAction: String,
+        forceRecalculate: Boolean,
+        authority: SessionRuntimeBridgeAuthority?
+    ): Result {
         return try {
             upcomingCoordinator?.invalidateAll(com.sysadmindoc.alarmclock.domain.projection.InvalidationReason.SYSTEM_RECOVERY)
             quickAlarmScheduler?.reconcileQuickAlarms(
@@ -129,7 +299,7 @@ class BootRescheduleWorker @AssistedInject constructor(
             val batchResult = if (routeAuthority.isOwnerRouteActive() && scheduleAuthorityReconciler != null) {
                 val reconciledCount = scheduleAuthorityReconciler.reconcileBootAuthorities()
                 Log.i(TAG, "Owner route single-pass boot reconciliation completed ($reconciledCount authorities)")
-                com.sysadmindoc.alarmclock.domain.ScheduleOutcome.BatchResult(
+                ScheduleOutcome.BatchResult(
                     armedCount = reconciledCount,
                     blockedCount = 0,
                     failedCount = 0,
@@ -154,8 +324,8 @@ class BootRescheduleWorker @AssistedInject constructor(
             try {
                 if (androidx.core.os.UserManagerCompat.isUserUnlocked(applicationContext)) {
                     val deContext = applicationContext.createDeviceProtectedStorageContext()
-                    if (com.sysadmindoc.alarmclock.directboot.DirectBootUnlockReceiver.hasPendingTakeoverRecords(deContext, applicationContext)) {
-                        val recoveryRes = com.sysadmindoc.alarmclock.directboot.DirectBootUnlockReceiver.runUnlockedRecovery(applicationContext)
+                    if (DirectBootUnlockReceiver.hasPendingTakeoverRecords(deContext, applicationContext)) {
+                        val recoveryRes = DirectBootUnlockReceiver.runUnlockedRecovery(applicationContext)
                         Log.i(TAG, "BootRescheduleWorker executed DirectBoot takeover recovery: $recoveryRes")
                     }
                 }
@@ -168,20 +338,30 @@ class BootRescheduleWorker @AssistedInject constructor(
             val reconcileResult = holidayReconcileCoordinator?.reconcile(isMaterialChange = false)
 
             if (alarmRepository != null) {
-                val trigger = when (sourceAction) {
-                    Intent.ACTION_USER_UNLOCKED -> WakeConfirmOccurrenceStore.RecoveryTrigger.UNLOCK
-                    Intent.ACTION_BOOT_COMPLETED,
-                    Intent.ACTION_MY_PACKAGE_REPLACED,
-                    Intent.ACTION_TIME_CHANGED,
-                    Intent.ACTION_TIMEZONE_CHANGED -> WakeConfirmOccurrenceStore.RecoveryTrigger.REBOOT
-                    else -> WakeConfirmOccurrenceStore.RecoveryTrigger.REBOOT
-                }
+                val trigger = recoveryTriggerFor(sourceAction)
                 WakeConfirmOccurrenceStore.recoverPendingEnqueues(
                     context = applicationContext,
                     alarmRepository = alarmRepository,
                     trigger = trigger
                 )
             }
+
+            val canonicalRecoveryOutcome = runCanonicalSnoozeWitnessRecoveryHook(authority)
+            if (canonicalRecoveryOutcome is CanonicalSnoozeRecoverySweepOutcome.BlockedByRestoreFence) {
+                Log.i(TAG, "Canonical snooze witness recovery blocked by restore fence: ${canonicalRecoveryOutcome.reason}")
+            } else if (canonicalRecoveryOutcome is CanonicalSnoozeRecoverySweepOutcome.Completed) {
+                if (canonicalRecoveryOutcome.osRegistrationMissingCount > 0 ||
+                    canonicalRecoveryOutcome.osPresenceUnknownCount > 0
+                ) {
+                    Log.w(
+                        TAG,
+                        "Canonical snooze witness recovery completed with missing=${canonicalRecoveryOutcome.osRegistrationMissingCount}, " +
+                            "unknown=${canonicalRecoveryOutcome.osPresenceUnknownCount}, retained=${canonicalRecoveryOutcome.retainedCount}"
+                    )
+                }
+            }
+            val canonicalPartialFailures = (canonicalRecoveryOutcome as? CanonicalSnoozeRecoverySweepOutcome.Completed)
+                ?.partialFailureCount ?: 0
 
             if (reconcileResult is com.sysadmindoc.alarmclock.data.repository.HolidayReconcileResult.PendingRetry) {
                 if (runAttemptCount < MAX_ATTEMPTS) {
@@ -191,12 +371,12 @@ class BootRescheduleWorker @AssistedInject constructor(
                     Log.e(TAG, "Holiday reconciliation exhausted max attempts ($MAX_ATTEMPTS) with pending work; returning failure")
                     Result.failure()
                 }
-            } else if (batchResult.failedCount > 0) {
+            } else if (batchResult.failedCount > 0 || canonicalPartialFailures > 0) {
                 if (runAttemptCount < MAX_ATTEMPTS) {
-                    Log.w(TAG, "Reschedule completed with ${batchResult.failedCount} registration failures; requesting retry (attempt ${runAttemptCount + 1}/$MAX_ATTEMPTS)")
+                    Log.w(TAG, "Reschedule/recovery completed with failures (batch=${batchResult.failedCount}, canonicalPartial=$canonicalPartialFailures); requesting retry (attempt ${runAttemptCount + 1}/$MAX_ATTEMPTS)")
                     Result.retry()
                 } else {
-                    Log.e(TAG, "Reschedule exhausted max attempts ($MAX_ATTEMPTS) with ${batchResult.failedCount} registration failures; returning failure")
+                    Log.e(TAG, "Reschedule/recovery exhausted max attempts ($MAX_ATTEMPTS) with failures (batch=${batchResult.failedCount}, canonicalPartial=$canonicalPartialFailures); returning failure")
                     Result.failure()
                 }
             } else {
@@ -211,8 +391,1024 @@ class BootRescheduleWorker @AssistedInject constructor(
         }
     }
 
+    private suspend fun doWorkCanonical(
+        sourceAction: String,
+        forceRecalculate: Boolean,
+        authority: SessionRuntimeBridgeAuthority
+    ): Result {
+        val executedSteps = mutableListOf<CanonicalRecoveryStep>()
+        fun recordStep(step: CanonicalRecoveryStep) {
+            executedSteps.add(step)
+            onCanonicalRecoveryStep?.invoke(step)
+        }
+
+        return try {
+            // Step 1: CE Unlock / DB Compatibility / Restore Gate
+            recordStep(CanonicalRecoveryStep.STEP_1_CE_DB_RESTORE_GATE)
+            val ceUnlocked = androidx.core.os.UserManagerCompat.isUserUnlocked(applicationContext) &&
+                !applicationContext.isDeviceProtectedStorage
+            if (!ceUnlocked) {
+                Log.w(TAG, "Canonical recovery deferred: CE storage locked for $sourceAction")
+                val retryRes = boundedRetryResult()
+                lastCanonicalRecoverySummary = CanonicalRecoverySummary(
+                    sourceAction = sourceAction,
+                    executedSteps = executedSteps.toList(),
+                    ceUnlocked = false,
+                    dbCompatible = false,
+                    blockedByRestoreFence = false,
+                    workerResult = retryRes
+                )
+                return retryRes
+            }
+
+            val dbCompat = DatabaseCompatibilityGate.preflight(applicationContext)
+            if (dbCompat == DatabaseCompatibilityStatus.INCOMPATIBLE_NEWER_SCHEMA) {
+                Log.e(TAG, "Canonical recovery aborted: incompatible newer DB schema")
+                val failRes = Result.failure()
+                lastCanonicalRecoverySummary = CanonicalRecoverySummary(
+                    sourceAction = sourceAction,
+                    executedSteps = executedSteps.toList(),
+                    ceUnlocked = true,
+                    dbCompatible = false,
+                    blockedByRestoreFence = false,
+                    workerResult = failRes
+                )
+                return failRes
+            }
+
+            var restoreOutcome: RecoveryOutcome? = null
+            val diskState = RestoreJournalCoordinator.readVerifiedDiskState(applicationContext)
+            if (diskState is JournalDiskState.Verified &&
+                diskState.phase == RestoreJournalCoordinator.PHASE_COMMITTED
+            ) {
+                if (restoreJournalCoordinator == null) {
+                    val blockedOutcome = CanonicalSnoozeRecoverySweepOutcome.BlockedByRestoreFence(
+                        "RESTORE_COORDINATOR_UNAVAILABLE"
+                    )
+                    lastCanonicalSnoozeRecoveryOutcome = blockedOutcome
+                    onCanonicalSnoozeRecoveryOutcome?.invoke(blockedOutcome)
+                    val failRes = boundedRetryResult()
+                    lastCanonicalRecoverySummary = CanonicalRecoverySummary(
+                        sourceAction = sourceAction,
+                        executedSteps = executedSteps.toList(),
+                        ceUnlocked = true,
+                        dbCompatible = true,
+                        blockedByRestoreFence = true,
+                        restoreOutcome = null,
+                        missingRequiredDependencies = listOf("restoreJournalCoordinator"),
+                        snoozeWitnessOutcome = blockedOutcome,
+                        isCleanCompletion = false,
+                        workerResult = failRes
+                    )
+                    Log.w(TAG, "Canonical recovery blocked: PHASE_COMMITTED without RestoreJournalCoordinator -> $failRes")
+                    return failRes
+                }
+                val outcome = restoreJournalCoordinator.checkAndRecover()
+                restoreOutcome = outcome
+                val postRecoveryDiskState = RestoreJournalCoordinator.readVerifiedDiskState(applicationContext)
+                if (outcome == RecoveryOutcome.PENDING_RETRY ||
+                    postRecoveryDiskState !is JournalDiskState.Absent
+                ) {
+                    val fenceReason = when {
+                        outcome == RecoveryOutcome.PENDING_RETRY -> "RESTORE_COMMITTED_PENDING_RETRY"
+                        postRecoveryDiskState is JournalDiskState.InvalidOrBlocked -> "RESTORE_JOURNAL_INVALID_OR_BLOCKED"
+                        else -> "RESTORE_GATE_NOT_CLEARED"
+                    }
+                    val blockedOutcome = CanonicalSnoozeRecoverySweepOutcome.BlockedByRestoreFence(fenceReason)
+                    lastCanonicalSnoozeRecoveryOutcome = blockedOutcome
+                    onCanonicalSnoozeRecoveryOutcome?.invoke(blockedOutcome)
+                    val retryRes = boundedRetryResult()
+                    lastCanonicalRecoverySummary = CanonicalRecoverySummary(
+                        sourceAction = sourceAction,
+                        executedSteps = executedSteps.toList(),
+                        ceUnlocked = true,
+                        dbCompatible = true,
+                        blockedByRestoreFence = postRecoveryDiskState !is JournalDiskState.Absent,
+                        restoreOutcome = outcome,
+                        snoozeWitnessOutcome = blockedOutcome,
+                        isCleanCompletion = false,
+                        workerResult = retryRes
+                    )
+                    Log.w(TAG, "Canonical recovery deferred after PHASE_COMMITTED ($outcome, postDisk=$postRecoveryDiskState) -> $retryRes")
+                    return retryRes
+                }
+            } else if (diskState is JournalDiskState.InvalidOrBlocked) {
+                val blockedOutcome = CanonicalSnoozeRecoverySweepOutcome.BlockedByRestoreFence(
+                    "RESTORE_JOURNAL_INVALID_OR_BLOCKED"
+                )
+                lastCanonicalSnoozeRecoveryOutcome = blockedOutcome
+                onCanonicalSnoozeRecoveryOutcome?.invoke(blockedOutcome)
+                val retryRes = boundedRetryResult()
+                lastCanonicalRecoverySummary = CanonicalRecoverySummary(
+                    sourceAction = sourceAction,
+                    executedSteps = executedSteps.toList(),
+                    ceUnlocked = true,
+                    dbCompatible = true,
+                    blockedByRestoreFence = true,
+                    snoozeWitnessOutcome = blockedOutcome,
+                    isCleanCompletion = false,
+                    workerResult = retryRes
+                )
+                Log.w(TAG, "Canonical recovery blocked by corrupt/invalid Restore Journal during $sourceAction -> $retryRes")
+                return retryRes
+            } else if (diskState is JournalDiskState.Verified &&
+                diskState.phase == RestoreJournalCoordinator.PHASE_PREPARED
+            ) {
+                val blockedOutcome = CanonicalSnoozeRecoverySweepOutcome.BlockedByRestoreFence("RESTORE_PREPARED_FENCE")
+                lastCanonicalSnoozeRecoveryOutcome = blockedOutcome
+                onCanonicalSnoozeRecoveryOutcome?.invoke(blockedOutcome)
+                val fenceRes = Result.success()
+                lastCanonicalRecoverySummary = CanonicalRecoverySummary(
+                    sourceAction = sourceAction,
+                    executedSteps = executedSteps.toList(),
+                    ceUnlocked = true,
+                    dbCompatible = true,
+                    blockedByRestoreFence = true,
+                    snoozeWitnessOutcome = blockedOutcome,
+                    isCleanCompletion = false,
+                    workerResult = fenceRes
+                )
+                Log.i(TAG, "Canonical recovery gated by active Restore Fence during $sourceAction")
+                return fenceRes
+            }
+
+            // F36/F31 / Phase 4: Verify all required Production Active dependencies BEFORE Steps 2-5
+            // produce side effects. Only explicitly marked partial snooze-witness test harnesses
+            // bypass full canonical+quick wiring checks.
+            val preflightMissingDependencies = buildList {
+                if (!allowPartialCanonicalTestHarness) {
+                    if (alarmRepository == null) add("alarmRepository")
+                    if (alarmSessionRepository == null) add("alarmSessionRepository")
+                    if (alarmSessionTransitionEngine == null && testAuthoritativeSessionCasReconciler == null) {
+                        add("alarmSessionTransitionEngine")
+                    }
+                    if (alarmSessionRuntimeBridge == null) add("alarmSessionRuntimeBridge")
+                    if (scheduleAuthorityOwnerProvider == null && testAuthoritativeSessionCasReconciler == null) {
+                        add("scheduleAuthorityOwnerProvider")
+                    }
+                    if (quickAlarmScheduler == null) add("quickAlarmScheduler")
+                    if (preferencesManager == null) add("preferencesManager")
+                }
+                if (routeAuthority.isOwnerRouteActive() && directBootNormalProjectorProvider == null) {
+                    add("directBootNormalProjectorProvider")
+                }
+            }
+            if (preflightMissingDependencies.isNotEmpty()) {
+                val failRes = Result.failure()
+                lastCanonicalRecoverySummary = CanonicalRecoverySummary(
+                    sourceAction = sourceAction,
+                    executedSteps = executedSteps.toList(),
+                    ceUnlocked = true,
+                    dbCompatible = true,
+                    blockedByRestoreFence = false,
+                    restoreOutcome = restoreOutcome,
+                    missingRequiredDependencies = preflightMissingDependencies,
+                    isCleanCompletion = false,
+                    workerResult = failRes
+                )
+                Log.w(
+                    TAG,
+                    "Canonical recovery aborted before Steps 2-5 side effects due to missing required dependencies: $preflightMissingDependencies"
+                )
+                return failRes
+            }
+
+            // Step 2: DE/CE witness health & authorization
+            recordStep(CanonicalRecoveryStep.STEP_2_DE_CE_HEALTH_HANDOFF)
+            var deCeHandoffError: String? = null
+            var deCeConsumerResult: DirectBootEventConsumerEngine.ConsumerExecutionResult? = null
+            var deCeFailed = false
+            try {
+                val deContext = applicationContext.createDeviceProtectedStorageContext()
+                if (DirectBootUnlockReceiver.hasPendingTakeoverRecords(deContext, applicationContext)) {
+                    val db = alarmRepository?.database
+                    val recoveryRes = if (db != null) {
+                        DirectBootUnlockReceiver.runUnlockedRecovery(
+                            context = applicationContext,
+                            deContext = deContext,
+                            ceContext = applicationContext,
+                            database = db
+                        )
+                    } else {
+                        DirectBootUnlockReceiver.runUnlockedRecovery(applicationContext)
+                    }
+                    deCeConsumerResult = recoveryRes
+                    if (recoveryRes is DirectBootEventConsumerEngine.ConsumerExecutionResult.Rejected ||
+                        recoveryRes is DirectBootEventConsumerEngine.ConsumerExecutionResult.IncompleteRetirement
+                    ) {
+                        deCeFailed = true
+                    }
+                    Log.i(TAG, "Canonical Step 2 DE/CE takeover recovery: $recoveryRes")
+                } else {
+                    val healthError = DirectBootUnlockReceiver.performTargetedDeToCeHandoff(
+                        deContext = deContext,
+                        ceContext = applicationContext
+                    )
+                    if (healthError != null) {
+                        deCeHandoffError = healthError
+                        deCeFailed = true
+                        Log.w(TAG, "Canonical Step 2 DE/CE witness health check failed: $healthError")
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                deCeHandoffError = e.message ?: e.javaClass.simpleName
+                deCeFailed = true
+                Log.w(TAG, "Canonical Step 2 DE/CE witness check threw", e)
+            }
+
+            val deCeFailureReason = if (deCeFailed) {
+                deCeHandoffError
+                    ?: (deCeConsumerResult as? DirectBootEventConsumerEngine.ConsumerExecutionResult.Rejected)?.reason
+                    ?: if (deCeConsumerResult is DirectBootEventConsumerEngine.ConsumerExecutionResult.IncompleteRetirement) {
+                        "DE_CE_INCOMPLETE_RETIREMENT"
+                    } else {
+                        "DE_CE_HEALTH_HANDOFF_FAILED"
+                    }
+            } else {
+                null
+            }
+
+            // Step 3: KNO-163 Session Recovery (CAS reconcile + R01..R06 witness sweep & R04 terminal cleanup)
+            recordStep(CanonicalRecoveryStep.STEP_3_SESSION_RECOVERY)
+            var sessionCasSucceeded = 0
+            var sessionCasConflicts = 0
+            var sessionCasFailed = 0
+            var sessionCasQuarantined = 0
+
+            val effectiveCasReconciler = testAuthoritativeSessionCasReconciler ?: run {
+                val repo = alarmSessionRepository
+                val engine = alarmSessionTransitionEngine
+                val db = alarmRepository?.database
+                if (repo != null && engine != null && db != null) {
+                    AuthoritativeSessionCasReconciler(
+                        context = applicationContext,
+                        authority = authority,
+                        transitionEngine = engine,
+                        repository = repo,
+                        database = db,
+                        scheduleAuthorityOwnerProvider = scheduleAuthorityOwnerProvider,
+                        schedulerProvider = { alarmScheduler }
+                    )
+                } else {
+                    null
+                }
+            }
+
+            val step3Context = if (deCeFailed) {
+                AuthoritativeSessionCasReconciler.DeferOsEffectsContext
+            } else {
+                EmptyCoroutineContext
+            }
+            val canonicalRecoveryOutcome = withContext(step3Context) {
+                val sessionRepo = alarmSessionRepository
+                if (effectiveCasReconciler != null && sessionRepo != null) {
+                    val nowWall = canonicalWallClockProvider()
+                    val nowElapsed = canonicalElapsedRealtimeProvider()
+                    val bootCount = canonicalBootCountProvider()
+                    val nonCompleted = sessionRepo.getNonCompletedSessionsDesc()
+                    for (session in nonCompleted) {
+                        val isLocalPiPresent = resolveLocalSnoozePiPresence(session)
+                        when (
+                            val casRes = effectiveCasReconciler.reconcileSessionCas(
+                                sessionId = session.sessionId,
+                                nowWallClockMs = nowWall,
+                                nowElapsedRealtimeMs = nowElapsed,
+                                currentBootCount = bootCount,
+                                isLocalPiPresent = isLocalPiPresent
+                            )
+                        ) {
+                            is ReconcileCasResult.CasSuccess -> sessionCasSucceeded++
+                            is ReconcileCasResult.CasConflict -> sessionCasConflicts++
+                            is ReconcileCasResult.CasFailed -> sessionCasFailed++
+                            is ReconcileCasResult.NoCasExecuted -> {
+                                if (casRes.classification is PureSessionReconcileClassification.Quarantine) {
+                                    sessionCasQuarantined++
+                                }
+                            }
+                            is ReconcileCasResult.BridgeInactive -> Unit
+                        }
+                        val latestSession = sessionRepo.getSessionById(session.sessionId)
+                        if (latestSession != null && latestSession.sessionState == AlarmSessionState.WAKE_CHECK_WAITING.name) {
+                            when (
+                                val waitOutcome = WakeConfirmWorker.enqueueCanonicalWakeCheckWait(
+                                    context = applicationContext,
+                                    session = latestSession,
+                                    nowWallMs = nowWall
+                                )
+                            ) {
+                                is WakeConfirmWorker.CanonicalEnqueueOutcome.Enqueued,
+                                is WakeConfirmWorker.CanonicalEnqueueOutcome.RecoveryRegistered -> {
+                                    sessionCasSucceeded++
+                                }
+                                is WakeConfirmWorker.CanonicalEnqueueOutcome.Failed -> {
+                                    if (waitOutcome.isTransient) {
+                                        sessionCasFailed++
+                                    } else {
+                                        sessionCasQuarantined++
+                                    }
+                                }
+                                is WakeConfirmWorker.CanonicalEnqueueOutcome.Blocked -> {
+                                    sessionCasFailed++
+                                }
+                            }
+                        }
+                    }
+                }
+
+                runCanonicalSnoozeWitnessRecoveryHook(authority)
+            }
+            val sessionRepo = alarmSessionRepository
+            if (canonicalRecoveryOutcome is CanonicalSnoozeRecoverySweepOutcome.BlockedByRestoreFence) {
+                val currentDiskState = RestoreJournalCoordinator.readVerifiedDiskState(applicationContext)
+                val fenceRes = if (currentDiskState is JournalDiskState.InvalidOrBlocked) {
+                    boundedRetryResult()
+                } else {
+                    Result.success()
+                }
+                lastCanonicalRecoverySummary = CanonicalRecoverySummary(
+                    sourceAction = sourceAction,
+                    executedSteps = executedSteps.toList(),
+                    ceUnlocked = true,
+                    dbCompatible = true,
+                    blockedByRestoreFence = true,
+                    restoreOutcome = restoreOutcome,
+                    deCeHandoffError = deCeHandoffError,
+                    deCeConsumerResult = deCeConsumerResult,
+                    sessionCasSucceededCount = sessionCasSucceeded,
+                    sessionCasConflictCount = sessionCasConflicts,
+                    sessionCasFailedCount = sessionCasFailed,
+                    sessionCasQuarantinedCount = sessionCasQuarantined,
+                    snoozeWitnessOutcome = canonicalRecoveryOutcome,
+                    isCleanCompletion = false,
+                    workerResult = fenceRes
+                )
+                return fenceRes
+            }
+
+            val canonicalPartialFailures = (canonicalRecoveryOutcome as? CanonicalSnoozeRecoverySweepOutcome.Completed)
+                ?.partialFailureCount ?: 0
+
+            // Step 4: KNO-164 LIFO Ownership election
+            recordStep(CanonicalRecoveryStep.STEP_4_LIFO_OWNERSHIP)
+            val lifoElectionResult = alarmSessionRuntimeBridge?.electForegroundOwner(
+                nowWallClockMs = canonicalWallClockProvider(),
+                elapsedRealtimeMs = canonicalElapsedRealtimeProvider(),
+                bootCount = canonicalBootCountProvider(),
+                externalOutputUnknownReason = testExternalOutputUnknownReasonProvider() ?: deCeFailureReason,
+                resumePausedChallenge = false
+            )
+
+            // Step 5: Normal / Quick recovery & OS Projection
+            recordStep(CanonicalRecoveryStep.STEP_5_NORMAL_QUICK_PROJECTION)
+            val deCeDependentEffectsBlocked = deCeFailed
+            upcomingCoordinator?.invalidateAll(com.sysadmindoc.alarmclock.domain.projection.InvalidationReason.SYSTEM_RECOVERY)
+
+            var quickReport: QuickReconcileReport? = null
+            var quickBoundedLateAdmittedCount = 0
+            var quickDuplicateSuppressedCount = 0
+            var quickBoundedLateFailedCount = 0
+            var quickDeRecordsRetiredCount = 0
+            var needLifoReElection = false
+            val batchResult: ScheduleOutcome.BatchResult?
+            val projectionOutcome: AlarmScheduler.DirectBootProjectionHookOutcome?
+
+            if (deCeDependentEffectsBlocked) {
+                Log.w(
+                    TAG,
+                    "Deferring OS registrations/cancellations, Quick reconcile/deletion/admission, DirectBoot projection, and WakeConfirm recovery during $sourceAction: DE/CE witness health failed ($deCeFailureReason)"
+                )
+                lastDirectBootReconcileResult = null
+                batchResult = null
+                projectionOutcome = null
+            } else {
+                val nowWallStep5 = canonicalWallClockProvider()
+                val nowElapsedStep5 = canonicalElapsedRealtimeProvider()
+                val bootCountStep5 = canonicalBootCountProvider()
+                val deContext = applicationContext.createDeviceProtectedStorageContext()
+                val db = alarmRepository?.database
+                val blockedQuickIds = mutableSetOf<Long>()
+                val preSettledQuickKeys = mutableSetOf<Pair<Long, Long>>()
+                var deLedgerUnhealthy = false
+
+                val quickDeLedgerState = com.sysadmindoc.alarmclock.directboot.DirectBootDeliveryLedger
+                    .readUnacknowledgedRecords(deContext)
+                when (quickDeLedgerState) {
+                    is com.sysadmindoc.alarmclock.directboot.LedgerStorageState.Corrupt -> {
+                        Log.w(TAG, "DE DeliveryLedger became corrupt before Quick handoff: ${quickDeLedgerState.reason}")
+                        quickBoundedLateFailedCount++
+                        deLedgerUnhealthy = true
+                    }
+                    is com.sysadmindoc.alarmclock.directboot.LedgerStorageState.UnsupportedSchema -> {
+                        Log.w(TAG, "DE DeliveryLedger unsupported schema before Quick handoff: ${quickDeLedgerState.foundVersion}")
+                        quickBoundedLateFailedCount++
+                        deLedgerUnhealthy = true
+                    }
+                    is com.sysadmindoc.alarmclock.directboot.LedgerStorageState.Absent,
+                    is com.sysadmindoc.alarmclock.directboot.LedgerStorageState.ValidEmpty,
+                    is com.sysadmindoc.alarmclock.directboot.LedgerStorageState.ValidWithRecords -> Unit
+                }
+
+                // F36: Authorize per-record DE/CE evidence BEFORE Quick OS future arming or expired deletion.
+                if (!deLedgerUnhealthy && db != null) {
+                    val pendingQuicks = alarmRepository.getPendingQuickAlarms()
+                    for (q in pendingQuicks) {
+                        if (!q.isQuickAlarm || q.quickTriggerEpochMs <= 0L) continue
+                        when (
+                            val settleRes = DirectBootUnlockReceiver.settleQuickDeliveryWitnessWithRoomReceipt(
+                                deContext = deContext,
+                                database = db,
+                                alarmId = q.id,
+                                triggerTime = q.quickTriggerEpochMs,
+                                nowWallClockMs = nowWallStep5
+                            )
+                        ) {
+                            is DirectBootUnlockReceiver.QuickDeWitnessSettlementResult.Settled -> {
+                                if (settleRes.deRecordRetired) quickDeRecordsRetiredCount++
+                                preSettledQuickKeys.add(q.id to q.quickTriggerEpochMs)
+                            }
+                            is DirectBootUnlockReceiver.QuickDeWitnessSettlementResult.BlockedFailClosed -> {
+                                Log.w(
+                                    TAG,
+                                    "Pre-reconcile DE/CE witness check failed for Quick ${q.id}; excluding from OS arm/delete: ${settleRes.reason}"
+                                )
+                                blockedQuickIds.add(q.id)
+                                quickBoundedLateFailedCount++
+                            }
+                            is DirectBootUnlockReceiver.QuickDeWitnessSettlementResult.NoMatchingWitness -> Unit
+                        }
+
+                        val claimOutputStatus = com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore
+                            .inspectQuickClaimOutputStatus(deContext, q.id, q.quickTriggerEpochMs)
+                        if (claimOutputStatus == com.sysadmindoc.alarmclock.directboot.QuickClaimOutputStatus.UNCERTAIN_OR_CORRUPT) {
+                            Log.w(
+                                TAG,
+                                "Pre-reconcile LegacyClaimStore state unverifiable for Quick ${q.id}; excluding from OS arm/delete"
+                            )
+                            blockedQuickIds.add(q.id)
+                            quickBoundedLateFailedCount++
+                        }
+
+                        if (q.id !in blockedQuickIds && q.isEnabled) {
+                            val isSameBoot = q.quickBootCount > 0L &&
+                                q.quickBootCount == bootCountStep5 &&
+                                q.quickRelativeElapsedMs > 0L
+                            val isFuture = if (isSameBoot) {
+                                q.quickRelativeElapsedMs > nowElapsedStep5
+                            } else {
+                                q.quickTriggerEpochMs > nowWallStep5
+                            }
+                            if (isFuture && (
+                                    (q.id to q.quickTriggerEpochMs) in preSettledQuickKeys ||
+                                        hasQuickCeDeliveryOrSessionWitness(db, q) ||
+                                        claimOutputStatus == com.sysadmindoc.alarmclock.directboot.QuickClaimOutputStatus.OUTPUT_OBSERVED_OR_CONSUMED
+                                    )
+                            ) {
+                                // Already delivered or output-observed: exclude from OS future arming and clean up!
+                                blockedQuickIds.add(q.id)
+                                if (verifyAndCleanupQuick(q.id, q.quickTriggerEpochMs)) {
+                                    quickDuplicateSuppressedCount++
+                                } else {
+                                    quickBoundedLateFailedCount++
+                                }
+                            }
+                        }
+                    }
+
+                    if (quickDeLedgerState is com.sysadmindoc.alarmclock.directboot.LedgerStorageState.ValidWithRecords) {
+                        for (deRec in quickDeLedgerState.records) {
+                            if (deRec.kind == com.sysadmindoc.alarmclock.directboot.DirectBootDeliveryRecord.KIND_QUICK &&
+                                deRec.generation == 0 &&
+                                deRec.instanceToken.isEmpty() &&
+                                deRec.provenance != com.sysadmindoc.alarmclock.directboot.DirectBootDeliveryRecord.PROVENANCE_LEGACY_DELIVERY &&
+                                pendingQuicks.none { it.isQuickAlarm && it.id == deRec.alarmId && it.quickTriggerEpochMs == deRec.triggerTime }
+                            ) {
+                                when (
+                                    val settleRes = DirectBootUnlockReceiver.settleQuickDeliveryWitnessWithRoomReceipt(
+                                        deContext = deContext,
+                                        database = db,
+                                        alarmId = deRec.alarmId,
+                                        triggerTime = deRec.triggerTime,
+                                        nowWallClockMs = nowWallStep5
+                                    )
+                                ) {
+                                    is DirectBootUnlockReceiver.QuickDeWitnessSettlementResult.Settled -> {
+                                        if (settleRes.deRecordRetired) quickDeRecordsRetiredCount++
+                                    }
+                                    is DirectBootUnlockReceiver.QuickDeWitnessSettlementResult.BlockedFailClosed -> {
+                                        Log.w(TAG, "Failed settling dangling Quick DE witness for alarm ${deRec.alarmId}: ${settleRes.reason}")
+                                        quickBoundedLateFailedCount++
+                                    }
+                                    is DirectBootUnlockReceiver.QuickDeWitnessSettlementResult.NoMatchingWitness -> Unit
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (!deLedgerUnhealthy) {
+                    quickReport = quickAlarmScheduler?.let { scheduler ->
+                        withContext(
+                            QuickAlarmScheduler.CanonicalQuickLifecycleContext +
+                                QuickAlarmScheduler.AuthorizedQuickExclusionContext(blockedQuickIds.toSet())
+                        ) {
+                            scheduler.reconcileQuickAlarms(
+                                entrySource = com.sysadmindoc.alarmclock.domain.ReconcileEntrySource.SYSTEM_RECOVERY,
+                                nowEpochMs = nowWallStep5,
+                                nowElapsedMs = nowElapsedStep5
+                            )
+                        }
+                    }
+                }
+
+                if (!deLedgerUnhealthy && quickReport != null && db != null && alarmSessionRuntimeBridge != null) {
+                    for (quickAlarm in quickReport.boundedLateRecoveries) {
+                        if (quickAlarm.id in blockedQuickIds) continue
+                        when (
+                            processBoundedLateQuickRecovery(
+                                deContext = deContext,
+                                db = db,
+                                quickAlarm = quickAlarm,
+                                alreadySettledDe = (quickAlarm.id to quickAlarm.quickTriggerEpochMs) in preSettledQuickKeys,
+                                nowWallClockMs = nowWallStep5,
+                                nowElapsedRealtimeMs = nowElapsedStep5,
+                                bootCount = bootCountStep5
+                            )
+                        ) {
+                            QuickBoundedLateOutcome.ADMITTED -> {
+                                quickBoundedLateAdmittedCount++
+                                needLifoReElection = true
+                            }
+                            QuickBoundedLateOutcome.ADMITTED_CLEANUP_FAILED -> {
+                                quickBoundedLateAdmittedCount++
+                                quickBoundedLateFailedCount++
+                                needLifoReElection = true
+                            }
+                            QuickBoundedLateOutcome.DUPLICATE_SUPPRESSED_DE_RETIRED -> {
+                                quickDuplicateSuppressedCount++
+                                quickDeRecordsRetiredCount++
+                            }
+                            QuickBoundedLateOutcome.DE_RETIRED_CLEANUP_FAILED -> {
+                                quickDeRecordsRetiredCount++
+                                quickBoundedLateFailedCount++
+                            }
+                            QuickBoundedLateOutcome.DUPLICATE_SUPPRESSED -> {
+                                quickDuplicateSuppressedCount++
+                            }
+                            QuickBoundedLateOutcome.FAILED -> {
+                                quickBoundedLateFailedCount++
+                            }
+                        }
+                    }
+                }
+
+                batchResult = if (routeAuthority.isOwnerRouteActive() && scheduleAuthorityReconciler != null) {
+                    val reconciledCount = scheduleAuthorityReconciler.reconcileBootAuthorities()
+                    Log.i(TAG, "Owner route single-pass boot reconciliation completed ($reconciledCount authorities)")
+                    ScheduleOutcome.BatchResult(
+                        armedCount = reconciledCount,
+                        blockedCount = 0,
+                        failedCount = 0,
+                        noArmCount = 0,
+                        outcomes = emptyMap()
+                    )
+                } else {
+                    alarmScheduler.rescheduleAllInBatches(
+                        forceRecalculate = forceRecalculate,
+                        batchSize = RESCHEDULE_BATCH_SIZE
+                    ).also {
+                        Log.i(
+                            TAG,
+                            "Rescheduled ${it.totalProcessed} enabled alarms after $sourceAction " +
+                                "(armed: ${it.armedCount}, blocked: ${it.blockedCount}, failed: ${it.failedCount}, noArm: ${it.noArmCount})"
+                        )
+                    }
+                }
+
+                projectionOutcome = runDirectBootProjectionHook(sourceAction)
+                if (alarmRepository != null) {
+                    WakeConfirmOccurrenceStore.recoverPendingEnqueues(
+                        context = applicationContext,
+                        alarmRepository = alarmRepository,
+                        trigger = recoveryTriggerFor(sourceAction)
+                    )
+                }
+            }
+
+            val effectiveLifoElectionResult = if (needLifoReElection && !deCeDependentEffectsBlocked) {
+                alarmSessionRuntimeBridge?.electForegroundOwner(
+                    nowWallClockMs = canonicalWallClockProvider(),
+                    elapsedRealtimeMs = canonicalElapsedRealtimeProvider(),
+                    bootCount = canonicalBootCountProvider(),
+                    externalOutputUnknownReason = testExternalOutputUnknownReasonProvider() ?: deCeFailureReason,
+                    resumePausedChallenge = false
+                ) ?: lifoElectionResult
+            } else {
+                lifoElectionResult
+            }
+
+            val reconcileResult = holidayReconcileCoordinator?.reconcile(isMaterialChange = false)
+
+            // Step 6: Outcome aggregation & bounded retry
+            recordStep(CanonicalRecoveryStep.STEP_6_OUTCOME_AGGREGATION)
+            val missingRequiredDependencies = buildList {
+                if (!allowPartialCanonicalTestHarness) {
+                    if (alarmRepository == null) add("alarmRepository")
+                    if (alarmSessionRepository == null) add("alarmSessionRepository")
+                    if (alarmSessionTransitionEngine == null && testAuthoritativeSessionCasReconciler == null) {
+                        add("alarmSessionTransitionEngine")
+                    }
+                    if (alarmSessionRuntimeBridge == null) add("alarmSessionRuntimeBridge")
+                    if (scheduleAuthorityOwnerProvider == null && testAuthoritativeSessionCasReconciler == null) {
+                        add("scheduleAuthorityOwnerProvider")
+                    }
+                    if (quickAlarmScheduler == null) add("quickAlarmScheduler")
+                    if (preferencesManager == null) add("preferencesManager")
+                }
+                if (routeAuthority.isOwnerRouteActive() &&
+                    !deCeDependentEffectsBlocked &&
+                    projectionOutcome is AlarmScheduler.DirectBootProjectionHookOutcome.ProjectorUnavailable
+                ) {
+                    add("directBootNormalProjectorProvider")
+                }
+            }
+            val hasFullCanonicalGraph = effectiveCasReconciler != null &&
+                sessionRepo != null &&
+                alarmSessionRuntimeBridge != null
+            val witnessCorruptCount = (canonicalRecoveryOutcome as? CanonicalSnoozeRecoverySweepOutcome.Completed)
+                ?.rejectedOrCorruptCount ?: 0
+            val hasQuarantine = hasFullCanonicalGraph && (
+                sessionCasQuarantined > 0 ||
+                    witnessCorruptCount > 0 ||
+                    effectiveLifoElectionResult is LifoForegroundElectionResult.BlockedByUnknownOrQuarantine
+                )
+
+            val lifoConflict = effectiveLifoElectionResult is LifoForegroundElectionResult.BlockedByUnknownOrQuarantine &&
+                (effectiveLifoElectionResult.reason == "EXPIRED_SESSION_TERMINATION_CONFLICT" ||
+                    effectiveLifoElectionResult.reason.startsWith("STALE_ELECTION_"))
+            val quickFailed = quickReport?.failedAlarms?.isNotEmpty() == true || quickBoundedLateFailedCount > 0
+            val batchFailedCount = batchResult?.failedCount ?: 0
+            val projectionFailed = projectionOutcome is AlarmScheduler.DirectBootProjectionHookOutcome.Failed
+            val projectionBlocked = projectionOutcome is AlarmScheduler.DirectBootProjectionHookOutcome.Blocked
+            val holidayPending = reconcileResult is com.sysadmindoc.alarmclock.data.repository.HolidayReconcileResult.PendingRetry
+
+            val hasRetryableFailure = deCeFailed ||
+                sessionCasFailed > 0 ||
+                sessionCasConflicts > 0 ||
+                canonicalPartialFailures > 0 ||
+                lifoConflict ||
+                quickFailed ||
+                batchFailedCount > 0 ||
+                projectionFailed ||
+                holidayPending
+
+            val isCleanCompletion = !hasRetryableFailure &&
+                missingRequiredDependencies.isEmpty() &&
+                !hasQuarantine &&
+                !projectionBlocked &&
+                !deCeDependentEffectsBlocked
+
+            val finalResult = if (hasRetryableFailure) {
+                boundedRetryResult().also { res ->
+                    Log.w(
+                        TAG,
+                        "Canonical recovery aggregated failures for $sourceAction " +
+                            "(deCe=$deCeFailed, casFail=$sessionCasFailed, casConflict=$sessionCasConflicts, " +
+                            "witnessPartial=$canonicalPartialFailures, lifoConflict=$lifoConflict, quickFailed=$quickFailed, " +
+                            "batchFailed=$batchFailedCount, projectionFailed=$projectionFailed, holidayPending=$holidayPending) -> $res"
+                    )
+                }
+            } else if (missingRequiredDependencies.isNotEmpty() || hasQuarantine || projectionBlocked) {
+                Log.w(
+                    TAG,
+                    "Canonical recovery non-clean fail-closed for $sourceAction " +
+                        "(missingDeps=$missingRequiredDependencies, hasQuarantine=$hasQuarantine, " +
+                        "projectionBlocked=$projectionBlocked) -> Result.failure()"
+                )
+                Result.failure()
+            } else {
+                upcomingCoordinator?.reconcileAll()
+                Result.success()
+            }
+
+            lastCanonicalRecoverySummary = CanonicalRecoverySummary(
+                sourceAction = sourceAction,
+                executedSteps = executedSteps.toList(),
+                ceUnlocked = true,
+                dbCompatible = true,
+                blockedByRestoreFence = false,
+                restoreOutcome = restoreOutcome,
+                missingRequiredDependencies = missingRequiredDependencies,
+                deCeHandoffError = deCeHandoffError,
+                deCeConsumerResult = deCeConsumerResult,
+                deCeDependentEffectsBlocked = deCeDependentEffectsBlocked,
+                sessionCasSucceededCount = sessionCasSucceeded,
+                sessionCasConflictCount = sessionCasConflicts,
+                sessionCasFailedCount = sessionCasFailed,
+                sessionCasQuarantinedCount = sessionCasQuarantined,
+                snoozeWitnessOutcome = canonicalRecoveryOutcome,
+                lifoElectionResult = effectiveLifoElectionResult,
+                quickReport = quickReport,
+                batchResult = batchResult,
+                projectionOutcome = projectionOutcome,
+                holidayResult = reconcileResult,
+                isCleanCompletion = isCleanCompletion,
+                workerResult = finalResult,
+                quickBoundedLateEligibleCount = quickReport?.boundedLateRecoveries?.size ?: 0,
+                quickBoundedLateAdmittedCount = quickBoundedLateAdmittedCount,
+                quickDuplicateSuppressedCount = quickDuplicateSuppressedCount,
+                quickBoundedLateFailedCount = quickBoundedLateFailedCount,
+                quickDeRecordsRetiredCount = quickDeRecordsRetiredCount
+            )
+            finalResult
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Canonical recovery failed after $sourceAction", e)
+            val errRes = boundedRetryResult()
+            lastCanonicalRecoverySummary = CanonicalRecoverySummary(
+                sourceAction = sourceAction,
+                executedSteps = executedSteps.toList(),
+                ceUnlocked = true,
+                dbCompatible = true,
+                blockedByRestoreFence = false,
+                isCleanCompletion = false,
+                workerResult = errRes,
+                unexpectedError = "${e.javaClass.name}: ${e.message}\n${e.stackTraceToString().take(800)}"
+            )
+            errRes
+        }
+    }
+
+    private enum class QuickBoundedLateOutcome {
+        ADMITTED,
+        ADMITTED_CLEANUP_FAILED,
+        DUPLICATE_SUPPRESSED_DE_RETIRED,
+        DE_RETIRED_CLEANUP_FAILED,
+        DUPLICATE_SUPPRESSED,
+        FAILED
+    }
+
+    private suspend fun hasQuickCeDeliveryOrSessionWitness(
+        db: com.sysadmindoc.alarmclock.data.local.AlarmDatabase,
+        quickAlarm: com.sysadmindoc.alarmclock.data.model.Alarm
+    ): Boolean {
+        val triggerEpoch = quickAlarm.quickTriggerEpochMs
+        val quickReceiptKey = "quick_${quickAlarm.id}_trig_${triggerEpoch}"
+        val receiptDao = db.directBootOccurrenceReceiptDao()
+        val hasQuickReceipt = receiptDao.findByOccurrenceKey(quickReceiptKey) != null ||
+            receiptDao.findByAlarmId(quickAlarm.id).any {
+                it.triggerTime == triggerEpoch && it.recordType == "QUICK_DELIVERED"
+            }
+
+        val occKey = com.sysadmindoc.alarmclock.data.model.AlarmOccurrenceId.fromAlarm(quickAlarm, triggerEpoch).key
+        val admissionKey = "admission_${quickAlarm.id}_$occKey"
+        val hasTombstone = alarmSessionRepository?.getTombstoneByAdmissionKey(admissionKey) != null
+        val hasExistingSession = alarmSessionRepository?.getNonCompletedSessionsDesc()
+            ?.any { it.alarmId == quickAlarm.id && it.occurrenceKey == occKey } == true
+
+        return hasQuickReceipt || hasTombstone || hasExistingSession
+    }
+
+    private suspend fun verifyAndCleanupQuick(
+        alarmId: Long,
+        expectedTriggerEpochMs: Long
+    ): Boolean {
+        val scheduler = quickAlarmScheduler ?: return false
+        return scheduler.cleanupQuickIfIdentityMatches(alarmId, expectedTriggerEpochMs)
+    }
+
+    private suspend fun resolveCommittedSettingsForQuickAdmission(): AppSettings? {
+        val prefs = preferencesManager ?: return null
+        val loadedSettings = try {
+            withTimeoutOrNull(settingsLoadTimeoutMs.milliseconds) {
+                prefs.getCurrentSettings()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed loading committed AppSettings for Quick admission", e)
+            return null
+        }
+        if (loadedSettings == null || !prefs.isSettingsLoaded || prefs.hasSettingsReadError) {
+            Log.w(
+                TAG,
+                "Deferring Quick admission: settings uncommitted/unhealthy " +
+                    "(loadedNull=${loadedSettings == null}, isSettingsLoaded=${prefs.isSettingsLoaded}, " +
+                    "hasReadError=${prefs.hasSettingsReadError})"
+            )
+            return null
+        }
+        return loadedSettings
+    }
+
+    private suspend fun processBoundedLateQuickRecovery(
+        deContext: Context,
+        db: com.sysadmindoc.alarmclock.data.local.AlarmDatabase,
+        quickAlarm: com.sysadmindoc.alarmclock.data.model.Alarm,
+        alreadySettledDe: Boolean,
+        nowWallClockMs: Long,
+        nowElapsedRealtimeMs: Long,
+        bootCount: Long
+    ): QuickBoundedLateOutcome {
+        val triggerEpoch = quickAlarm.quickTriggerEpochMs
+        if (!quickAlarm.isEnabled || !quickAlarm.isQuickAlarm || triggerEpoch <= 0L) {
+            return QuickBoundedLateOutcome.FAILED
+        }
+
+        // 1. Check exact KIND_QUICK DE delivery witness if not already settled in pre-reconcile step.
+        // Never treats NORMAL-only takeover/witness/claim records or LEGACY_DELIVERY as Quick delivery proof.
+        if (!alreadySettledDe) {
+            when (
+                val settleRes = DirectBootUnlockReceiver.settleQuickDeliveryWitnessWithRoomReceipt(
+                    deContext = deContext,
+                    database = db,
+                    alarmId = quickAlarm.id,
+                    triggerTime = triggerEpoch,
+                    nowWallClockMs = nowWallClockMs
+                )
+            ) {
+                is DirectBootUnlockReceiver.QuickDeWitnessSettlementResult.Settled -> {
+                    val cleaned = verifyAndCleanupQuick(quickAlarm.id, triggerEpoch)
+                    return if (settleRes.deRecordRetired) {
+                        if (cleaned) {
+                            QuickBoundedLateOutcome.DUPLICATE_SUPPRESSED_DE_RETIRED
+                        } else {
+                            QuickBoundedLateOutcome.DE_RETIRED_CLEANUP_FAILED
+                        }
+                    } else {
+                        QuickBoundedLateOutcome.FAILED
+                    }
+                }
+                is DirectBootUnlockReceiver.QuickDeWitnessSettlementResult.BlockedFailClosed -> {
+                    Log.w(TAG, "Quick bounded-late blocked fail-closed by DE/Room witness check for alarm ${quickAlarm.id}: ${settleRes.reason}")
+                    return QuickBoundedLateOutcome.FAILED
+                }
+                is DirectBootUnlockReceiver.QuickDeWitnessSettlementResult.NoMatchingWitness -> Unit
+            }
+        }
+
+        // 2. Check Quick-scoped CE Room duplicate witnesses (Quick receipt, Admission tombstone, Session).
+        if (alreadySettledDe || hasQuickCeDeliveryOrSessionWitness(db, quickAlarm)) {
+            return if (verifyAndCleanupQuick(quickAlarm.id, triggerEpoch)) {
+                QuickBoundedLateOutcome.DUPLICATE_SUPPRESSED
+            } else {
+                QuickBoundedLateOutcome.FAILED
+            }
+        }
+
+        // 2b. Distinguish pre-output Legacy Claim from OUTPUT_OBSERVED / consumed Terminal outcome.
+        when (
+            com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.inspectQuickClaimOutputStatus(
+                deContext,
+                quickAlarm.id,
+                triggerEpoch
+            )
+        ) {
+            com.sysadmindoc.alarmclock.directboot.QuickClaimOutputStatus.OUTPUT_OBSERVED_OR_CONSUMED -> {
+                return if (verifyAndCleanupQuick(quickAlarm.id, triggerEpoch)) {
+                    QuickBoundedLateOutcome.DUPLICATE_SUPPRESSED
+                } else {
+                    QuickBoundedLateOutcome.FAILED
+                }
+            }
+            com.sysadmindoc.alarmclock.directboot.QuickClaimOutputStatus.UNCERTAIN_OR_CORRUPT -> {
+                Log.w(TAG, "Quick bounded-late blocked fail-closed by LegacyClaimStore state for alarm ${quickAlarm.id}")
+                return QuickBoundedLateOutcome.FAILED
+            }
+            com.sysadmindoc.alarmclock.directboot.QuickClaimOutputStatus.NONE_OR_PRE_OUTPUT -> Unit
+        }
+
+        // 3. F34: Require persisted committed AppSettings before admitting bounded-late Quick occurrence.
+        val committedSettings = resolveCommittedSettingsForQuickAdmission()
+            ?: return QuickBoundedLateOutcome.FAILED
+
+        // 4. Admit bounded-late Quick occurrence into canonical AlarmSession exactly once.
+        val bridge = alarmSessionRuntimeBridge ?: return QuickBoundedLateOutcome.FAILED
+        val outcome = bridge.onStart(
+            com.sysadmindoc.alarmclock.domain.session.BridgeStartRequest(
+                alarm = quickAlarm,
+                settings = committedSettings,
+                effectiveNormalAutoSilenceMinutes = null,
+                fireId = com.sysadmindoc.alarmclock.data.local.entity.AlarmIncidentEvent.fireIdFor(
+                    quickAlarm.id,
+                    triggerEpoch
+                ),
+                canonicalBaseTriggerMs = triggerEpoch,
+                scheduledTargetEpochMs = triggerEpoch,
+                nowWallClockMs = nowWallClockMs,
+                elapsedRealtimeMs = nowElapsedRealtimeMs,
+                bootCount = bootCount
+            )
+        )
+
+        return when (outcome) {
+            is com.sysadmindoc.alarmclock.domain.session.SessionBridgeOutcome.CanonicalResult -> {
+                when (outcome.outcome) {
+                    is com.sysadmindoc.alarmclock.domain.session.SessionTransitionOutcome.Success -> {
+                        if (verifyAndCleanupQuick(quickAlarm.id, triggerEpoch)) {
+                            QuickBoundedLateOutcome.ADMITTED
+                        } else {
+                            QuickBoundedLateOutcome.ADMITTED_CLEANUP_FAILED
+                        }
+                    }
+                    is com.sysadmindoc.alarmclock.domain.session.SessionTransitionOutcome.DuplicateAdmissionRejected -> {
+                        if (verifyAndCleanupQuick(quickAlarm.id, triggerEpoch)) {
+                            QuickBoundedLateOutcome.DUPLICATE_SUPPRESSED
+                        } else {
+                            QuickBoundedLateOutcome.FAILED
+                        }
+                    }
+                    else -> {
+                        Log.w(TAG, "Quick bounded-late admission failed for alarm ${quickAlarm.id}: ${outcome.outcome}")
+                        QuickBoundedLateOutcome.FAILED
+                    }
+                }
+            }
+            is com.sysadmindoc.alarmclock.domain.session.SessionBridgeOutcome.DuplicateOccurrenceExisting -> {
+                if (verifyAndCleanupQuick(quickAlarm.id, triggerEpoch)) {
+                    QuickBoundedLateOutcome.DUPLICATE_SUPPRESSED
+                } else {
+                    QuickBoundedLateOutcome.FAILED
+                }
+            }
+            is com.sysadmindoc.alarmclock.domain.session.SessionBridgeOutcome.FailClosedRejected,
+            is com.sysadmindoc.alarmclock.domain.session.SessionBridgeOutcome.InactiveBridge -> {
+                Log.w(TAG, "Quick bounded-late admission rejected for alarm ${quickAlarm.id}: $outcome")
+                QuickBoundedLateOutcome.FAILED
+            }
+        }
+    }
+
+    private fun boundedRetryResult(): Result =
+        if (runAttemptCount < MAX_ATTEMPTS) Result.retry() else Result.failure()
+
+    private fun recoveryTriggerFor(sourceAction: String): WakeConfirmOccurrenceStore.RecoveryTrigger =
+        when (sourceAction) {
+            Intent.ACTION_USER_UNLOCKED -> WakeConfirmOccurrenceStore.RecoveryTrigger.UNLOCK
+            ACTION_PROCESS_START -> WakeConfirmOccurrenceStore.RecoveryTrigger.PROCESS_DEATH
+            Intent.ACTION_BOOT_COMPLETED,
+            Intent.ACTION_MY_PACKAGE_REPLACED,
+            Intent.ACTION_TIME_CHANGED,
+            Intent.ACTION_TIMEZONE_CHANGED -> WakeConfirmOccurrenceStore.RecoveryTrigger.REBOOT
+            else -> WakeConfirmOccurrenceStore.RecoveryTrigger.REBOOT
+        }
+
+    @Suppress("VisibleForTests")
+    private suspend fun resolveLocalSnoozePiPresence(session: AlarmSessionEntity): Boolean? {
+        if (session.sessionState != AlarmSessionState.SNOOZED.name || session.refireEpochMs <= 0L) {
+            return null
+        }
+        val token = alarmSessionRuntimeBridge?.findActiveSnoozeTokenForSession(session)
+            ?: findActiveSnoozeTokenFromDb(session)
+            ?: return null
+        return try {
+            val pi = alarmScheduler.lookupTokenizedPendingIntentForCancel(session.alarmId, token)
+                ?: return false
+            // PendingIntent presence (FLAG_NO_CREATE != null) does NOT prove an active AlarmManager
+            // OS slot registration. Require affirmative OS slot verification when available; otherwise
+            // fail closed to false so KNO-163 EXACT_OS_REARM idempotently re-arms the slot.
+            canonicalSnoozeOsSlotVerifier?.invoke(session, token, pi) == true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private suspend fun findActiveSnoozeTokenFromDb(session: AlarmSessionEntity): String? {
+        val db = alarmRepository?.database ?: return null
+        val occDao = db.issuedOccurrenceDao()
+        val intentDao = db.durableOperationIntentDao()
+        val matching = occDao.getOccurrencesByAlarmAndScheduledAt(session.alarmId, session.refireEpochMs)
+            .filter { occ ->
+                (occ.status == IssuedOccurrence.STATUS_ISSUED || occ.status == IssuedOccurrence.STATUS_ADMITTED) &&
+                    intentDao.getIntentByToken(occ.issueToken)?.let { intent ->
+                        intent.operationKind == "SNOOZE" &&
+                            intent.incarnationId == session.sessionId &&
+                            intent.phase !in setOf(
+                                DurableOperationIntent.PHASE_ABORTED,
+                                DurableOperationIntent.PHASE_EXPIRED
+                            )
+                    } == true
+            }
+        return matching.firstOrNull { it.status == IssuedOccurrence.STATUS_ISSUED }?.issueToken
+            ?: matching.firstOrNull()?.issueToken
+    }
+
+    sealed interface PostRestoreEnqueueOutcome {
+        data object Enqueued : PostRestoreEnqueueOutcome
+        data class EnqueueFailed(val cause: Throwable) : PostRestoreEnqueueOutcome
+    }
+
     companion object {
         const val WORK_NAME = "boot_reschedule_alarms"
+        const val POST_RESTORE_WORK_NAME = "post_restore_boot_reschedule_alarms"
+        const val ACTION_RESTORE_FINALIZED = "com.sysadmindoc.alarmclock.RESTORE_FINALIZED"
+        const val ACTION_PROCESS_START = "com.sysadmindoc.alarmclock.PROCESS_START"
+
+        private val canonicalRecoveryMutex = Mutex()
 
         private const val TAG = "BootRescheduleWorker"
         private const val KEY_FORCE_RECALCULATE = "force_recalculate"
@@ -220,7 +1416,105 @@ class BootRescheduleWorker @AssistedInject constructor(
         private const val MAX_ATTEMPTS = 3
         private const val RESCHEDULE_BATCH_SIZE = 25
 
-        fun enqueue(context: Context, sourceAction: String, forceRecalculate: Boolean) {
+        @Suppress("VisibleForTests")
+        fun enqueue(
+            context: Context,
+            sourceAction: String,
+            forceRecalculate: Boolean,
+            bridgeAuthority: SessionRuntimeBridgeAuthority? = null
+        ): Operation {
+            val appContext = context.applicationContext
+            val resolvedAuthority = bridgeAuthority
+                ?: (appContext as? AlarmClockApp)?.testCanonicalBridgeAuthorityOverride
+                ?: runCatching {
+                    EntryPointAccessors.fromApplication(
+                        appContext,
+                        CanonicalSessionEntryPoint::class.java
+                    ).sessionRuntimeBridgeAuthority()
+                }.getOrNull()
+            val policy = if (resolvedAuthority?.isBridgeActive() == true) {
+                ExistingWorkPolicy.APPEND_OR_REPLACE
+            } else {
+                ExistingWorkPolicy.REPLACE
+            }
+            return enqueueWithPolicy(
+                context = context,
+                workName = WORK_NAME,
+                sourceAction = sourceAction,
+                forceRecalculate = forceRecalculate,
+                existingWorkPolicy = policy
+            )
+        }
+
+        internal suspend fun enqueuePostRestoreRecovery(context: Context): PostRestoreEnqueueOutcome {
+            return try {
+                val operation = enqueueWithPolicy(
+                    context = context,
+                    workName = POST_RESTORE_WORK_NAME,
+                    sourceAction = ACTION_RESTORE_FINALIZED,
+                    forceRecalculate = false,
+                    existingWorkPolicy = ExistingWorkPolicy.APPEND_OR_REPLACE
+                )
+                awaitEnqueueCompletion(operation)
+                PostRestoreEnqueueOutcome.Enqueued
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Log.e(TAG, "Failed to enqueue post-restore canonical snooze recovery", e)
+                PostRestoreEnqueueOutcome.EnqueueFailed(e)
+            }
+        }
+
+        private fun readCompletedFutureResult(
+            future: com.google.common.util.concurrent.ListenableFuture<Operation.State.SUCCESS>
+        ): Operation.State.SUCCESS = future.get()
+
+        private suspend fun awaitEnqueueCompletion(operation: Operation) {
+            val future = operation.result
+            if (future.isDone) {
+                try {
+                    if (future.isCancelled) {
+                        throw CancellationException("Post-restore WorkManager enqueue operation cancelled")
+                    }
+                    readCompletedFutureResult(future)
+                    return
+                } catch (e: ExecutionException) {
+                    throw e.cause ?: e
+                } catch (e: CancellationException) {
+                    throw e
+                }
+            }
+            suspendCancellableCoroutine { cont ->
+                future.addListener(
+                    {
+                        if (!cont.isActive) return@addListener
+                        try {
+                            if (future.isCancelled) {
+                                cont.cancel(CancellationException("Post-restore WorkManager enqueue operation cancelled"))
+                            } else {
+                                val state = readCompletedFutureResult(future)
+                                cont.resume(state)
+                            }
+                        } catch (e: ExecutionException) {
+                            cont.resumeWithException(e.cause ?: e)
+                        } catch (e: CancellationException) {
+                            cont.cancel(e)
+                        } catch (e: Throwable) {
+                            cont.resumeWithException(e)
+                        }
+                    },
+                    Runnable::run
+                )
+            }
+        }
+
+        private fun enqueueWithPolicy(
+            context: Context,
+            workName: String,
+            sourceAction: String,
+            forceRecalculate: Boolean,
+            existingWorkPolicy: ExistingWorkPolicy
+        ): Operation {
             val data = Data.Builder()
                 .putString(KEY_SOURCE_ACTION, sourceAction)
                 .putBoolean(KEY_FORCE_RECALCULATE, forceRecalculate)
@@ -232,9 +1526,9 @@ class BootRescheduleWorker @AssistedInject constructor(
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 10, TimeUnit.SECONDS)
                 .build()
 
-            WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
-                WORK_NAME,
-                ExistingWorkPolicy.REPLACE,
+            return WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
+                workName,
+                existingWorkPolicy,
                 request
             )
         }

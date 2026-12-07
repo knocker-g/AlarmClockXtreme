@@ -87,6 +87,7 @@ data class DirectBootDeliveryRecord(
         const val CURRENT_SCHEMA_VERSION = 2
         const val KIND_NORMAL = Alarm.KIND_NORMAL
         const val KIND_QUICK = Alarm.KIND_QUICK
+        const val PROVENANCE_LEGACY_DELIVERY = "LEGACY_DELIVERY"
 
         fun computeRecordId(
             kind: String,
