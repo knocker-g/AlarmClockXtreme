@@ -50,6 +50,12 @@ internal var missedAlarmTestIncidentRepository: com.sysadmindoc.alarmclock.data.
 @org.jetbrains.annotations.VisibleForTesting
 internal var missedAlarmTestPreferencesManager: com.sysadmindoc.alarmclock.data.preferences.PreferencesManager? = null
 
+@org.jetbrains.annotations.VisibleForTesting
+internal var missedAlarmCanonicalBridgeAuthoritySeam: com.sysadmindoc.alarmclock.domain.session.SessionRuntimeBridgeAuthority? = null
+
+@org.jetbrains.annotations.VisibleForTesting
+internal var missedAlarmCanonicalSessionRepositorySeam: com.sysadmindoc.alarmclock.data.repository.AlarmSessionRepository? = null
+
 class MissedAlarmUnlockReceiver : BroadcastReceiver() {
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
@@ -96,14 +102,63 @@ class MissedAlarmUnlockReceiver : BroadcastReceiver() {
                         .getSharedPreferences("missed_alarm_state", Context.MODE_PRIVATE)
                     val at = store.getLong("last_missed_at", 0L)
                     val id = store.getLong("last_missed_id", -1L)
+                    val storedFireId = store.getString("last_missed_fire_id", "").orEmpty()
 
-                    val decision = MissedAlarmReplayPolicy.shouldReplay(
-                        repeatMissedEnabled = settings.repeatMissedAlarms,
-                        lastMissedAtMs = at,
-                        lastMissedId = id,
-                        alarmCurrentlyFiringId = AlarmService.activeAlarmId,
-                        nowMs = System.currentTimeMillis()
-                    )
+                    val sessionEp = try {
+                        EntryPointAccessors.fromApplication(
+                            context.applicationContext,
+                            com.sysadmindoc.alarmclock.di.CanonicalSessionEntryPoint::class.java
+                        )
+                    } catch (_: Throwable) { null }
+                    val bridgeAuthority = missedAlarmCanonicalBridgeAuthoritySeam
+                        ?: sessionEp?.sessionRuntimeBridgeAuthority()
+                    val bridgeActive = bridgeAuthority?.isBridgeActive() == true
+
+                    val decision = if (bridgeActive) {
+                        val sessionRepo = missedAlarmCanonicalSessionRepositorySeam
+                            ?: sessionEp?.alarmSessionRepository()
+                            ?: runCatching {
+                                com.sysadmindoc.alarmclock.data.repository.AlarmSessionRepository(
+                                    alarmRepo.database.alarmSessionDao()
+                                )
+                            }.getOrNull()
+                        if (sessionRepo == null) {
+                            Log.w("MissedAlarmUnlockReceiver", "Canonical session repository unavailable when Bridge active; failing closed")
+                            return@withTimeout
+                        }
+                        val matchedSession = storedFireId.takeIf { it.isNotBlank() }
+                            ?.let { sessionRepo.getLatestSessionForFireId(it) }
+                            ?: if (id > 0L) sessionRepo.getLatestSessionForAlarm(id) else null
+                        if (matchedSession != null &&
+                            matchedSession.sessionState == "COMPLETED" &&
+                            (matchedSession.terminalReason == "AUTO_END" ||
+                                matchedSession.terminalReason == "ABSOLUTE_TIMEOUT")
+                        ) {
+                            Log.i(
+                                "MissedAlarmUnlockReceiver",
+                                "Refusing replay after canonical ${matchedSession.terminalReason} for alarmId=$id"
+                            )
+                            clearMissedAlarmMarkerIfMatching(store, id, at)
+                            return@withTimeout
+                        }
+                        val persistedBlockingSessions = sessionRepo.getNonCompletedSessionsDesc()
+                        MissedAlarmReplayPolicy.shouldReplay(
+                            repeatMissedEnabled = settings.repeatMissedAlarms,
+                            lastMissedAtMs = at,
+                            lastMissedId = id,
+                            alarmCurrentlyFiringId = -1L,
+                            nowMs = System.currentTimeMillis(),
+                            hasActiveCanonicalSession = persistedBlockingSessions.isNotEmpty()
+                        )
+                    } else {
+                        MissedAlarmReplayPolicy.shouldReplay(
+                            repeatMissedEnabled = settings.repeatMissedAlarms,
+                            lastMissedAtMs = at,
+                            lastMissedId = id,
+                            alarmCurrentlyFiringId = AlarmService.activeAlarmId,
+                            nowMs = System.currentTimeMillis()
+                        )
+                    }
                     if (decision.shouldClearState) {
                         clearMissedAlarmMarkerIfMatching(store, id, at)
                         return@withTimeout

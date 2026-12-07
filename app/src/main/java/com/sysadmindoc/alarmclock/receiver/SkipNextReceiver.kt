@@ -6,6 +6,7 @@ import android.content.Intent
 import android.util.Log
 import com.sysadmindoc.alarmclock.AlarmClockApp
 import com.sysadmindoc.alarmclock.data.local.entity.AlarmEvent
+import com.sysadmindoc.alarmclock.data.model.Alarm
 import com.sysadmindoc.alarmclock.domain.AlarmScheduler
 import com.sysadmindoc.alarmclock.domain.evaluator.DurableSkipClaimAdapter
 import com.sysadmindoc.alarmclock.domain.evaluator.DurableSkipClaimAdapterOutcome
@@ -32,6 +33,13 @@ import java.util.Locale
  */
 class SkipNextReceiver : BroadcastReceiver() {
 
+    companion object {
+        const val EXTRA_BASE_TRIGGER_TIME = "base_trigger_time"
+        const val EXTRA_GENERATION = "generation"
+        const val EXTRA_REVISION = "revision"
+        const val EXTRA_RESTORE_EPOCH = "restore_epoch"
+    }
+
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     internal var testScope: CoroutineScope? = null
     internal var testEntryPoint: AlarmClockApp.AppEntryPoint? = null
@@ -42,15 +50,35 @@ class SkipNextReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val alarmId = intent.getLongExtra(AlarmScheduler.EXTRA_ALARM_ID, -1L)
         val expectedScheduledAt = intent.getLongExtra(AlarmScheduler.EXTRA_SCHEDULED_AT, -1L)
+        val expectedBaseTriggerTime = intent.getLongExtra(EXTRA_BASE_TRIGGER_TIME, -1L).takeIf { it > 0L }
+        val expectedGeneration = intent.getIntExtra(EXTRA_GENERATION, -1).takeIf { it > 0 }
+        val expectedRevision = intent.getIntExtra(EXTRA_REVISION, -1).takeIf { it > 0 }
+        val expectedRestoreEpoch = intent.getLongExtra(EXTRA_RESTORE_EPOCH, -1L).takeIf { it >= 0L }
+        val isCanonicalSkip = intent.data?.scheme == "acx" ||
+            intent.hasExtra(EXTRA_BASE_TRIGGER_TIME) ||
+            intent.hasExtra(EXTRA_GENERATION) ||
+            intent.hasExtra(EXTRA_REVISION) ||
+            intent.hasExtra(EXTRA_RESTORE_EPOCH)
+
         if (alarmId <= 0L || expectedScheduledAt <= 0L) {
             Log.w("SkipNextReceiver", "Rejecting skip for alarm $alarmId: missing or non-positive occurrence identity ($expectedScheduledAt)")
             return
         }
 
+        if (isCanonicalSkip) {
+            if (expectedBaseTriggerTime == null || expectedGeneration == null || expectedRevision == null || expectedRestoreEpoch == null) {
+                Log.w(
+                    "SkipNextReceiver",
+                    "Rejecting canonical skip for alarm $alarmId: incomplete identity (base=$expectedBaseTriggerTime, gen=$expectedGeneration, rev=$expectedRevision, epoch=$expectedRestoreEpoch)"
+                )
+                return
+            }
+        }
+
         val pending = goAsync()
         val isTestExecution = testScope != null
 
-        val executeSkipLogic: suspend () -> Unit = {
+        val executeSkipLogic: suspend () -> Unit = executeSkipLogic@{
             val ep = testEntryPoint ?: EntryPointAccessors.fromApplication(
                 context.applicationContext,
                 AlarmClockApp.AppEntryPoint::class.java
@@ -63,21 +91,55 @@ class SkipNextReceiver : BroadcastReceiver() {
 
             val alarm = repo.getById(alarmId)
             if (alarm != null && alarm.isEnabled && alarm.nextTriggerTime > 0L) {
+                // F64: Reject Quick Alarms from Skip-Next
+                if (alarm.isQuickAlarm) {
+                    Log.w("SkipNextReceiver", "Rejecting skip for alarm $alarmId: Quick alarm cannot be skipped")
+                    return@executeSkipLogic
+                }
+
+                // F64: Reject skipping an alarm that has an active session in ANY active state
+                val activeSessions = repo.database.alarmSessionDao().getActiveSessionsForAlarm(alarm.id)
+                val currentSettings = preferencesManager.getCurrentSettings()
+                if (activeSessions.isNotEmpty() || (alarm.id == currentSettings.activeAlarmId && currentSettings.activeAlarmState == "FIRING")) {
+                    Log.w("SkipNextReceiver", "Rejecting skip for alarm $alarmId: active session present (sessions=${activeSessions.size}, activeAlarmId=${currentSettings.activeAlarmId})")
+                    return@executeSkipLogic
+                }
+
+                val originEpochFence = runCatching {
+                    repo.database.scheduleAuthorityDao().getMetaById(1)?.restoreEpoch
+                        ?: repo.getAuthorityByAlarmId(alarm.id)?.restoreEpoch
+                }.getOrNull()?.takeIf { it >= 0L }
+
+                // F64: Forbid substitution with latest identity; reject stale/different generation, revision, or restore epoch
+                if (isCanonicalSkip) {
+                    if (expectedGeneration != alarm.generation) {
+                        Log.w("SkipNextReceiver", "Rejecting skip for alarm $alarmId: generation mismatch (expected=$expectedGeneration, current=${alarm.generation})")
+                        return@executeSkipLogic
+                    }
+                    if (expectedRevision != alarm.revision) {
+                        Log.w("SkipNextReceiver", "Rejecting skip for alarm $alarmId: revision mismatch (expected=$expectedRevision, current=${alarm.revision})")
+                        return@executeSkipLogic
+                    }
+                    if (originEpochFence == null || expectedRestoreEpoch != originEpochFence) {
+                        Log.w("SkipNextReceiver", "Rejecting skip for alarm $alarmId: restore epoch mismatch or origin epoch unknown (expected=$expectedRestoreEpoch, current=$originEpochFence)")
+                        return@executeSkipLogic
+                    }
+                }
+
                 // Validate occurrence identity: expectedScheduledAt MUST match current alarm.nextTriggerTime
                 if (expectedScheduledAt == alarm.nextTriggerTime) {
-                    // Reject skipping an alarm that is currently FIRING in active session.
-                    val currentSettings = preferencesManager.getCurrentSettings()
-                    if (alarm.id != currentSettings.activeAlarmId || currentSettings.activeAlarmState != "FIRING") {
-                        val originalScheduledTime = alarm.nextTriggerTime
-                        val originEpochFence = runCatching {
-                            repo.database.scheduleAuthorityDao().getMetaById(1)?.restoreEpoch
-                        }.getOrNull()?.takeIf { it > 0L }
-                        val originAuthority = if (!alarm.isQuickAlarm) repo.getAuthorityByAlarmId(alarm.id) else null
-                        val outcome: com.sysadmindoc.alarmclock.domain.ScheduleOutcome
+                    val originalScheduledTime = alarm.nextTriggerTime
+                    val originAuthority = if (!alarm.isQuickAlarm) repo.getAuthorityByAlarmId(alarm.id) else null
+                    val outcome: com.sysadmindoc.alarmclock.domain.ScheduleOutcome
 
-                        if (!alarm.isRecurringSchedule) {
-                            // Single-transaction Room CAS disable + Legacy V1 cancel witness persistence
-                            val persistResult = try {
+                    if (!alarm.isRecurringSchedule || alarm.scheduleKind == Alarm.SCHEDULE_KIND_ONE_TIME || alarm.repeatDays.isEmpty()) {
+                        // F64: One-time alarms are not skip-eligible in canonical mode.
+                        if (isCanonicalSkip) {
+                            Log.w("SkipNextReceiver", "Rejecting skip for alarm $alarmId: one-time alarm is not eligible for skip in canonical mode")
+                            return@executeSkipLogic
+                        }
+                        // Single-transaction Room CAS disable + Legacy V1 cancel witness persistence
+                        val persistResult = try {
                                 repo.casDisableOneShotWithLegacyV1CancelWitness(
                                     id = alarm.id,
                                     expectedTrigger = expectedScheduledAt
@@ -166,7 +228,11 @@ class SkipNextReceiver : BroadcastReceiver() {
                             val adapterResult = adapter.executeSkipClaimAndReconcile(
                                 alarmId = alarm.id,
                                 expectedScheduledAt = expectedScheduledAt,
-                                nowEpochMs = nowMs
+                                nowEpochMs = nowMs,
+                                expectedBaseTriggerTimeEpochMs = expectedBaseTriggerTime,
+                                expectedGeneration = expectedGeneration,
+                                expectedRevision = expectedRevision,
+                                expectedRestoreEpoch = expectedRestoreEpoch
                             )
                             println("DEBUG_RECEIVER: outcome=${adapterResult.outcome}, reason=${adapterResult.decisionReason}")
 
@@ -233,15 +299,12 @@ class SkipNextReceiver : BroadcastReceiver() {
                             }
                         }
                     } else {
-                        Log.i("SkipNextReceiver", "Rejecting skip for active FIRING alarm $alarmId")
+                        Log.i("SkipNextReceiver", "Rejecting stale skip for alarm $alarmId: expected $expectedScheduledAt != current ${alarm.nextTriggerTime}")
                     }
                 } else {
-                    Log.i("SkipNextReceiver", "Rejecting stale skip for alarm $alarmId: expected $expectedScheduledAt != current ${alarm.nextTriggerTime}")
+                    Log.i("SkipNextReceiver", "Rejecting skip for disabled/unarmed alarm $alarmId")
                 }
-            } else {
-                Log.i("SkipNextReceiver", "Rejecting skip for disabled/unarmed alarm $alarmId")
             }
-        }
 
         if (isTestExecution) {
             runBlocking {

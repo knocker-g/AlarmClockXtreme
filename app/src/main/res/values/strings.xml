@@ -159,6 +159,10 @@
         <item quantity="one">%1$d retry</item>
         <item quantity="other">%1$d retries</item>
     </plurals>
+    <plurals name="firing_background_waiting_count">
+        <item quantity="one">%1$d waiting alarm</item>
+        <item quantity="other">%1$d waiting alarms</item>
+    </plurals>
     <string name="firing_default_snooze_minutes">Default snooze %1$d min</string>
     <string name="firing_ready_title">Alarm ready to dismiss</string>
     <string name="firing_ready_hold_description">You’ve cleared every required step. Hold the Dismiss button to finish, or snooze if you need a short buffer.</string>
@@ -2698,5 +2702,14 @@
     <string name="upcoming_timeline_future_readonly">Future occurrence (read-only)</string>
     <string name="alarm_edit_view_upcoming_timeline">View upcoming timeline</string>
     <string name="alarm_edit_view_holiday_calendar">View holiday calendar</string>
+
+    <!-- Canonical Wake Check & Active Session Lock (KNO-42) -->
+    <string name="wake_check_notification_body">Confirm within %1$ds or the alarm will ring again.</string>
+    <string name="wake_check_title">Wake Check</string>
+    <string name="wake_check_started_at">Original alarm: %1$s</string>
+    <string name="wake_check_remaining_seconds">Confirm within %1$ds</string>
+    <string name="wake_check_action_wake_up">I\'m Awake</string>
+    <string name="active_session_lock_banner">This alarm is currently active and cannot be edited, disabled, or deleted until completed.</string>
+    <string name="active_session_mutation_blocked">Cannot modify an active alarm until its session completes.</string>
 </resources>
 

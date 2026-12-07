@@ -46,6 +46,140 @@ import com.sysadmindoc.alarmclock.domain.evaluator.MAX_HOLIDAY_EVALUATION_WINDOW
 import com.sysadmindoc.alarmclock.domain.evaluator.OccurrenceDecision
 import com.sysadmindoc.alarmclock.domain.evaluator.ScheduleOccurrenceEvaluator
 import com.sysadmindoc.alarmclock.domain.evaluator.asLocalHolidayClassifier
+import com.sysadmindoc.alarmclock.domain.session.SessionRuntimeBridgeAuthority
+
+data class CanonicalSnoozeScheduleRequest(
+    val sessionId: String,
+    val sessionAdmissionKey: String,
+    val alarmId: Long,
+    val snoozeAtMillis: Long,
+    val snoozeIssueToken: String,
+    val originalFireId: String,
+    val originalScheduledAt: Long,
+    val expectedAlarmGeneration: Int,
+    val expectedSessionRevision: Int,
+    val nowMs: Long = System.currentTimeMillis()
+)
+
+sealed interface CanonicalSnoozeArmOutcome {
+    data object BridgeInactive : CanonicalSnoozeArmOutcome
+    data class PermissionBlocked(val alarmId: Long, val reason: String) : CanonicalSnoozeArmOutcome
+    data class WitnessRejected(val alarmId: Long, val reason: String) : CanonicalSnoozeArmOutcome
+    data class OsRegistrationFailed(
+        val alarmId: Long,
+        val snoozeIssueToken: String,
+        val cause: Throwable?
+    ) : CanonicalSnoozeArmOutcome
+
+    data class CompensationCancelled(
+        val alarmId: Long,
+        val snoozeIssueToken: String,
+        val reason: String
+    ) : CanonicalSnoozeArmOutcome
+
+    data class CompensationUncertain(
+        val alarmId: Long,
+        val snoozeIssueToken: String,
+        val reason: String,
+        val cause: Throwable? = null
+    ) : CanonicalSnoozeArmOutcome
+
+    data class Armed(
+        val alarmId: Long,
+        val snoozeAtMillis: Long,
+        val snoozeIssueToken: String,
+        val fireId: String,
+        val restoreEpoch: Long,
+        val expectedGeneration: Int,
+        val identitySafety: CrossIdentitySafety.ExactCandidate
+    ) : CanonicalSnoozeArmOutcome
+}
+
+sealed interface CanonicalSnoozeCancelOutcome {
+    data object BridgeInactive : CanonicalSnoozeCancelOutcome
+    data class Rejected(
+        val alarmId: Long,
+        val snoozeIssueToken: String,
+        val reason: String
+    ) : CanonicalSnoozeCancelOutcome
+
+    data class NoExistingRegistration(
+        val alarmId: Long,
+        val snoozeIssueToken: String
+    ) : CanonicalSnoozeCancelOutcome
+
+    data class OsCancelUncertain(
+        val alarmId: Long,
+        val snoozeIssueToken: String,
+        val cause: Throwable?
+    ) : CanonicalSnoozeCancelOutcome
+
+    data class DbRevokeFailed(
+        val alarmId: Long,
+        val snoozeIssueToken: String,
+        val cause: Throwable?
+    ) : CanonicalSnoozeCancelOutcome
+
+    data class CancelledAndRevoked(
+        val alarmId: Long,
+        val snoozeIssueToken: String
+    ) : CanonicalSnoozeCancelOutcome
+}
+
+enum class CanonicalSnoozeRecoveryClass {
+    R01_WINDOW_A_PREPARED_PENDING,
+    R02_FIRING_ISSUED_PENDING,
+    R03_VALID_SNOOZED_RETAINED,
+    R04_TERMINAL_SESSION_LINGERING_TOKEN,
+    R05_ALREADY_CLEANED_UP,
+    R06_CORRUPT_OR_MISMATCHED_WITNESS
+}
+
+enum class CanonicalSnoozeRecoveryAction {
+    COMPENSATED_AND_REVOKED,
+    RETAINED_VALID_SNOOZE,
+    OS_REGISTRATION_MISSING,
+    OS_PRESENCE_UNKNOWN,
+    NO_OP_ALREADY_CLEAN,
+    FAILED_CLOSED_WITNESS_CORRUPT,
+    OS_CANCEL_UNCERTAIN_PRESERVED,
+    DB_REVOKE_FAILED_PRESERVED
+}
+
+data class CanonicalSnoozeRecoveryItemResult(
+    val snoozeIssueToken: String,
+    val alarmId: Long,
+    val classification: CanonicalSnoozeRecoveryClass,
+    val action: CanonicalSnoozeRecoveryAction,
+    val reason: String? = null,
+    val cancelOutcome: CanonicalSnoozeCancelOutcome? = null
+)
+
+sealed interface CanonicalSnoozeRecoverySweepOutcome {
+    data object BridgeInactive : CanonicalSnoozeRecoverySweepOutcome
+    data class BlockedByRestoreFence(val reason: String) : CanonicalSnoozeRecoverySweepOutcome
+    data class Completed(
+        val items: List<CanonicalSnoozeRecoveryItemResult>
+    ) : CanonicalSnoozeRecoverySweepOutcome {
+        val cleanedCount: Int
+            get() = items.count { it.action == CanonicalSnoozeRecoveryAction.COMPENSATED_AND_REVOKED }
+        val retainedCount: Int
+            get() = items.count { it.action == CanonicalSnoozeRecoveryAction.RETAINED_VALID_SNOOZE }
+        val osRegistrationMissingCount: Int
+            get() = items.count { it.action == CanonicalSnoozeRecoveryAction.OS_REGISTRATION_MISSING }
+        val osPresenceUnknownCount: Int
+            get() = items.count { it.action == CanonicalSnoozeRecoveryAction.OS_PRESENCE_UNKNOWN }
+        val alreadyCleanCount: Int
+            get() = items.count { it.action == CanonicalSnoozeRecoveryAction.NO_OP_ALREADY_CLEAN }
+        val rejectedOrCorruptCount: Int
+            get() = items.count { it.action == CanonicalSnoozeRecoveryAction.FAILED_CLOSED_WITNESS_CORRUPT }
+        val partialFailureCount: Int
+            get() = items.count {
+                it.action == CanonicalSnoozeRecoveryAction.OS_CANCEL_UNCERTAIN_PRESERVED ||
+                    it.action == CanonicalSnoozeRecoveryAction.DB_REVOKE_FAILED_PRESERVED
+            }
+    }
+}
 
 @Singleton
 class AlarmScheduler @Inject constructor(
@@ -85,6 +219,24 @@ class AlarmScheduler @Inject constructor(
 
     @androidx.annotation.VisibleForTesting
     internal var testOnImmediatePreOsBarrier: (suspend (alarmId: Long, triggerTime: Long) -> Unit)? = null
+
+    @androidx.annotation.VisibleForTesting
+    internal var testCanonicalSnoozeIssuedCasOverride: (suspend () -> Int)? = null
+
+    @androidx.annotation.VisibleForTesting
+    internal var testCanonicalSnoozeOsCancelException: (() -> Throwable?)? = null
+
+    @androidx.annotation.VisibleForTesting
+    internal var testCanonicalSnoozeDbRevokeException: (() -> Throwable?)? = null
+
+    @androidx.annotation.VisibleForTesting
+    internal var testCanonicalSnoozePiLookupException: (() -> Throwable?)? = null
+
+    @androidx.annotation.VisibleForTesting
+    internal var testOnCanonicalSnoozeSlotLockAcquired: ((Long) -> Unit)? = null
+
+    @androidx.annotation.VisibleForTesting
+    internal var testOnCanonicalSnoozeCandidateAssessed: ((String) -> Unit)? = null
 
     sealed interface DirectBootProjectionHookOutcome {
         data object SkippedLegacyOnly : DirectBootProjectionHookOutcome
@@ -184,6 +336,7 @@ class AlarmScheduler @Inject constructor(
         const val EXTRA_SCHEDULED_AT = "scheduled_at"
         const val EXTRA_ISSUE_TOKEN = "issue_token"
         const val EXTRA_RESTORE_EPOCH = "restore_epoch"
+        const val EXTRA_EXPECTED_GENERATION = "expected_generation"
         const val EXTRA_QUICK_ALARM = "EXTRA_QUICK_ALARM"
 
         private const val REQUEST_CODE_ISSUED_OCCURRENCE = 80001
@@ -1806,11 +1959,29 @@ class AlarmScheduler @Inject constructor(
         alarmId: Long,
         triggerTime: Long,
         restoreEpoch: Long
+    ): Boolean = applyRawOsSetWithEpoch(
+        alarmId = alarmId,
+        triggerTime = triggerTime,
+        restoreEpoch = restoreEpoch,
+        expectedGeneration = 0
+    )
+
+    private fun applyRawOsSetWithEpoch(
+        alarmId: Long,
+        triggerTime: Long,
+        restoreEpoch: Long,
+        expectedGeneration: Int
     ): Boolean {
         if (!canScheduleExactAlarms()) return false
         val fireId = AlarmIncidentEvent.fireIdFor(alarmId, triggerTime)
         val showAlarmClockIcon = preferencesManager.getCachedSettings().showAlarmClockIcon
-        val pendingIntent = createPendingIntentWithEpoch(alarmId, triggerTime, fireId, restoreEpoch)
+        val pendingIntent = createPendingIntentWithEpoch(
+            alarmId = alarmId,
+            triggerTime = triggerTime,
+            fireId = fireId,
+            restoreEpoch = restoreEpoch,
+            expectedGeneration = expectedGeneration
+        )
         return try {
             if (showAlarmClockIcon) {
                 alarmManager.setAlarmClock(
@@ -2354,7 +2525,13 @@ class AlarmScheduler @Inject constructor(
             }
         } else {
             val restoreEpoch = expectedRestoreEpoch ?: (currentRestoreEpochOrNull() ?: 0L)
-            val osSuccess = applyRawOsSetWithEpoch(alarmId, triggerTime, restoreEpoch)
+            val resolvedGeneration = when {
+                currentAlarm != null && currentAlarm.isQuickAlarm -> 0
+                currentAlarm != null && currentAlarm.generation > 0 -> currentAlarm.generation
+                expectedGeneration != null && expectedGeneration > 0 -> expectedGeneration
+                else -> 0
+            }
+            val osSuccess = applyRawOsSetWithEpoch(alarmId, triggerTime, restoreEpoch, resolvedGeneration)
             if (osSuccess) freshOsRegistration = true
             osSuccess
         }
@@ -2715,7 +2892,8 @@ class AlarmScheduler @Inject constructor(
         alarmId: Long,
         triggerTime: Long = 0L,
         fireId: String = "",
-        restoreEpoch: Long = 0L
+        restoreEpoch: Long = 0L,
+        expectedGeneration: Int = 0
     ): PendingIntent {
         val intent = Intent(context, AlarmReceiver::class.java).apply {
             action = "com.sysadmindoc.alarmclock.ALARM_FIRE"
@@ -2725,6 +2903,9 @@ class AlarmScheduler @Inject constructor(
             putExtra(EXTRA_QUICK_ALARM, false)
             if (restoreEpoch > 0L) {
                 putExtra(EXTRA_RESTORE_EPOCH, restoreEpoch)
+            }
+            if (expectedGeneration > 0) {
+                putExtra(EXTRA_EXPECTED_GENERATION, expectedGeneration)
             }
         }
         return PendingIntent.getBroadcast(
@@ -2818,15 +2999,16 @@ class AlarmScheduler @Inject constructor(
      * Uses filterEquals-distinct Intent.data URI ("alarmclock://alarm/issue?alarmId=$alarmId&token=$issueToken")
      * and a constant requestCode so that different issueTokens produce distinct PendingIntent slots
      * without alarmId.toInt() integer truncation collisions.
-     * DORMANT helper for P2A.
      */
+    @JvmOverloads
     @androidx.annotation.VisibleForTesting
     internal fun createTokenizedPendingIntent(
         alarmId: Long,
         triggerTime: Long,
         fireId: String,
         issueToken: String,
-        restoreEpoch: Long = 0L
+        restoreEpoch: Long = 0L,
+        expectedGeneration: Int = 0
     ): PendingIntent {
         require(issueToken.isNotBlank()) { "issueToken MUST NOT be blank for tokenized PendingIntent" }
         require(alarmId > 0L) { "alarmId MUST be positive for tokenized PendingIntent" }
@@ -2844,6 +3026,9 @@ class AlarmScheduler @Inject constructor(
             if (restoreEpoch > 0L) {
                 putExtra(EXTRA_RESTORE_EPOCH, restoreEpoch)
             }
+            if (expectedGeneration > 0) {
+                putExtra(EXTRA_EXPECTED_GENERATION, expectedGeneration)
+            }
         }
         return PendingIntent.getBroadcast(
             context,
@@ -2855,7 +3040,6 @@ class AlarmScheduler @Inject constructor(
 
     /**
      * Performs a FLAG_NO_CREATE lookup for a tokenized PendingIntent matching [alarmId] and [issueToken].
-     * DORMANT helper for P2A.
      */
     @androidx.annotation.VisibleForTesting
     internal fun lookupTokenizedPendingIntentForCancel(alarmId: Long, issueToken: String): PendingIntent? {
@@ -2872,6 +3056,1145 @@ class AlarmScheduler @Inject constructor(
             intent,
             PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
         )
+    }
+
+    private fun evaluateCanonicalSnoozeSafety(
+        alarmId: Long,
+        snoozeIssueToken: String,
+        scheduledTriggerMillis: Long,
+        expectedGeneration: Int,
+        expectedRevision: Int,
+        instanceToken: String?,
+        restoreEpoch: Long
+    ): CrossIdentitySafety {
+        val uri = buildTokenizedMainV2UriString(alarmId, snoozeIssueToken)
+        val descriptor = PendingIntentIdentityDescriptor(
+            operationType = PendingIntentOperationType.BROADCAST,
+            creatorPackage = context.packageName.removeSuffix(".debug"),
+            creatorUserScope = 0,
+            targetComponent = AlarmReceiver::class.java.name,
+            intentAction = "com.sysadmindoc.alarmclock.ALARM_FIRE",
+            intentDataUri = uri,
+            requestCode = REQUEST_CODE_ISSUED_OCCURRENCE,
+            flags = PendingIntent.FLAG_IMMUTABLE
+        )
+        val lineage = OccurrenceLineageDescriptor(
+            alarmId = alarmId,
+            alarmKind = Alarm.KIND_NORMAL,
+            scheduledTriggerMillis = scheduledTriggerMillis,
+            generation = expectedGeneration,
+            revision = expectedRevision.coerceAtLeast(1),
+            issueToken = snoozeIssueToken,
+            instanceToken = instanceToken,
+            restoreEpoch = restoreEpoch
+        )
+        return PendingIntentIdentityComparator.evaluateSafety(descriptor, descriptor, lineage, lineage)
+    }
+
+    /**
+     * Canonical Snooze Token Lane (KNO-162 R3-P5-A / R3-P5-A1).
+     *
+     * Strictly gated on `bridgeAuthority.isBridgeActive()` (immutable false in production).
+     * Reuses Schema 38 `IssuedOccurrence`, `IssueSlot`, `DurableOperationIntent`, `DurableIntentTriggers`,
+     * and tokenized `alarmclock://alarm/issue?alarmId=...&token=...` PendingIntent identity so Legacy
+     * Normal alarms (`data = null`) and Canonical Snooze occurrences coexist without red04 collision.
+     */
+    internal suspend fun scheduleCanonicalSnoozeTokenized(
+        bridgeAuthority: SessionRuntimeBridgeAuthority,
+        request: CanonicalSnoozeScheduleRequest,
+        onPreOsRegistrationBarrier: (suspend (issueToken: String) -> Unit)? = null,
+        testIssuedCasOverride: (suspend () -> Int)? = null,
+        testOsCancelException: (() -> Throwable?)? = null
+    ): CanonicalSnoozeArmOutcome {
+        if (!bridgeAuthority.isBridgeActive()) {
+            return CanonicalSnoozeArmOutcome.BridgeInactive
+        }
+        if (request.alarmId <= 0L) {
+            return CanonicalSnoozeArmOutcome.WitnessRejected(request.alarmId, "INVALID_ALARM_ID")
+        }
+        if (request.sessionId.isBlank() || request.sessionAdmissionKey.isBlank()) {
+            return CanonicalSnoozeArmOutcome.WitnessRejected(request.alarmId, "BLANK_SESSION_IDENTITY")
+        }
+        if (request.originalFireId.isBlank() || request.originalScheduledAt <= 0L) {
+            return CanonicalSnoozeArmOutcome.WitnessRejected(request.alarmId, "INVALID_ORIGINAL_OCCURRENCE")
+        }
+        if (request.expectedAlarmGeneration <= 0 || request.expectedSessionRevision < 0) {
+            return CanonicalSnoozeArmOutcome.WitnessRejected(request.alarmId, "INVALID_GENERATION_OR_REVISION")
+        }
+        if (request.nowMs <= 0L || request.snoozeAtMillis <= request.nowMs) {
+            return CanonicalSnoozeArmOutcome.WitnessRejected(request.alarmId, "INVALID_SNOOZE_TRIGGER_TIME")
+        }
+        if (request.snoozeIssueToken == request.sessionId || request.snoozeIssueToken == request.sessionAdmissionKey) {
+            return CanonicalSnoozeArmOutcome.WitnessRejected(request.alarmId, "SNOOZE_TOKEN_CONFLATED_WITH_SESSION_IDENTITY")
+        }
+        if (!isValidDormantMainV2IssueToken(request.snoozeIssueToken) ||
+            !verifyMainV2UriParity(request.alarmId, request.snoozeIssueToken)
+        ) {
+            return CanonicalSnoozeArmOutcome.WitnessRejected(request.alarmId, "INVALID_SNOOZE_ISSUE_TOKEN")
+        }
+        if (!canScheduleExactAlarms()) {
+            return CanonicalSnoozeArmOutcome.PermissionBlocked(request.alarmId, "SNOOZE_EXACT_PERMISSION_REVOKED")
+        }
+
+        return withSchedulerRecoveryGate(
+            onBlocked = { CanonicalSnoozeArmOutcome.WitnessRejected(request.alarmId, "RESTORE_PREPARED_FENCE") }
+        ) {
+            withMainSlotLock(request.alarmId) {
+                val issuedDao = repository.issuedOccurrenceDao()
+                val durableDao = repository.durableOperationIntentDao()
+                val sessionDao = repository.database.alarmSessionDao()
+                val snoozeFireId = AlarmIncidentEvent.fireIdFor(request.alarmId, request.snoozeAtMillis)
+
+                val witnessResult: Pair<Long, String>? = try {
+                    repository.database.withTransaction {
+                        val dbAlarm = repository.getById(request.alarmId)
+                            ?: throw IllegalStateException("MISSING_ALARM")
+                        if (dbAlarm.isQuickAlarm || !dbAlarm.isEnabled) {
+                            throw IllegalStateException("ALARM_DISABLED_OR_QUICK")
+                        }
+                        if (dbAlarm.generation != request.expectedAlarmGeneration) {
+                            throw IllegalStateException("ALARM_GENERATION_MISMATCH")
+                        }
+                        val dbSession = sessionDao.getSessionById(request.sessionId)
+                            ?: throw IllegalStateException("MISSING_CANONICAL_SESSION")
+                        if (dbSession.alarmId != request.alarmId ||
+                            dbSession.admissionKey != request.sessionAdmissionKey ||
+                            dbSession.generation != request.expectedAlarmGeneration ||
+                            dbSession.revision != request.expectedSessionRevision ||
+                            dbSession.fireId != request.originalFireId ||
+                            dbSession.canonicalBaseTriggerMs != request.originalScheduledAt ||
+                            (dbSession.sessionState != com.sysadmindoc.alarmclock.domain.session.AlarmSessionState.FIRING.name &&
+                             dbSession.sessionState != com.sysadmindoc.alarmclock.domain.session.AlarmSessionState.SNOOZED.name)
+                        ) {
+                            throw IllegalStateException("CANONICAL_SESSION_WITNESS_MISMATCH")
+                        }
+
+                        val restoreEpoch = repository.database.scheduleAuthorityDao()
+                            .getMetaById(1)?.restoreEpoch?.takeIf { it > 0L } ?: 0L
+
+                        val existingOcc = issuedDao.getOccurrence(request.snoozeIssueToken)
+                        val existingIntent = durableDao.getIntentByToken(request.snoozeIssueToken)
+                        if (existingOcc != null || existingIntent != null) {
+                            val otherUnresolved = durableDao.getUnresolvedIntentsByAlarmId(request.alarmId)
+                                .any { it.operationToken != request.snoozeIssueToken }
+                            val matchesIdempotentPrepared = !otherUnresolved &&
+                                existingOcc != null &&
+                                existingIntent != null &&
+                                (existingOcc.status == com.sysadmindoc.alarmclock.data.local.entity.IssuedOccurrence.STATUS_PREPARED ||
+                                 existingOcc.status == com.sysadmindoc.alarmclock.data.local.entity.IssuedOccurrence.STATUS_ISSUED) &&
+                                existingOcc.outcome == com.sysadmindoc.alarmclock.data.local.entity.IssuedOccurrence.OUTCOME_PENDING &&
+                                existingOcc.activatedAt == null &&
+                                existingOcc.alarmId == request.alarmId &&
+                                existingOcc.scheduledAt == request.snoozeAtMillis &&
+                                existingOcc.fireId == snoozeFireId &&
+                                existingOcc.baseTriggerTime == request.originalScheduledAt &&
+                                existingOcc.alarmGeneration == request.expectedAlarmGeneration &&
+                                existingIntent.operationKind == "SNOOZE" &&
+                                (existingIntent.phase == com.sysadmindoc.alarmclock.data.local.entity.DurableOperationIntent.PHASE_PENDING ||
+                                 existingIntent.phase == com.sysadmindoc.alarmclock.data.local.entity.DurableOperationIntent.PHASE_COMPLETED) &&
+                                existingIntent.alarmId == request.alarmId &&
+                                existingIntent.incarnationId == request.sessionId &&
+                                existingIntent.expectedOwnerToken == request.sessionAdmissionKey &&
+                                existingIntent.expectedScheduleRevision == request.expectedSessionRevision.toLong() &&
+                                existingIntent.originalFireId == request.originalFireId &&
+                                existingIntent.originalScheduledAt == request.originalScheduledAt &&
+                                existingIntent.candidateSnoozeAt == request.snoozeAtMillis
+                            if (!matchesIdempotentPrepared) {
+                                throw IllegalStateException("EXISTING_SNOOZE_TOKEN_CONFLICT_OR_MISMATCH")
+                            }
+                            restoreEpoch to (existingOcc.authorityInstanceToken ?: request.sessionAdmissionKey)
+                        } else {
+                            val unresolved = durableDao.getUnresolvedIntentsByAlarmId(request.alarmId)
+                            if (unresolved.isNotEmpty()) {
+                                throw IllegalStateException("UNRESOLVED_DURABLE_INTENT_EXISTS")
+                            }
+                            var slot = issuedDao.getSlot(request.alarmId)
+                            if (slot == null) {
+                                issuedDao.insertSlotInitial(
+                                    com.sysadmindoc.alarmclock.data.local.entity.IssueSlot(
+                                        alarmId = request.alarmId,
+                                        currentIssueToken = null,
+                                        generationId = 1L
+                                    )
+                                )
+                                slot = issuedDao.getSlot(request.alarmId)
+                                    ?: throw IllegalStateException("ISSUE_SLOT_INIT_FAILED")
+                            }
+                            if (slot.generationId >= Long.MAX_VALUE - 100L) {
+                                throw IllegalStateException("SLOT_GENERATION_OVERFLOW")
+                            }
+                            val nextSlotGenId = slot.generationId + 1L
+                            val occurrence = com.sysadmindoc.alarmclock.data.local.entity.IssuedOccurrence(
+                                issueToken = request.snoozeIssueToken,
+                                alarmId = request.alarmId,
+                                scheduledAt = request.snoozeAtMillis,
+                                fireId = snoozeFireId,
+                                generationId = nextSlotGenId,
+                                status = com.sysadmindoc.alarmclock.data.local.entity.IssuedOccurrence.STATUS_PREPARED,
+                                activatedAt = null,
+                                outcome = com.sysadmindoc.alarmclock.data.local.entity.IssuedOccurrence.OUTCOME_PENDING,
+                                createdAt = request.nowMs,
+                                updatedAt = request.nowMs,
+                                baseTriggerTime = request.originalScheduledAt,
+                                alarmGeneration = request.expectedAlarmGeneration,
+                                authorityInstanceToken = request.sessionAdmissionKey,
+                                restoreEpoch = restoreEpoch,
+                                scheduleRevision = request.expectedSessionRevision.toLong(),
+                                definitionRevision = 0L
+                            )
+                            if (issuedDao.insertOccurrence(occurrence) <= 0L) {
+                                throw IllegalStateException("INSERT_SNOOZE_OCCURRENCE_FAILED")
+                            }
+                            if (issuedDao.casIncrementSlotGeneration(
+                                    alarmId = request.alarmId,
+                                    expectedGenId = slot.generationId,
+                                    expectedToken = slot.currentIssueToken,
+                                    newToken = slot.currentIssueToken
+                                ) != 1
+                            ) {
+                                throw IllegalStateException("SLOT_GENERATION_CAS_FAILED")
+                            }
+                            val intentWitness = com.sysadmindoc.alarmclock.data.local.entity.DurableOperationIntent(
+                                operationToken = request.snoozeIssueToken,
+                                alarmId = request.alarmId,
+                                operationEpoch = request.nowMs,
+                                incarnationId = request.sessionId,
+                                operationKind = "SNOOZE",
+                                expectedOwnerToken = request.sessionAdmissionKey,
+                                expectedScheduleRevision = request.expectedSessionRevision.toLong(),
+                                expectedRestoreEpoch = restoreEpoch.takeIf { it > 0L },
+                                phase = com.sysadmindoc.alarmclock.data.local.entity.DurableOperationIntent.PHASE_PENDING,
+                                intentRevision = 1L,
+                                originalFireId = request.originalFireId,
+                                originalScheduledAt = request.originalScheduledAt,
+                                candidateSnoozeAt = request.snoozeAtMillis
+                            )
+                            durableDao.insertValidatedIntent(intentWitness)
+                            issuedDao.getOccurrence(request.snoozeIssueToken)
+                                ?: throw IllegalStateException("READBACK_OCCURRENCE_FAILED")
+                            durableDao.getIntentByToken(request.snoozeIssueToken)
+                                ?: throw IllegalStateException("READBACK_INTENT_FAILED")
+                            restoreEpoch to request.sessionAdmissionKey
+                        }
+                    }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    return@withMainSlotLock CanonicalSnoozeArmOutcome.WitnessRejected(
+                        alarmId = request.alarmId,
+                        reason = e.message ?: e.javaClass.simpleName
+                    )
+                }
+
+                if (witnessResult == null) {
+                    return@withMainSlotLock CanonicalSnoozeArmOutcome.WitnessRejected(
+                        alarmId = request.alarmId,
+                        reason = "WITNESS_CREATION_FAILED"
+                    )
+                }
+                val (restoreEpoch, instanceToken) = witnessResult
+
+                onPreOsRegistrationBarrier?.invoke(request.snoozeIssueToken)
+
+                val identitySafety = evaluateCanonicalSnoozeSafety(
+                    alarmId = request.alarmId,
+                    snoozeIssueToken = request.snoozeIssueToken,
+                    scheduledTriggerMillis = request.snoozeAtMillis,
+                    expectedGeneration = request.expectedAlarmGeneration,
+                    expectedRevision = request.expectedSessionRevision,
+                    instanceToken = instanceToken,
+                    restoreEpoch = restoreEpoch
+                )
+                if (identitySafety !is CrossIdentitySafety.ExactCandidate) {
+                    markSnoozeWitnessAborted(
+                        issuedDao = issuedDao,
+                        durableDao = durableDao,
+                        issueToken = request.snoozeIssueToken,
+                        targetOccStatus = com.sysadmindoc.alarmclock.data.local.entity.IssuedOccurrence.STATUS_REVOKED
+                    )
+                    return@withMainSlotLock CanonicalSnoozeArmOutcome.WitnessRejected(
+                        alarmId = request.alarmId,
+                        reason = "IDENTITY_NOT_EXACT_CANDIDATE"
+                    )
+                }
+
+                val postBarrierAlarm = repository.getById(request.alarmId)
+                val postBarrierSession = sessionDao.getSessionById(request.sessionId)
+                if (postBarrierAlarm == null ||
+                    !postBarrierAlarm.isEnabled ||
+                    postBarrierAlarm.generation != request.expectedAlarmGeneration ||
+                    postBarrierSession == null ||
+                    (postBarrierSession.sessionState != com.sysadmindoc.alarmclock.domain.session.AlarmSessionState.FIRING.name &&
+                     postBarrierSession.sessionState != com.sysadmindoc.alarmclock.domain.session.AlarmSessionState.SNOOZED.name)
+                ) {
+                    markSnoozeWitnessAborted(
+                        issuedDao = issuedDao,
+                        durableDao = durableDao,
+                        issueToken = request.snoozeIssueToken,
+                        targetOccStatus = com.sysadmindoc.alarmclock.data.local.entity.IssuedOccurrence.STATUS_REVOKED
+                    )
+                    return@withMainSlotLock CanonicalSnoozeArmOutcome.WitnessRejected(
+                        alarmId = request.alarmId,
+                        reason = "STATE_DRIFT_BEFORE_OS_REGISTRATION"
+                    )
+                }
+
+                val pendingIntent = createTokenizedPendingIntent(
+                    alarmId = request.alarmId,
+                    triggerTime = request.snoozeAtMillis,
+                    fireId = snoozeFireId,
+                    issueToken = request.snoozeIssueToken,
+                    restoreEpoch = restoreEpoch,
+                    expectedGeneration = request.expectedAlarmGeneration
+                )
+                val currentOccBeforeOsReg = issuedDao.getOccurrence(request.snoozeIssueToken)
+                val effectiveIssuedCasOverride = testIssuedCasOverride ?: testCanonicalSnoozeIssuedCasOverride
+                val effectiveOsCancelException = testOsCancelException ?: testCanonicalSnoozeOsCancelException
+                val isExactRearmFaultInjection =
+                    effectiveIssuedCasOverride == null &&
+                        currentOccBeforeOsReg?.status == com.sysadmindoc.alarmclock.data.local.entity.IssuedOccurrence.STATUS_ISSUED
+                val showAlarmClockIcon = preferencesManager.getCachedSettings().showAlarmClockIcon
+                var registrationError: Throwable? = null
+                val osRegistered = try {
+                    if (isExactRearmFaultInjection) {
+                        effectiveOsCancelException?.invoke()?.let { throw it }
+                    }
+                    if (showAlarmClockIcon) {
+                        alarmManager.setAlarmClock(
+                            AlarmManager.AlarmClockInfo(request.snoozeAtMillis, createShowIntent(request.alarmId)),
+                            pendingIntent
+                        )
+                    } else {
+                        alarmManager.setExactAndAllowWhileIdle(
+                            AlarmManager.RTC_WAKEUP,
+                            request.snoozeAtMillis,
+                            pendingIntent
+                        )
+                    }
+                    true
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    registrationError = e
+                    false
+                }
+
+                if (!osRegistered) {
+                    markSnoozeWitnessAborted(
+                        issuedDao = issuedDao,
+                        durableDao = durableDao,
+                        issueToken = request.snoozeIssueToken,
+                        targetOccStatus = com.sysadmindoc.alarmclock.data.local.entity.IssuedOccurrence.STATUS_SET_FAILED
+                    )
+                    return@withMainSlotLock if (registrationError is SecurityException) {
+                        CanonicalSnoozeArmOutcome.PermissionBlocked(
+                            alarmId = request.alarmId,
+                            reason = "EXACT_ALARM_PERMISSION_REVOKED"
+                        )
+                    } else {
+                        CanonicalSnoozeArmOutcome.OsRegistrationFailed(
+                            alarmId = request.alarmId,
+                            snoozeIssueToken = request.snoozeIssueToken,
+                            cause = registrationError
+                        )
+                    }
+                }
+
+                val currentOcc = issuedDao.getOccurrence(request.snoozeIssueToken)
+                val issuedRows = if (currentOcc?.status == com.sysadmindoc.alarmclock.data.local.entity.IssuedOccurrence.STATUS_ISSUED) {
+                    1
+                } else {
+                    effectiveIssuedCasOverride?.invoke()
+                        ?: issuedDao.casUpdateOccurrenceStatus(
+                            issueToken = request.snoozeIssueToken,
+                            expectedStatus = com.sysadmindoc.alarmclock.data.local.entity.IssuedOccurrence.STATUS_PREPARED,
+                            newStatus = com.sysadmindoc.alarmclock.data.local.entity.IssuedOccurrence.STATUS_ISSUED,
+                            updatedAt = System.currentTimeMillis()
+                        )
+                }
+                if (issuedRows != 1) {
+                    return@withMainSlotLock when (
+                        val cancelOutcome = cancelCanonicalSnoozeTokenizedLocked(
+                            alarmId = request.alarmId,
+                            snoozeIssueToken = request.snoozeIssueToken,
+                            expectedAlarmGeneration = request.expectedAlarmGeneration,
+                            expectedSessionRevision = request.expectedSessionRevision,
+                            expectedScheduledAt = request.snoozeAtMillis,
+                            targetIntentPhaseOnCancel = com.sysadmindoc.alarmclock.data.local.entity.DurableOperationIntent.PHASE_ABORTED,
+                            testOsCancelException = effectiveOsCancelException,
+                            testDbRevokeException = testCanonicalSnoozeDbRevokeException
+                        )
+                    ) {
+                        is CanonicalSnoozeCancelOutcome.CancelledAndRevoked ->
+                            CanonicalSnoozeArmOutcome.CompensationCancelled(
+                                alarmId = request.alarmId,
+                                snoozeIssueToken = request.snoozeIssueToken,
+                                reason = "FAILED_TRANSITION_PREPARED_TO_ISSUED_COMPENSATED"
+                            )
+
+                        is CanonicalSnoozeCancelOutcome.NoExistingRegistration ->
+                            CanonicalSnoozeArmOutcome.CompensationCancelled(
+                                alarmId = request.alarmId,
+                                snoozeIssueToken = request.snoozeIssueToken,
+                                reason = "FAILED_TRANSITION_PREPARED_TO_ISSUED_NO_EXISTING_REGISTRATION"
+                            )
+
+                        is CanonicalSnoozeCancelOutcome.OsCancelUncertain ->
+                            CanonicalSnoozeArmOutcome.CompensationUncertain(
+                                alarmId = request.alarmId,
+                                snoozeIssueToken = request.snoozeIssueToken,
+                                reason = "OS_CANCEL_UNCERTAIN_AFTER_ISSUED_CAS_FAILURE",
+                                cause = cancelOutcome.cause
+                            )
+
+                        is CanonicalSnoozeCancelOutcome.DbRevokeFailed ->
+                            CanonicalSnoozeArmOutcome.CompensationUncertain(
+                                alarmId = request.alarmId,
+                                snoozeIssueToken = request.snoozeIssueToken,
+                                reason = "DB_REVOKE_FAILED_AFTER_ISSUED_CAS_FAILURE",
+                                cause = cancelOutcome.cause
+                            )
+
+                        is CanonicalSnoozeCancelOutcome.Rejected ->
+                            CanonicalSnoozeArmOutcome.CompensationUncertain(
+                                alarmId = request.alarmId,
+                                snoozeIssueToken = request.snoozeIssueToken,
+                                reason = "COMPENSATION_CANCEL_REJECTED:${cancelOutcome.reason}"
+                            )
+
+                        is CanonicalSnoozeCancelOutcome.BridgeInactive ->
+                            CanonicalSnoozeArmOutcome.CompensationUncertain(
+                                alarmId = request.alarmId,
+                                snoozeIssueToken = request.snoozeIssueToken,
+                                reason = "COMPENSATION_CANCEL_BRIDGE_INACTIVE"
+                            )
+                    }
+                }
+
+                CanonicalSnoozeArmOutcome.Armed(
+                    alarmId = request.alarmId,
+                    snoozeAtMillis = request.snoozeAtMillis,
+                    snoozeIssueToken = request.snoozeIssueToken,
+                    fireId = snoozeFireId,
+                    restoreEpoch = restoreEpoch,
+                    expectedGeneration = request.expectedAlarmGeneration,
+                    identitySafety = identitySafety
+                )
+            }
+        }
+    }
+
+    private suspend fun markSnoozeWitnessAborted(
+        issuedDao: com.sysadmindoc.alarmclock.data.local.IssuedOccurrenceDao,
+        durableDao: com.sysadmindoc.alarmclock.data.local.DurableOperationIntentDao,
+        issueToken: String,
+        targetOccStatus: String
+    ) {
+        try {
+            repository.database.withTransaction {
+                issuedDao.casUpdateOccurrenceStatus(
+                    issueToken = issueToken,
+                    expectedStatus = com.sysadmindoc.alarmclock.data.local.entity.IssuedOccurrence.STATUS_PREPARED,
+                    newStatus = targetOccStatus,
+                    updatedAt = System.currentTimeMillis()
+                )
+                val currentIntent = durableDao.getIntentByToken(issueToken)
+                if (currentIntent != null &&
+                    com.sysadmindoc.alarmclock.data.local.entity.DurableOperationIntent.isUnresolvedPhase(currentIntent.phase)
+                ) {
+                    durableDao.updateIntentPhase(
+                        issueToken,
+                        com.sysadmindoc.alarmclock.data.local.entity.DurableOperationIntent.PHASE_ABORTED
+                    )
+                }
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            // Pre-OS failure cleanup best-effort; caller still returns non-Armed outcome.
+        }
+    }
+
+    /**
+     * Cancels ONLY the targeted Canonical Snooze tokenized PendingIntent (never touches Legacy V1
+     * `data = null` PendingIntents or sibling snooze tokens). Preserves undetermined DB state if
+     * OS cancellation fails and fails closed when persisted authority provenance is absent or mismatched.
+     */
+    internal suspend fun cancelCanonicalSnoozeTokenized(
+        bridgeAuthority: SessionRuntimeBridgeAuthority,
+        alarmId: Long,
+        snoozeIssueToken: String,
+        expectedAlarmGeneration: Int,
+        expectedSessionRevision: Int,
+        expectedScheduledAt: Long,
+        targetIntentPhaseOnCancel: String = com.sysadmindoc.alarmclock.data.local.entity.DurableOperationIntent.PHASE_ABORTED,
+        testOsCancelException: (() -> Throwable?)? = null,
+        testDbRevokeException: (() -> Throwable?)? = null
+    ): CanonicalSnoozeCancelOutcome {
+        if (!bridgeAuthority.isBridgeActive()) {
+            return CanonicalSnoozeCancelOutcome.BridgeInactive
+        }
+        if (alarmId <= 0L ||
+            snoozeIssueToken.isBlank() ||
+            expectedAlarmGeneration <= 0 ||
+            expectedSessionRevision < 0 ||
+            expectedScheduledAt <= 0L ||
+            !isValidDormantMainV2IssueToken(snoozeIssueToken) ||
+            !verifyMainV2UriParity(alarmId, snoozeIssueToken) ||
+            targetIntentPhaseOnCancel !in setOf(
+                com.sysadmindoc.alarmclock.data.local.entity.DurableOperationIntent.PHASE_ABORTED,
+                com.sysadmindoc.alarmclock.data.local.entity.DurableOperationIntent.PHASE_COMPLETED
+            )
+        ) {
+            return CanonicalSnoozeCancelOutcome.Rejected(alarmId, snoozeIssueToken, "INVALID_CANCEL_TARGET_ARGUMENTS")
+        }
+
+        return withSchedulerRecoveryGate(
+            onBlocked = { CanonicalSnoozeCancelOutcome.Rejected(alarmId, snoozeIssueToken, "RESTORE_PREPARED_FENCE") }
+        ) {
+            withMainSlotLock(alarmId) {
+                cancelCanonicalSnoozeTokenizedLocked(
+                    alarmId = alarmId,
+                    snoozeIssueToken = snoozeIssueToken,
+                    expectedAlarmGeneration = expectedAlarmGeneration,
+                    expectedSessionRevision = expectedSessionRevision,
+                    expectedScheduledAt = expectedScheduledAt,
+                    targetIntentPhaseOnCancel = targetIntentPhaseOnCancel,
+                    testOsCancelException = testOsCancelException ?: testCanonicalSnoozeOsCancelException,
+                    testDbRevokeException = testDbRevokeException ?: testCanonicalSnoozeDbRevokeException
+                )
+            }
+        }
+    }
+
+    private suspend fun cancelCanonicalSnoozeTokenizedLocked(
+        alarmId: Long,
+        snoozeIssueToken: String,
+        expectedAlarmGeneration: Int,
+        expectedSessionRevision: Int,
+        expectedScheduledAt: Long,
+        targetIntentPhaseOnCancel: String,
+        testOsCancelException: (() -> Throwable?)? = null,
+        testDbRevokeException: (() -> Throwable?)? = null
+    ): CanonicalSnoozeCancelOutcome {
+        val issuedDao = repository.issuedOccurrenceDao()
+        val durableDao = repository.durableOperationIntentDao()
+
+        val occurrence = issuedDao.getOccurrence(snoozeIssueToken)
+            ?: return CanonicalSnoozeCancelOutcome.Rejected(
+                alarmId,
+                snoozeIssueToken,
+                "SNOOZE_OCCURRENCE_NOT_FOUND"
+            )
+        if (occurrence.alarmId != alarmId || occurrence.scheduledAt != expectedScheduledAt) {
+            return CanonicalSnoozeCancelOutcome.Rejected(
+                alarmId,
+                snoozeIssueToken,
+                "SNOOZE_OCCURRENCE_TARGET_MISMATCH"
+            )
+        }
+        if (occurrence.alarmGeneration <= 0 || occurrence.alarmGeneration != expectedAlarmGeneration) {
+            return CanonicalSnoozeCancelOutcome.Rejected(
+                alarmId,
+                snoozeIssueToken,
+                "SNOOZE_OCCURRENCE_GENERATION_MISMATCH"
+            )
+        }
+        if (occurrence.scheduleRevision > 0L && occurrence.scheduleRevision != expectedSessionRevision.toLong()) {
+            return CanonicalSnoozeCancelOutcome.Rejected(
+                alarmId,
+                snoozeIssueToken,
+                "SNOOZE_OCCURRENCE_REVISION_MISMATCH"
+            )
+        }
+
+        val intent = durableDao.getIntentByToken(snoozeIssueToken)
+        if (intent != null &&
+            (intent.alarmId != alarmId ||
+                intent.operationKind != "SNOOZE" ||
+                intent.candidateSnoozeAt == null ||
+                intent.candidateSnoozeAt != expectedScheduledAt ||
+                (intent.expectedScheduleRevision != null &&
+                    intent.expectedScheduleRevision != expectedSessionRevision.toLong()) ||
+                (intent.expectedRestoreEpoch != null &&
+                    intent.expectedRestoreEpoch != occurrence.restoreEpoch))
+        ) {
+            return CanonicalSnoozeCancelOutcome.Rejected(
+                alarmId,
+                snoozeIssueToken,
+                "SNOOZE_DURABLE_INTENT_MISMATCH"
+            )
+        }
+
+        val occAuthorityToken = occurrence.authorityInstanceToken?.takeIf { it.isNotBlank() }
+        val intentOwnerToken = intent?.expectedOwnerToken?.takeIf { it.isNotBlank() }
+        if (occAuthorityToken != null && intentOwnerToken != null && occAuthorityToken != intentOwnerToken) {
+            return CanonicalSnoozeCancelOutcome.Rejected(
+                alarmId,
+                snoozeIssueToken,
+                "SNOOZE_AUTHORITY_PROVENANCE_MISMATCH"
+            )
+        }
+        val instanceToken: String? = occAuthorityToken ?: intentOwnerToken
+        if (instanceToken.isNullOrBlank()) {
+            return CanonicalSnoozeCancelOutcome.Rejected(
+                alarmId,
+                snoozeIssueToken,
+                "MISSING_AUTHORITY_PROVENANCE"
+            )
+        }
+
+        val safety = evaluateCanonicalSnoozeSafety(
+            alarmId = alarmId,
+            snoozeIssueToken = snoozeIssueToken,
+            scheduledTriggerMillis = expectedScheduledAt,
+            expectedGeneration = expectedAlarmGeneration,
+            expectedRevision = expectedSessionRevision,
+            instanceToken = instanceToken,
+            restoreEpoch = occurrence.restoreEpoch
+        )
+        if (safety !is CrossIdentitySafety.ExactCandidate) {
+            return CanonicalSnoozeCancelOutcome.Rejected(
+                alarmId,
+                snoozeIssueToken,
+                "IDENTITY_NOT_EXACT_CANDIDATE"
+            )
+        }
+
+        val pendingIntent = lookupTokenizedPendingIntentForCancel(alarmId, snoozeIssueToken)
+        val osCancelError = try {
+            testOsCancelException?.invoke()?.let { throw it }
+            if (pendingIntent != null) {
+                alarmManager.cancel(pendingIntent)
+                pendingIntent.cancel()
+            }
+            null
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            e
+        }
+
+        if (osCancelError != null) {
+            // Fail-closed: preserve undetermined recoverable DB witness on OS cancel failure
+            return CanonicalSnoozeCancelOutcome.OsCancelUncertain(
+                alarmId = alarmId,
+                snoozeIssueToken = snoozeIssueToken,
+                cause = osCancelError
+            )
+        }
+
+        val isActiveOcc = occurrence.status in setOf(
+            com.sysadmindoc.alarmclock.data.local.entity.IssuedOccurrence.STATUS_PREPARED,
+            com.sysadmindoc.alarmclock.data.local.entity.IssuedOccurrence.STATUS_ISSUED,
+            com.sysadmindoc.alarmclock.data.local.entity.IssuedOccurrence.STATUS_ADMITTED
+        )
+        if (!isActiveOcc && pendingIntent == null) {
+            return CanonicalSnoozeCancelOutcome.NoExistingRegistration(
+                alarmId = alarmId,
+                snoozeIssueToken = snoozeIssueToken
+            )
+        }
+
+        val dbRevokeError = try {
+            repository.database.withTransaction {
+                testDbRevokeException?.invoke()?.let { throw it }
+                if (isActiveOcc) {
+                    val revRows = issuedDao.casUpdateOccurrenceStatus(
+                        issueToken = snoozeIssueToken,
+                        expectedStatus = occurrence.status,
+                        newStatus = com.sysadmindoc.alarmclock.data.local.entity.IssuedOccurrence.STATUS_REVOKED,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                    if (revRows != 1) {
+                        throw IllegalStateException("SNOOZE_OCCURRENCE_REVOKE_CAS_FAILED")
+                    }
+                }
+                val currentIntent = durableDao.getIntentByToken(snoozeIssueToken)
+                if (currentIntent != null &&
+                    com.sysadmindoc.alarmclock.data.local.entity.DurableOperationIntent.isUnresolvedPhase(currentIntent.phase)
+                ) {
+                    val intentRows = durableDao.updateIntentPhase(snoozeIssueToken, targetIntentPhaseOnCancel)
+                    if (intentRows != 1) {
+                        throw IllegalStateException("SNOOZE_INTENT_PHASE_UPDATE_FAILED")
+                    }
+                }
+            }
+            null
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            e
+        }
+
+        if (dbRevokeError != null) {
+            return CanonicalSnoozeCancelOutcome.DbRevokeFailed(
+                alarmId = alarmId,
+                snoozeIssueToken = snoozeIssueToken,
+                cause = dbRevokeError
+            )
+        }
+
+        return CanonicalSnoozeCancelOutcome.CancelledAndRevoked(
+            alarmId = alarmId,
+            snoozeIssueToken = snoozeIssueToken
+        )
+    }
+
+    private data class CanonicalSnoozeWitnessAssessment(
+        val alarmId: Long,
+        val classification: CanonicalSnoozeRecoveryClass,
+        val reason: String? = null,
+        val expectedAlarmGeneration: Int = 0,
+        val expectedSessionRevision: Int = 0,
+        val expectedScheduledAt: Long = 0L,
+        val targetIntentPhaseOnCancel: String = com.sysadmindoc.alarmclock.data.local.entity.DurableOperationIntent.PHASE_ABORTED
+    )
+
+    /**
+     * Read-only classification of a single Canonical Snooze witness (KNO-162 R3-P5-C1).
+     * Never mutates DB or OS state; fails closed as R06 on any provenance/generation/restoreEpoch mismatch.
+     */
+    internal suspend fun classifyCanonicalSnoozeWitness(
+        bridgeAuthority: SessionRuntimeBridgeAuthority,
+        snoozeIssueToken: String
+    ): CanonicalSnoozeRecoveryClass? {
+        if (!bridgeAuthority.isBridgeActive()) return null
+        val issuedDao = repository.issuedOccurrenceDao()
+        val durableDao = repository.durableOperationIntentDao()
+        val hintAlarmId = issuedDao.getOccurrence(snoozeIssueToken)?.alarmId
+            ?: durableDao.getIntentByToken(snoozeIssueToken)?.alarmId
+            ?: -1L
+        return if (hintAlarmId > 0L) {
+            withMainSlotLock(hintAlarmId) {
+                assessCanonicalSnoozeWitnessLocked(snoozeIssueToken).classification
+            }
+        } else {
+            assessCanonicalSnoozeWitnessLocked(snoozeIssueToken).classification
+        }
+    }
+
+    /**
+     * Canonical Snooze Witness Recovery (KNO-162 R3-P5-C1).
+     *
+     * Gated on `bridgeAuthority.isBridgeActive()` (Production OFF), `withSchedulerRecoveryGate`
+     * (Restore PHASE_PREPARED fence), and per-alarm `withMainSlotLock(alarmId)`.
+     * Discovers candidate tokens from the union of `DurableOperationIntent(SNOOZE)` and active
+     * `IssuedOccurrence`, classifies each into R01..R06, retains valid R03 snoozes, skips R05
+     * idempotently, fails closed on R06 with zero OS cancel, and executes exact-token cleanup
+     * for R01/R02/R04 without disturbing Legacy V1 Normal alarms or sibling tokens.
+     */
+    internal suspend fun recoverCanonicalSnoozeWitnesses(
+        bridgeAuthority: SessionRuntimeBridgeAuthority,
+        alarmIdFilter: Long? = null,
+        targetTokenFilter: String? = null,
+        testOsCancelException: (() -> Throwable?)? = null,
+        testDbRevokeException: (() -> Throwable?)? = null,
+        testOsPiLookupException: (() -> Throwable?)? = null
+    ): CanonicalSnoozeRecoverySweepOutcome {
+        if (!bridgeAuthority.isBridgeActive()) {
+            return CanonicalSnoozeRecoverySweepOutcome.BridgeInactive
+        }
+
+        return withSchedulerRecoveryGate(
+            onBlocked = { CanonicalSnoozeRecoverySweepOutcome.BlockedByRestoreFence("RESTORE_PREPARED_FENCE") }
+        ) {
+            val issuedDao = repository.issuedOccurrenceDao()
+            val durableDao = repository.durableOperationIntentDao()
+
+            val candidateAlarmHintByToken = linkedMapOf<String, Long>()
+            durableDao.getSnoozeIntents().forEach { intent ->
+                if ((alarmIdFilter == null || intent.alarmId == alarmIdFilter) &&
+                    (targetTokenFilter == null || intent.operationToken == targetTokenFilter)
+                ) {
+                    candidateAlarmHintByToken.putIfAbsent(intent.operationToken, intent.alarmId)
+                }
+            }
+            issuedDao.getActiveCanonicalSnoozeCandidateOccurrences().forEach { occ ->
+                if ((alarmIdFilter == null || occ.alarmId == alarmIdFilter) &&
+                    (targetTokenFilter == null || occ.issueToken == targetTokenFilter)
+                ) {
+                    candidateAlarmHintByToken.putIfAbsent(occ.issueToken, occ.alarmId)
+                }
+            }
+            if (targetTokenFilter != null && !candidateAlarmHintByToken.containsKey(targetTokenFilter)) {
+                candidateAlarmHintByToken[targetTokenFilter] = alarmIdFilter ?: -1L
+            }
+
+            val results = mutableListOf<CanonicalSnoozeRecoveryItemResult>()
+            val effectiveOsCancelEx = testOsCancelException ?: testCanonicalSnoozeOsCancelException
+            val effectiveDbRevokeEx = testDbRevokeException ?: testCanonicalSnoozeDbRevokeException
+            val effectiveOsPiLookupEx = testOsPiLookupException ?: testCanonicalSnoozePiLookupException
+
+            for ((token, hintAlarmId) in candidateAlarmHintByToken) {
+                val item = if (hintAlarmId > 0L) {
+                    withMainSlotLock(hintAlarmId) {
+                        testOnCanonicalSnoozeSlotLockAcquired?.invoke(hintAlarmId)
+                        recoverSingleCanonicalSnoozeWitnessLocked(
+                            snoozeIssueToken = token,
+                            testOsCancelException = effectiveOsCancelEx,
+                            testDbRevokeException = effectiveDbRevokeEx,
+                            testOsPiLookupException = effectiveOsPiLookupEx
+                        )
+                    }
+                } else {
+                    recoverSingleCanonicalSnoozeWitnessLocked(
+                        snoozeIssueToken = token,
+                        testOsCancelException = effectiveOsCancelEx,
+                        testDbRevokeException = effectiveDbRevokeEx,
+                        testOsPiLookupException = effectiveOsPiLookupEx
+                    )
+                }
+                results.add(item)
+            }
+            CanonicalSnoozeRecoverySweepOutcome.Completed(results)
+        }
+    }
+
+    private suspend fun recoverSingleCanonicalSnoozeWitnessLocked(
+        snoozeIssueToken: String,
+        testOsCancelException: (() -> Throwable?)?,
+        testDbRevokeException: (() -> Throwable?)?,
+        testOsPiLookupException: (() -> Throwable?)?
+    ): CanonicalSnoozeRecoveryItemResult {
+        val assessment = assessCanonicalSnoozeWitnessLocked(snoozeIssueToken)
+        return when (assessment.classification) {
+            CanonicalSnoozeRecoveryClass.R03_VALID_SNOOZED_RETAINED -> {
+                val (resolvedAction, resolvedReason) = try {
+                    testOsPiLookupException?.invoke()?.let { throw it }
+                    val existingPi = lookupTokenizedPendingIntentForCancel(assessment.alarmId, snoozeIssueToken)
+                    if (existingPi != null) {
+                        CanonicalSnoozeRecoveryAction.RETAINED_VALID_SNOOZE to assessment.reason
+                    } else {
+                        CanonicalSnoozeRecoveryAction.OS_REGISTRATION_MISSING to "R03_OS_SNOOZE_PI_MISSING"
+                    }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    CanonicalSnoozeRecoveryAction.OS_PRESENCE_UNKNOWN to
+                        "R03_OS_SNOOZE_PI_LOOKUP_ERROR:${e.javaClass.simpleName}"
+                }
+
+                if (resolvedAction == CanonicalSnoozeRecoveryAction.OS_REGISTRATION_MISSING ||
+                    resolvedAction == CanonicalSnoozeRecoveryAction.OS_PRESENCE_UNKNOWN
+                ) {
+                    val incidentStatus =
+                        if (resolvedAction == CanonicalSnoozeRecoveryAction.OS_REGISTRATION_MISSING) {
+                            AlarmIncidentEvent.STATUS_FAILED
+                        } else {
+                            AlarmIncidentEvent.STATUS_UNKNOWN
+                        }
+                    val incidentReason =
+                        if (resolvedAction == CanonicalSnoozeRecoveryAction.OS_REGISTRATION_MISSING) {
+                            "CANONICAL_SNOOZE_OS_REGISTRATION_MISSING"
+                        } else {
+                            "CANONICAL_SNOOZE_OS_PRESENCE_UNKNOWN"
+                        }
+                    try {
+                        alarmIncidentRepository.record(
+                            alarmId = assessment.alarmId,
+                            fireId = AlarmIncidentEvent.fireIdFor(
+                                assessment.alarmId,
+                                assessment.expectedScheduledAt
+                            ),
+                            scheduledAt = assessment.expectedScheduledAt,
+                            type = AlarmIncidentEvent.TYPE_SCHEDULE,
+                            status = incidentStatus,
+                            reasonCode = incidentReason,
+                            source = "AlarmScheduler",
+                            algorithmVersion = "CANONICAL_SNOOZE_RECOVERY_X1"
+                        )
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                        // Diagnostic incident write is best-effort; classification remains authoritative.
+                    }
+                }
+
+                CanonicalSnoozeRecoveryItemResult(
+                    snoozeIssueToken = snoozeIssueToken,
+                    alarmId = assessment.alarmId,
+                    classification = assessment.classification,
+                    action = resolvedAction,
+                    reason = resolvedReason
+                )
+            }
+
+            CanonicalSnoozeRecoveryClass.R05_ALREADY_CLEANED_UP -> CanonicalSnoozeRecoveryItemResult(
+                snoozeIssueToken = snoozeIssueToken,
+                alarmId = assessment.alarmId,
+                classification = assessment.classification,
+                action = CanonicalSnoozeRecoveryAction.NO_OP_ALREADY_CLEAN,
+                reason = assessment.reason
+            )
+
+            CanonicalSnoozeRecoveryClass.R06_CORRUPT_OR_MISMATCHED_WITNESS -> CanonicalSnoozeRecoveryItemResult(
+                snoozeIssueToken = snoozeIssueToken,
+                alarmId = assessment.alarmId,
+                classification = assessment.classification,
+                action = CanonicalSnoozeRecoveryAction.FAILED_CLOSED_WITNESS_CORRUPT,
+                reason = assessment.reason
+            )
+
+            CanonicalSnoozeRecoveryClass.R01_WINDOW_A_PREPARED_PENDING,
+            CanonicalSnoozeRecoveryClass.R02_FIRING_ISSUED_PENDING,
+            CanonicalSnoozeRecoveryClass.R04_TERMINAL_SESSION_LINGERING_TOKEN -> {
+                if (kotlinx.coroutines.currentCoroutineContext()[com.sysadmindoc.alarmclock.domain.session.AuthoritativeSessionCasReconciler.DeferOsEffectsContext] != null) {
+                    return CanonicalSnoozeRecoveryItemResult(
+                        snoozeIssueToken = snoozeIssueToken,
+                        alarmId = assessment.alarmId,
+                        classification = assessment.classification,
+                        action = CanonicalSnoozeRecoveryAction.OS_CANCEL_UNCERTAIN_PRESERVED,
+                        reason = "DEFERRED_DE_CE_FAILED:${assessment.reason}"
+                    )
+                }
+                val cancelOutcome = cancelCanonicalSnoozeTokenizedLocked(
+                    alarmId = assessment.alarmId,
+                    snoozeIssueToken = snoozeIssueToken,
+                    expectedAlarmGeneration = assessment.expectedAlarmGeneration,
+                    expectedSessionRevision = assessment.expectedSessionRevision,
+                    expectedScheduledAt = assessment.expectedScheduledAt,
+                    targetIntentPhaseOnCancel = assessment.targetIntentPhaseOnCancel,
+                    testOsCancelException = testOsCancelException,
+                    testDbRevokeException = testDbRevokeException
+                )
+                val action = when (cancelOutcome) {
+                    is CanonicalSnoozeCancelOutcome.CancelledAndRevoked,
+                    is CanonicalSnoozeCancelOutcome.NoExistingRegistration ->
+                        CanonicalSnoozeRecoveryAction.COMPENSATED_AND_REVOKED
+
+                    is CanonicalSnoozeCancelOutcome.OsCancelUncertain ->
+                        CanonicalSnoozeRecoveryAction.OS_CANCEL_UNCERTAIN_PRESERVED
+
+                    is CanonicalSnoozeCancelOutcome.DbRevokeFailed ->
+                        CanonicalSnoozeRecoveryAction.DB_REVOKE_FAILED_PRESERVED
+
+                    is CanonicalSnoozeCancelOutcome.Rejected,
+                    is CanonicalSnoozeCancelOutcome.BridgeInactive ->
+                        CanonicalSnoozeRecoveryAction.FAILED_CLOSED_WITNESS_CORRUPT
+                }
+                CanonicalSnoozeRecoveryItemResult(
+                    snoozeIssueToken = snoozeIssueToken,
+                    alarmId = assessment.alarmId,
+                    classification = assessment.classification,
+                    action = action,
+                    reason = assessment.reason,
+                    cancelOutcome = cancelOutcome
+                )
+            }
+        }
+    }
+
+    private suspend fun assessCanonicalSnoozeWitnessLocked(
+        snoozeIssueToken: String
+    ): CanonicalSnoozeWitnessAssessment {
+        testOnCanonicalSnoozeCandidateAssessed?.invoke(snoozeIssueToken)
+        val issuedDao = repository.issuedOccurrenceDao()
+        val durableDao = repository.durableOperationIntentDao()
+        val sessionDao = repository.database.alarmSessionDao()
+
+        val occ = issuedDao.getOccurrence(snoozeIssueToken)
+        val intent = durableDao.getIntentByToken(snoozeIssueToken)
+        val alarmId = occ?.alarmId ?: intent?.alarmId ?: -1L
+
+        fun r06(reason: String) = CanonicalSnoozeWitnessAssessment(
+            alarmId = alarmId,
+            classification = CanonicalSnoozeRecoveryClass.R06_CORRUPT_OR_MISMATCHED_WITNESS,
+            reason = reason
+        )
+
+        if (snoozeIssueToken.isBlank() || !isValidDormantMainV2IssueToken(snoozeIssueToken)) {
+            return r06("INVALID_SNOOZE_ISSUE_TOKEN")
+        }
+        if (occ == null) return r06("MISSING_ISSUED_OCCURRENCE")
+        if (intent == null) return r06("MISSING_SNOOZE_DURABLE_INTENT")
+        if (occ.alarmId <= 0L || occ.alarmId != intent.alarmId) {
+            return r06("SNOOZE_ALARM_ID_MISMATCH")
+        }
+        if (!verifyMainV2UriParity(occ.alarmId, snoozeIssueToken)) {
+            return r06("MAIN_V2_URI_PARITY_FAILED")
+        }
+        if (intent.operationKind != "SNOOZE") {
+            return r06("NON_SNOOZE_OPERATION_KIND")
+        }
+        if (occ.activatedAt != null) {
+            return r06("UNEXPECTED_ACTIVATED_AT_ON_SNOOZE")
+        }
+        if (occ.scheduledAt <= 0L || intent.candidateSnoozeAt == null || intent.candidateSnoozeAt != occ.scheduledAt) {
+            return r06("SNOOZE_SCHEDULED_AT_MISMATCH")
+        }
+
+        val session = sessionDao.getSessionById(intent.incarnationId)
+            ?: return r06("MISSING_CANONICAL_SESSION")
+        if (session.alarmId != occ.alarmId) {
+            return r06("SESSION_ALARM_ID_MISMATCH")
+        }
+        if (snoozeIssueToken == session.sessionId || snoozeIssueToken == session.admissionKey) {
+            return r06("SNOOZE_TOKEN_CONFLATED_WITH_SESSION_IDENTITY")
+        }
+        if (intent.originalFireId.isNullOrBlank() || intent.originalFireId != session.fireId) {
+            return r06("ORIGINAL_FIRE_ID_MISMATCH")
+        }
+        if (intent.originalScheduledAt == null ||
+            intent.originalScheduledAt <= 0L ||
+            intent.originalScheduledAt != session.canonicalBaseTriggerMs
+        ) {
+            return r06("ORIGINAL_SCHEDULED_AT_MISMATCH")
+        }
+
+        val occAuth = occ.authorityInstanceToken?.takeIf { it.isNotBlank() }
+        val intentAuth = intent.expectedOwnerToken?.takeIf { it.isNotBlank() }
+        if (occAuth == null && intentAuth == null) {
+            return r06("MISSING_AUTHORITY_PROVENANCE")
+        }
+        if (occAuth != null && intentAuth != null && occAuth != intentAuth) {
+            return r06("AUTHORITY_PROVENANCE_MISMATCH")
+        }
+        val instanceToken = occAuth ?: intentAuth!!
+        if (instanceToken != session.admissionKey) {
+            return r06("AUTHORITY_SESSION_ADMISSION_MISMATCH")
+        }
+
+        val alarm = repository.getById(occ.alarmId)
+            ?: return r06("MISSING_ALARM")
+        if (!alarm.isEnabled &&
+            session.sessionState != com.sysadmindoc.alarmclock.domain.session.AlarmSessionState.COMPLETED.name
+        ) {
+            return r06("ALARM_DISABLED")
+        }
+        if (alarm.generation <= 0 ||
+            occ.alarmGeneration <= 0 ||
+            occ.alarmGeneration != alarm.generation ||
+            session.generation != alarm.generation
+        ) {
+            return r06("GENERATION_MISMATCH")
+        }
+        if (occ.scheduleRevision > 0L && occ.scheduleRevision != session.revision.toLong()) {
+            return r06("OCCURRENCE_REVISION_MISMATCH")
+        }
+        if (intent.expectedScheduleRevision != null && intent.expectedScheduleRevision != session.revision.toLong()) {
+            return r06("INTENT_REVISION_MISMATCH")
+        }
+
+        val metaRestoreEpoch = repository.database.scheduleAuthorityDao()
+            .getMetaById(1)?.restoreEpoch?.takeIf { it > 0L }
+            ?: return r06("MISSING_META_RESTORE_EPOCH")
+        if (occ.restoreEpoch <= 0L || occ.restoreEpoch != metaRestoreEpoch) {
+            return r06("RESTORE_EPOCH_MISMATCH")
+        }
+        if (intent.expectedRestoreEpoch != null && intent.expectedRestoreEpoch != occ.restoreEpoch) {
+            return r06("INTENT_RESTORE_EPOCH_MISMATCH")
+        }
+
+        val safety = evaluateCanonicalSnoozeSafety(
+            alarmId = occ.alarmId,
+            snoozeIssueToken = snoozeIssueToken,
+            scheduledTriggerMillis = occ.scheduledAt,
+            expectedGeneration = alarm.generation,
+            expectedRevision = session.revision,
+            instanceToken = instanceToken,
+            restoreEpoch = occ.restoreEpoch
+        )
+        if (safety !is CrossIdentitySafety.ExactCandidate) {
+            return r06("IDENTITY_NOT_EXACT_CANDIDATE")
+        }
+
+        val isActiveOcc = occ.status in setOf(
+            com.sysadmindoc.alarmclock.data.local.entity.IssuedOccurrence.STATUS_PREPARED,
+            com.sysadmindoc.alarmclock.data.local.entity.IssuedOccurrence.STATUS_ISSUED,
+            com.sysadmindoc.alarmclock.data.local.entity.IssuedOccurrence.STATUS_ADMITTED
+        )
+        val isSettledRevokedOcc = occ.status in setOf(
+            com.sysadmindoc.alarmclock.data.local.entity.IssuedOccurrence.STATUS_REVOKED,
+            com.sysadmindoc.alarmclock.data.local.entity.IssuedOccurrence.STATUS_SET_FAILED,
+            com.sysadmindoc.alarmclock.data.local.entity.IssuedOccurrence.STATUS_SUPPRESSED
+        )
+        val isUnresolvedIntent = com.sysadmindoc.alarmclock.data.local.entity.DurableOperationIntent
+            .isUnresolvedPhase(intent.phase)
+        val isCompletedIntent = intent.phase ==
+            com.sysadmindoc.alarmclock.data.local.entity.DurableOperationIntent.PHASE_COMPLETED
+
+        if (isSettledRevokedOcc && !isUnresolvedIntent) {
+            return CanonicalSnoozeWitnessAssessment(
+                alarmId = occ.alarmId,
+                classification = CanonicalSnoozeRecoveryClass.R05_ALREADY_CLEANED_UP,
+                reason = "ALREADY_CLEANED_UP",
+                expectedAlarmGeneration = alarm.generation,
+                expectedSessionRevision = session.revision,
+                expectedScheduledAt = occ.scheduledAt
+            )
+        }
+        if (!isActiveOcc) {
+            return r06("INCONSISTENT_SETTLED_OCCURRENCE_UNRESOLVED_INTENT")
+        }
+
+        val firingState = com.sysadmindoc.alarmclock.domain.session.AlarmSessionState.FIRING.name
+        val snoozedState = com.sysadmindoc.alarmclock.domain.session.AlarmSessionState.SNOOZED.name
+        val completedState = com.sysadmindoc.alarmclock.domain.session.AlarmSessionState.COMPLETED.name
+
+        return when {
+            session.sessionState == firingState &&
+                occ.status == com.sysadmindoc.alarmclock.data.local.entity.IssuedOccurrence.STATUS_PREPARED &&
+                isUnresolvedIntent ->
+                CanonicalSnoozeWitnessAssessment(
+                    alarmId = occ.alarmId,
+                    classification = CanonicalSnoozeRecoveryClass.R01_WINDOW_A_PREPARED_PENDING,
+                    reason = "WINDOW_A_PREPARED_PENDING",
+                    expectedAlarmGeneration = alarm.generation,
+                    expectedSessionRevision = session.revision,
+                    expectedScheduledAt = occ.scheduledAt,
+                    targetIntentPhaseOnCancel = com.sysadmindoc.alarmclock.data.local.entity.DurableOperationIntent.PHASE_ABORTED
+                )
+
+            session.sessionState == firingState &&
+                occ.status == com.sysadmindoc.alarmclock.data.local.entity.IssuedOccurrence.STATUS_ISSUED &&
+                isUnresolvedIntent ->
+                CanonicalSnoozeWitnessAssessment(
+                    alarmId = occ.alarmId,
+                    classification = CanonicalSnoozeRecoveryClass.R02_FIRING_ISSUED_PENDING,
+                    reason = "FIRING_ISSUED_PENDING",
+                    expectedAlarmGeneration = alarm.generation,
+                    expectedSessionRevision = session.revision,
+                    expectedScheduledAt = occ.scheduledAt,
+                    targetIntentPhaseOnCancel = com.sysadmindoc.alarmclock.data.local.entity.DurableOperationIntent.PHASE_ABORTED
+                )
+
+            session.sessionState == snoozedState &&
+                (occ.status == com.sysadmindoc.alarmclock.data.local.entity.IssuedOccurrence.STATUS_ISSUED ||
+                    occ.status == com.sysadmindoc.alarmclock.data.local.entity.IssuedOccurrence.STATUS_ADMITTED) &&
+                isCompletedIntent -> {
+                if (session.refireEpochMs != occ.scheduledAt) {
+                    r06("SNOOZED_REFIRE_TIME_MISMATCH")
+                } else {
+                    CanonicalSnoozeWitnessAssessment(
+                        alarmId = occ.alarmId,
+                        classification = CanonicalSnoozeRecoveryClass.R03_VALID_SNOOZED_RETAINED,
+                        reason = "VALID_ACTIVE_SNOOZE",
+                        expectedAlarmGeneration = alarm.generation,
+                        expectedSessionRevision = session.revision,
+                        expectedScheduledAt = occ.scheduledAt
+                    )
+                }
+            }
+
+            session.sessionState == completedState &&
+                (isCompletedIntent || isUnresolvedIntent) ->
+                CanonicalSnoozeWitnessAssessment(
+                    alarmId = occ.alarmId,
+                    classification = CanonicalSnoozeRecoveryClass.R04_TERMINAL_SESSION_LINGERING_TOKEN,
+                    reason = "TERMINAL_SESSION_LINGERING_TOKEN",
+                    expectedAlarmGeneration = alarm.generation,
+                    expectedSessionRevision = session.revision,
+                    expectedScheduledAt = occ.scheduledAt,
+                    targetIntentPhaseOnCancel = if (isCompletedIntent) {
+                        com.sysadmindoc.alarmclock.data.local.entity.DurableOperationIntent.PHASE_COMPLETED
+                    } else {
+                        com.sysadmindoc.alarmclock.data.local.entity.DurableOperationIntent.PHASE_ABORTED
+                    }
+                )
+
+            else -> r06("UNSUPPORTED_WITNESS_STATE:${session.sessionState}:${occ.status}:${intent.phase}")
+        }
     }
 
     /**

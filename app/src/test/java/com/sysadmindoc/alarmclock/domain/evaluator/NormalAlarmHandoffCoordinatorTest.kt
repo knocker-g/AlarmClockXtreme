@@ -218,24 +218,25 @@ class NormalAlarmHandoffCoordinatorTest {
         assertTrue(sessions.isEmpty())
     }
 
-    // B1-02: invalid AutoEnd duration
+    // B1-02: 0 = Never Auto-end admitted, negative AutoEnd duration rejected
     @Test
     fun B1_02_invalidAutoEndDuration() = runBlocking {
         seedBaseFixtures()
 
-        // Test 0 minutes
-        val reqZero = createValidRequest(effectiveAutoSilence = 0)
-        val resZero = coordinator.coordinateHandoff(reqZero)
-        assertEquals(NormalAlarmHandoffOutcome.REJECTED_UNSUPPORTED_STATUS, resZero.outcome)
-
-        // Test negative minutes
+        // Test negative minutes -> REJECTED
         val reqNeg = createValidRequest(effectiveAutoSilence = -5)
         val resNeg = coordinator.coordinateHandoff(reqNeg)
         assertEquals(NormalAlarmHandoffOutcome.REJECTED_UNSUPPORTED_STATUS, resNeg.outcome)
 
         // Verify occurrence status remains ISSUED
-        val occ = db.issuedOccurrenceDao().getOccurrence(token)
-        assertEquals(IssuedOccurrence.STATUS_ISSUED, occ?.status)
+        val occBeforeZero = db.issuedOccurrenceDao().getOccurrence(token)
+        assertEquals(IssuedOccurrence.STATUS_ISSUED, occBeforeZero?.status)
+
+        // Test 0 minutes (0 = Never Auto-end) -> ADMITTED
+        val reqZero = createValidRequest(effectiveAutoSilence = 0)
+        val resZero = coordinator.coordinateHandoff(reqZero)
+        assertEquals(NormalAlarmHandoffOutcome.ADMITTED, resZero.outcome)
+        assertNotNull(resZero.sessionId)
     }
 
     // B1-03: invalid Boot provenance

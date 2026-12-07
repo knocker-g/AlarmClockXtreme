@@ -45,6 +45,43 @@ class AlarmClockIntentHandler @Inject constructor(
     private val timerStore: TimerStore,
     private val deliveryGuard: AlarmClockIntentDeliveryGuard
 ) {
+
+    @androidx.annotation.VisibleForTesting
+    internal var testCanonicalBridgeProvider: (() -> com.sysadmindoc.alarmclock.domain.session.AlarmSessionRuntimeBridge?)? = null
+
+    @androidx.annotation.VisibleForTesting
+    internal var testCanonicalBridgeResolutionOverride: (() -> com.sysadmindoc.alarmclock.domain.session.CanonicalBridgeResolution)? = null
+
+    @androidx.annotation.VisibleForTesting
+    internal var testClockAndBootProvider: (() -> Triple<Long, Long, Long>)? = null
+
+    private fun resolveCanonicalClockAndBoot(): Triple<Long, Long, Long> {
+        testClockAndBootProvider?.let { return it() }
+        val nowWall = System.currentTimeMillis()
+        val elapsed = android.os.SystemClock.elapsedRealtime()
+        val bootCount = try {
+            android.provider.Settings.Global.getLong(
+                context.contentResolver,
+                android.provider.Settings.Global.BOOT_COUNT,
+                0L
+            )
+        } catch (_: Throwable) {
+            0L
+        }
+        return Triple(nowWall, elapsed, bootCount)
+    }
+
+    private suspend fun electCanonicalForeground(
+        activeBridge: com.sysadmindoc.alarmclock.domain.session.AlarmSessionRuntimeBridge
+    ): com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult {
+        val (nowWallMs, elapsedMs, bootCount) = resolveCanonicalClockAndBoot()
+        return activeBridge.electForegroundOwner(
+            nowWallClockMs = nowWallMs,
+            elapsedRealtimeMs = elapsedMs,
+            bootCount = bootCount
+        )
+    }
+
     suspend fun handle(intent: Intent?): AlarmClockHandleResult {
         val command = when (val parsed = AlarmClockIntentParser.parse(intent)) {
             is AlarmClockParseResult.Valid -> parsed.command
@@ -128,6 +165,42 @@ class AlarmClockIntentHandler @Inject constructor(
     }
 
     private suspend fun snoozeAlarm(durationMinutes: Int?): AlarmClockHandleResult {
+        when (
+            val resolution = com.sysadmindoc.alarmclock.domain.session.resolveCanonicalBridge(
+                context = context,
+                testBridgeProvider = testCanonicalBridgeProvider,
+                testResolutionOverride = testCanonicalBridgeResolutionOverride
+            )
+        ) {
+            is com.sysadmindoc.alarmclock.domain.session.CanonicalBridgeResolution.DependencyFailure -> {
+                android.util.Log.w("AlarmClockIntentHandler", "Canonical bridge dependency failure during SNOOZE_ALARM: ${resolution.reason}")
+                return AlarmClockHandleResult.Handled()
+            }
+
+            is com.sysadmindoc.alarmclock.domain.session.CanonicalBridgeResolution.Active -> {
+                val election = electCanonicalForeground(resolution.bridge)
+                val fgOwner = (election as? com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.ForegroundOwner)
+                    ?.takeIf { it.isRingingEligible }
+                    ?: return AlarmClockHandleResult.Handled()
+                val fgSession = fgOwner.session
+                context.startService(
+                    AlarmFireDismissContract.snoozeServiceIntent(
+                        context = context,
+                        alarmId = fgSession.alarmId,
+                        scheduledAt = fgSession.canonicalBaseTriggerMs,
+                        fireId = fgSession.fireId,
+                        customMinutes = durationMinutes,
+                        canonicalEnvelope = AlarmFireDismissContract.CanonicalEnvelope.fromSession(
+                            fgSession,
+                            fgOwner.ownerLease
+                        )
+                    )
+                )
+                return AlarmClockHandleResult.Handled()
+            }
+
+            is com.sysadmindoc.alarmclock.domain.session.CanonicalBridgeResolution.Inactive -> Unit
+        }
         val active = AlarmService.activeAlarm.get() ?: return AlarmClockHandleResult.Handled()
         context.startService(
             AlarmFireDismissContract.snoozeServiceIntent(
@@ -142,6 +215,68 @@ class AlarmClockIntentHandler @Inject constructor(
     }
 
     private suspend fun dismissAlarm(search: AlarmSearch): AlarmClockHandleResult {
+        when (
+            val resolution = com.sysadmindoc.alarmclock.domain.session.resolveCanonicalBridge(
+                context = context,
+                testBridgeProvider = testCanonicalBridgeProvider,
+                testResolutionOverride = testCanonicalBridgeResolutionOverride
+            )
+        ) {
+            is com.sysadmindoc.alarmclock.domain.session.CanonicalBridgeResolution.DependencyFailure -> {
+                android.util.Log.w("AlarmClockIntentHandler", "Canonical bridge dependency failure during DISMISS_ALARM: ${resolution.reason}")
+                return AlarmClockHandleResult.Handled()
+            }
+
+            is com.sysadmindoc.alarmclock.domain.session.CanonicalBridgeResolution.Active -> {
+                val election = electCanonicalForeground(resolution.bridge)
+                if (election is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.BlockedByUnknownOrQuarantine) {
+                    android.util.Log.w("AlarmClockIntentHandler", "Canonical bridge blocked during DISMISS_ALARM: ${election.reason}")
+                    return AlarmClockHandleResult.Handled()
+                }
+                val fgOwner = (election as? com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.ForegroundOwner)
+                    ?.takeIf { it.isRingingEligible }
+                val fgSession = fgOwner?.session
+                val targets = resolveDismissTargets(search, fgSession?.alarmId)
+                if (targets.ringingTarget != null && fgSession != null) {
+                    context.startService(
+                        AlarmFireDismissContract.dismissServiceIntent(
+                            context = context,
+                            alarmId = fgSession.alarmId,
+                            scheduledAt = fgSession.canonicalBaseTriggerMs,
+                            fireId = fgSession.fireId,
+                            canonicalEnvelope = AlarmFireDismissContract.CanonicalEnvelope.fromSession(
+                                fgSession,
+                                fgOwner.ownerLease
+                            )
+                        )
+                    )
+                }
+                if (targets.needsSelectionUi) {
+                    return AlarmClockHandleResult.Handled(ROUTE_ALARMS)
+                }
+                var firstFailedAlarmId: Long? = null
+                targets.alarms
+                    .filterNot { it.id == targets.ringingTarget }
+                    .forEach { alarm ->
+                        val hasActiveSession = resolution.bridge.getActiveSessionsForAlarm(alarm.id).isNotEmpty()
+                        if (hasActiveSession) {
+                            android.util.Log.w("AlarmClockIntentHandler", "DISMISS_ALARM skipped alarm ${alarm.id}: active canonical session")
+                            if (firstFailedAlarmId == null) {
+                                firstFailedAlarmId = alarm.id
+                            }
+                        } else if (!dismissScheduledAlarm(alarm) && firstFailedAlarmId == null) {
+                            firstFailedAlarmId = alarm.id
+                        }
+                    }
+                if (firstFailedAlarmId != null) {
+                    return AlarmClockHandleResult.CancelFailed(firstFailedAlarmId!!)
+                }
+                return AlarmClockHandleResult.Handled()
+            }
+
+            is com.sysadmindoc.alarmclock.domain.session.CanonicalBridgeResolution.Inactive -> Unit
+        }
+
         val active = AlarmService.activeAlarm.get()
         val resolution = resolveDismissTargets(search, active?.alarmId)
 
@@ -226,8 +361,17 @@ class AlarmClockIntentHandler @Inject constructor(
             return false
         }
         if (!alarm.isRecurringSchedule) {
-            repository.setEnabled(alarm.id, enabled = false, nextTrigger = 0L)
-            return true
+            return try {
+                repository.setEnabled(alarm.id, enabled = false, nextTrigger = 0L)
+                true
+            } catch (_: com.sysadmindoc.alarmclock.data.repository.ActiveSessionMutationBlockedException) {
+                android.util.Log.w("AlarmClockIntentHandler", "DISMISS_ALARM blocked for alarm ${alarm.id}: active canonical session")
+                val latest = repository.getById(alarm.id)
+                if (latest != null && latest.isEnabled && latest.nextTriggerTime > System.currentTimeMillis()) {
+                    scheduler.schedule(latest)
+                }
+                false
+            }
         }
         val notBefore = System.currentTimeMillis() + 60_000L
         val outcome = scheduler.schedule(alarm, notBeforeMillis = notBefore)

@@ -137,20 +137,16 @@ class AlarmConfigurationSnapshotMoshiTest {
     }
 
     @Test
-    fun factoryRejectsZeroNormalAutoSilenceDuration() {
+    fun factoryAcceptsZeroNormalAutoSilenceDurationAsNeverAutoEnd() {
         val normalAlarm = Alarm(id = 101L, kind = "NORMAL")
         val settings = AppSettings(autoSilenceMinutes = 10)
 
-        try {
-            AlarmConfigurationSnapshot.from(
-                alarm = normalAlarm,
-                settings = settings,
-                effectiveNormalAutoSilenceMinutes = 0 // Zero value must be rejected
-            )
-            fail("Expected IllegalArgumentException when Normal effective auto-silence duration is 0")
-        } catch (e: IllegalArgumentException) {
-            assertTrue(e.message?.contains("Normal Alarm requires an explicit valid effective auto-silence duration") == true)
-        }
+        val snapshot = AlarmConfigurationSnapshot.from(
+            alarm = normalAlarm,
+            settings = settings,
+            effectiveNormalAutoSilenceMinutes = 0 // 0 = Never Auto-end
+        )
+        assertEquals(0, snapshot.autoSilenceMinutes)
     }
 
     @Test
@@ -167,6 +163,22 @@ class AlarmConfigurationSnapshotMoshiTest {
             fail("Expected IllegalArgumentException when Normal effective auto-silence duration is negative")
         } catch (e: IllegalArgumentException) {
             assertTrue(e.message?.contains("Normal Alarm requires an explicit valid effective auto-silence duration") == true)
+        }
+    }
+
+    @Test
+    fun factoryRejectsNegativeQuickAutoSilenceDurationWithoutCoercingToNever() {
+        val quickAlarm = Alarm(id = 203L, kind = "QUICK", quickTriggerEpochMs = 1000L)
+        val settings = AppSettings(autoSilenceMinutes = -5)
+
+        try {
+            AlarmConfigurationSnapshot.from(
+                alarm = quickAlarm,
+                settings = settings
+            )
+            fail("Expected IllegalArgumentException when Quick auto-silence duration is negative")
+        } catch (e: IllegalArgumentException) {
+            assertTrue(e.message?.contains("Quick Alarm requires a valid auto-silence duration") == true)
         }
     }
 
