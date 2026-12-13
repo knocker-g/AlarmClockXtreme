@@ -295,6 +295,17 @@ class AlarmIncidentRepositoryTest {
             .distinct()
             .take(5)
 
+        override suspend fun findSucceededIncidentsByOccurrence(
+            alarmId: Long,
+            scheduledAt: Long
+        ): List<AlarmIncidentEvent> = inserted
+            .filter {
+                it.alarmId == alarmId &&
+                    it.scheduledAt == scheduledAt &&
+                    it.status == AlarmIncidentEvent.STATUS_SUCCEEDED
+            }
+            .sortedWith(compareByDescending<AlarmIncidentEvent> { it.eventAt }.thenByDescending { it.id })
+
         override suspend fun deleteOlderThan(beforeMs: Long) {
             deleteOlderThanCalled = true
             deletedBeforeMs = beforeMs

@@ -3,6 +3,7 @@ package com.sysadmindoc.alarmclock.directboot
 import android.app.AlarmManager
 import android.app.PendingIntent
 import android.content.Context
+import android.content.SharedPreferences
 import android.os.Build
 import android.provider.Settings
 import android.text.format.DateFormat
@@ -11,6 +12,7 @@ import androidx.annotation.VisibleForTesting
 import com.sysadmindoc.alarmclock.BuildConfig
 import com.sysadmindoc.alarmclock.data.model.Alarm
 import com.sysadmindoc.alarmclock.util.AlarmTimeFormatter
+import kotlinx.coroutines.CancellationException
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -30,7 +32,41 @@ object DirectBootAlarmCache {
     private const val KEY_FIRED_ALARM_ID = "fired_alarm_id"
     private const val KEY_FIRED_TRIGGER_TIME = "fired_trigger_time"
     private const val KEY_FIRED_AT = "fired_at"
+    private const val KEY_FIRED_OUTPUT_STATUS = "fired_output_status"
     private const val DIRECT_BOOT_SHOW_REQUEST_CODE = 91_700
+
+    internal const val OUTPUT_STATUS_UNKNOWN = "OUTPUT_STATUS_UNKNOWN"
+    internal const val OUTPUT_START_ACCEPTED = "OUTPUT_START_ACCEPTED"
+    internal const val PARTIAL_OUTPUT_ACCEPTED = "PARTIAL_OUTPUT_ACCEPTED"
+    internal const val OUTPUT_NO_OUTPUT_REQUESTED = "NO_OUTPUT_REQUESTED"
+    internal const val OUTPUT_START_FAILED = "OUTPUT_START_FAILED"
+    private val APPROVED_OUTPUT_STATUSES = setOf(
+        OUTPUT_STATUS_UNKNOWN,
+        OUTPUT_START_ACCEPTED,
+        PARTIAL_OUTPUT_ACCEPTED,
+        OUTPUT_NO_OUTPUT_REQUESTED,
+        OUTPUT_START_FAILED
+    )
+
+    @Volatile
+    private var pendingUncertainFiredMarkerClear: FiredOneShotMarkerMatch? = null
+
+    @VisibleForTesting
+    internal var firedMarkerCommitSeam: (SharedPreferences.Editor) -> Boolean = { editor ->
+        editor.commit()
+    }
+
+    @VisibleForTesting
+    internal var firedMarkerPrefsReadSeam: ((Context) -> SharedPreferences)? = null
+
+    @VisibleForTesting
+    internal fun resetFiredMarkerSeamsForTesting() {
+        synchronized(DirectBootStorageLock.lock) {
+            pendingUncertainFiredMarkerClear = null
+        }
+        firedMarkerCommitSeam = { editor -> editor.commit() }
+        firedMarkerPrefsReadSeam = null
+    }
 
     const val KEY_QUEUE_PAYLOAD = "direct_boot_queue_payload"
     const val QUEUE_MAX_CAPACITY = 5
@@ -119,6 +155,67 @@ object DirectBootAlarmCache {
             .commit()
     }
 
+    internal enum class DirectBootV1RemoveStatus {
+        CLEARED,
+        NOT_MATCHED,
+        FAILED_UNKNOWN,
+        PRESERVED_CONCURRENT_DRIFT
+    }
+
+    internal data class DirectBootV1RemoveOutcome(
+        val status: DirectBootV1RemoveStatus,
+        val cancelResult: DirectBootFallbackCancelResult
+    )
+
+    internal enum class DirectBootV1SaveStatus {
+        SAVED,
+        ALREADY_PRESENT,
+        INVALID_INPUT,
+        PERSIST_FAILED
+    }
+
+    internal fun saveIfSnapshotAbsent(
+        context: Context,
+        alarm: Alarm,
+        triggerTime: Long,
+        now: Long = System.currentTimeMillis()
+    ): Boolean = saveIfSnapshotAbsentWithStatus(
+        context = context,
+        alarm = alarm,
+        triggerTime = triggerTime,
+        now = now
+    ) == DirectBootV1SaveStatus.SAVED
+
+    internal fun saveIfSnapshotAbsentWithStatus(
+        context: Context,
+        alarm: Alarm,
+        triggerTime: Long,
+        now: Long = System.currentTimeMillis()
+    ): DirectBootV1SaveStatus {
+        if (triggerTime <= now || alarm.id <= 0L) return DirectBootV1SaveStatus.INVALID_INPUT
+
+        val snapshot = DirectBootAlarmSnapshot.fromAlarm(
+            alarm = alarm,
+            triggerTime = triggerTime,
+            timeLabel = formatTriggerTime(context, triggerTime),
+            now = now
+        )
+        val protectedContext = protectedContext(context)
+        return synchronized(DirectBootStorageLock.lock) {
+            if (readLocked(protectedContext) != null) {
+                DirectBootV1SaveStatus.ALREADY_PRESENT
+            } else if (writeLocked(protectedContext, snapshot)) {
+                DirectBootV1SaveStatus.SAVED
+            } else {
+                Log.w(
+                    TAG,
+                    "Direct-Boot V1 snapshot persistence failed (SharedPreferences.commit() returned false) for alarm ${alarm.id}"
+                )
+                DirectBootV1SaveStatus.PERSIST_FAILED
+            }
+        }
+    }
+
     fun removeIfMatches(context: Context, alarmId: Long) {
         removeIfMatchesWithResult(context, alarmId)
     }
@@ -138,11 +235,19 @@ object DirectBootAlarmCache {
     fun removeIfMatchesWithResult(
         context: Context,
         alarmId: Long
-    ): DirectBootFallbackCancelResult {
+    ): DirectBootFallbackCancelResult = removeIfMatchesWithOutcome(context, alarmId).cancelResult
+
+    internal fun removeIfMatchesWithOutcome(
+        context: Context,
+        alarmId: Long
+    ): DirectBootV1RemoveOutcome {
         val protectedContext = protectedContext(context)
         val preSnapshot = synchronized(DirectBootStorageLock.lock) {
             readLocked(protectedContext)?.takeIf { it.alarmId == alarmId }
-        } ?: return DirectBootFallbackCancelResult.NoExistingPendingIntent(alarmId)
+        } ?: return DirectBootV1RemoveOutcome(
+            status = DirectBootV1RemoveStatus.NOT_MATCHED,
+            cancelResult = DirectBootFallbackCancelResult.NoExistingPendingIntent(alarmId)
+        )
 
         val cancelResult = cancelScheduledFallbackWithResult(protectedContext, alarmId)
         if (cancelResult is DirectBootFallbackCancelResult.CancelFailedUnknown) {
@@ -151,21 +256,30 @@ object DirectBootAlarmCache {
                 "Preserving Direct-Boot snapshot for alarm $alarmId after CancelFailedUnknown (OS state UNKNOWN)",
                 cancelResult.cause
             )
-            return cancelResult
+            return DirectBootV1RemoveOutcome(
+                status = DirectBootV1RemoveStatus.FAILED_UNKNOWN,
+                cancelResult = cancelResult
+            )
         }
 
-        synchronized(DirectBootStorageLock.lock) {
+        val status = synchronized(DirectBootStorageLock.lock) {
             val postSnapshot = readLocked(protectedContext)
-            if (postSnapshot == preSnapshot) {
-                clearLocked(protectedContext)
-            } else if (postSnapshot != null) {
-                Log.i(
-                    TAG,
-                    "Preserving updated Direct-Boot snapshot for alarm $alarmId after concurrent drift during removal"
-                )
+            when {
+                postSnapshot == preSnapshot -> {
+                    clearLocked(protectedContext)
+                    DirectBootV1RemoveStatus.CLEARED
+                }
+                postSnapshot != null -> {
+                    Log.i(
+                        TAG,
+                        "Preserving updated Direct-Boot snapshot for alarm $alarmId after concurrent drift during removal"
+                    )
+                    DirectBootV1RemoveStatus.PRESERVED_CONCURRENT_DRIFT
+                }
+                else -> DirectBootV1RemoveStatus.NOT_MATCHED
             }
         }
-        return cancelResult
+        return DirectBootV1RemoveOutcome(status = status, cancelResult = cancelResult)
     }
 
     /**
@@ -338,12 +452,106 @@ object DirectBootAlarmCache {
         }
     }
 
+    internal sealed interface DirectBootV1FiredEvidenceStatus {
+        data class DeliveredConsumed(
+            val alarmId: Long,
+            val triggerTime: Long,
+            val firedAt: Long,
+            val outputStatus: String
+        ) : DirectBootV1FiredEvidenceStatus
+
+        data class OutputUnknown(
+            val alarmId: Long,
+            val triggerTime: Long,
+            val firedAt: Long,
+            val detail: String
+        ) : DirectBootV1FiredEvidenceStatus
+
+        data class OutputStartFailed(
+            val alarmId: Long,
+            val triggerTime: Long,
+            val firedAt: Long
+        ) : DirectBootV1FiredEvidenceStatus
+
+        data object AbsentOrOtherOccurrence : DirectBootV1FiredEvidenceStatus
+
+        data class ReadFailed(
+            val reason: String,
+            val cause: Throwable? = null
+        ) : DirectBootV1FiredEvidenceStatus
+    }
+
+    internal data class FiredOneShotMarkerMatch(
+        val alarmId: Long,
+        val firedTriggerTime: Long,
+        val firedAt: Long,
+        val outputStatus: String
+    )
+
+    internal sealed interface FiredOneShotMarkerInspection {
+        data class Matched(val match: FiredOneShotMarkerMatch) : FiredOneShotMarkerInspection
+        data object NotMatched : FiredOneShotMarkerInspection
+        data class ReadFailed(val cause: Throwable) : FiredOneShotMarkerInspection
+    }
+
+    internal sealed interface ResidualFiredMarkerInspection {
+        data object Absent : ResidualFiredMarkerInspection
+        data class Present(val match: FiredOneShotMarkerMatch) : ResidualFiredMarkerInspection
+        data class ReadFailed(val cause: Throwable) : ResidualFiredMarkerInspection
+    }
+
+    internal sealed interface FiredOneShotMarkerClearResult {
+        data object Cleared : FiredOneShotMarkerClearResult
+        data object AlreadyAbsent : FiredOneShotMarkerClearResult
+        data class ConcurrentDrift(
+            val observedAlarmId: Long,
+            val observedTriggerTime: Long,
+            val observedFiredAt: Long
+        ) : FiredOneShotMarkerClearResult
+        data class ReadFailed(val cause: Throwable) : FiredOneShotMarkerClearResult
+        data class PersistenceFailed(val reason: String) : FiredOneShotMarkerClearResult
+    }
+
+    internal enum class FiredMarkerSettlementEligibility {
+        DELIVERED_CONSUMED,
+        OUTPUT_START_FAILED,
+        OUTPUT_STATUS_UNKNOWN
+    }
+
+    internal fun classifyFiredOutputStatus(outputStatus: String?): FiredMarkerSettlementEligibility =
+        when (outputStatus) {
+            OUTPUT_START_ACCEPTED,
+            PARTIAL_OUTPUT_ACCEPTED,
+            OUTPUT_NO_OUTPUT_REQUESTED -> FiredMarkerSettlementEligibility.DELIVERED_CONSUMED
+            OUTPUT_START_FAILED -> FiredMarkerSettlementEligibility.OUTPUT_START_FAILED
+            else -> FiredMarkerSettlementEligibility.OUTPUT_STATUS_UNKNOWN
+        }
+
+    private fun readFiredMarkerStateLocked(p: SharedPreferences): FiredOneShotMarkerMatch? {
+        val firedAlarmId = p.getLong(KEY_FIRED_ALARM_ID, -1L)
+        if (firedAlarmId > 0L) {
+            return FiredOneShotMarkerMatch(
+                alarmId = firedAlarmId,
+                firedTriggerTime = p.getLong(KEY_FIRED_TRIGGER_TIME, 0L),
+                firedAt = p.getLong(KEY_FIRED_AT, 0L),
+                outputStatus = p.getString(KEY_FIRED_OUTPUT_STATUS, OUTPUT_STATUS_UNKNOWN)
+                    ?: OUTPUT_STATUS_UNKNOWN
+            )
+        }
+        return pendingUncertainFiredMarkerClear
+    }
+
+    private fun firedPrefs(context: Context): SharedPreferences =
+        firedMarkerPrefsReadSeam?.invoke(protectedContext(context)) ?: prefs(context)
+
     fun recordFired(context: Context, alarmId: Long, triggerTime: Long, firedAt: Long) {
         synchronized(DirectBootStorageLock.lock) {
-            val edit = prefs(context).edit()
+            pendingUncertainFiredMarkerClear = null
+            val edit = firedPrefs(context).edit()
                 .putLong(KEY_FIRED_ALARM_ID, alarmId)
                 .putLong(KEY_FIRED_TRIGGER_TIME, triggerTime)
                 .putLong(KEY_FIRED_AT, firedAt)
+                .putString(KEY_FIRED_OUTPUT_STATUS, OUTPUT_STATUS_UNKNOWN)
             readLocked(context)?.let { current ->
                 if (current.alarmId == alarmId) {
                     edit
@@ -359,7 +567,32 @@ object DirectBootAlarmCache {
                         .remove(KEY_FIXED_TIMEZONE_ID)
                 }
             }
-            edit.commit()
+            firedMarkerCommitSeam(edit)
+        }
+    }
+
+    internal fun recordFiredOutputOutcome(
+        context: Context,
+        alarmId: Long,
+        triggerTime: Long,
+        firedAt: Long,
+        outputStatus: String
+    ): Boolean {
+        if (alarmId <= 0L || triggerTime <= 0L || outputStatus !in APPROVED_OUTPUT_STATUSES) {
+            return false
+        }
+        return synchronized(DirectBootStorageLock.lock) {
+            val p = firedPrefs(context)
+            val currentId = p.getLong(KEY_FIRED_ALARM_ID, -1L)
+            val currentTrigger = p.getLong(KEY_FIRED_TRIGGER_TIME, 0L)
+            val currentFiredAt = p.getLong(KEY_FIRED_AT, 0L)
+            if (currentId != alarmId || currentTrigger != triggerTime || currentFiredAt != firedAt) {
+                false
+            } else {
+                firedMarkerCommitSeam(
+                    p.edit().putString(KEY_FIRED_OUTPUT_STATUS, outputStatus)
+                )
+            }
         }
     }
 
@@ -369,19 +602,262 @@ object DirectBootAlarmCache {
         }
 
     private fun hasFiredWitnessLocked(context: Context, alarmId: Long, triggerTime: Long): Boolean {
-        val prefs = prefs(context)
-        val firedAlarmId = prefs.getLong(KEY_FIRED_ALARM_ID, -1L)
-        val firedTriggerTime = prefs.getLong(KEY_FIRED_TRIGGER_TIME, 0L)
-        return firedAlarmId == alarmId && (triggerTime <= 0L || firedTriggerTime == triggerTime)
+        val state = readFiredMarkerStateLocked(firedPrefs(context)) ?: return false
+        return state.alarmId == alarmId && (triggerTime <= 0L || state.firedTriggerTime == triggerTime)
+    }
+
+    internal fun inspectFiredEvidenceForOccurrence(
+        context: Context,
+        alarmId: Long,
+        scheduledAt: Long,
+        nowMs: Long = System.currentTimeMillis()
+    ): DirectBootV1FiredEvidenceStatus {
+        if (alarmId <= 0L || scheduledAt <= 0L) {
+            return DirectBootV1FiredEvidenceStatus.AbsentOrOtherOccurrence
+        }
+        return synchronized(DirectBootStorageLock.lock) {
+            try {
+                val state = readFiredMarkerStateLocked(firedPrefs(context))
+                    ?: return@synchronized DirectBootV1FiredEvidenceStatus.AbsentOrOtherOccurrence
+                if (state.alarmId != alarmId) {
+                    return@synchronized DirectBootV1FiredEvidenceStatus.AbsentOrOtherOccurrence
+                }
+                if (state.firedTriggerTime <= 0L) {
+                    return@synchronized DirectBootV1FiredEvidenceStatus.ReadFailed(
+                        "Malformed DE fired triggerTime=${state.firedTriggerTime} for alarm $alarmId"
+                    )
+                }
+                if (state.firedTriggerTime != scheduledAt) {
+                    return@synchronized DirectBootV1FiredEvidenceStatus.AbsentOrOtherOccurrence
+                }
+                if (state.firedAt <= 0L) {
+                    return@synchronized DirectBootV1FiredEvidenceStatus.ReadFailed(
+                        "Malformed DE firedAt=${state.firedAt} for alarm $alarmId @ $scheduledAt"
+                    )
+                }
+                if (state.firedAt > nowMs + 60_000L || (nowMs - state.firedAt) > 16L * 60_000L) {
+                    return@synchronized DirectBootV1FiredEvidenceStatus.OutputUnknown(
+                        alarmId = alarmId,
+                        triggerTime = state.firedTriggerTime,
+                        firedAt = state.firedAt,
+                        detail = "DE firedAt=${state.firedAt} outside bounded occurrence window for nowMs=$nowMs"
+                    )
+                }
+                when (classifyFiredOutputStatus(state.outputStatus)) {
+                    FiredMarkerSettlementEligibility.DELIVERED_CONSUMED ->
+                        DirectBootV1FiredEvidenceStatus.DeliveredConsumed(
+                            alarmId = alarmId,
+                            triggerTime = state.firedTriggerTime,
+                            firedAt = state.firedAt,
+                            outputStatus = state.outputStatus
+                        )
+                    FiredMarkerSettlementEligibility.OUTPUT_START_FAILED ->
+                        DirectBootV1FiredEvidenceStatus.OutputStartFailed(
+                            alarmId = alarmId,
+                            triggerTime = state.firedTriggerTime,
+                            firedAt = state.firedAt
+                        )
+                    FiredMarkerSettlementEligibility.OUTPUT_STATUS_UNKNOWN ->
+                        DirectBootV1FiredEvidenceStatus.OutputUnknown(
+                            alarmId = alarmId,
+                            triggerTime = state.firedTriggerTime,
+                            firedAt = state.firedAt,
+                            detail = "Unverified DE output status: ${state.outputStatus}"
+                        )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                DirectBootV1FiredEvidenceStatus.ReadFailed(
+                    reason = "Failed reading DE fired evidence for alarm $alarmId: ${t.message}",
+                    cause = t
+                )
+            }
+        }
+    }
+
+    internal fun inspectFiredOneShotMarker(
+        context: Context,
+        alarm: Alarm,
+        now: Long
+    ): FiredOneShotMarkerInspection {
+        if (alarm.isRecurringSchedule) return FiredOneShotMarkerInspection.NotMatched
+
+        return synchronized(DirectBootStorageLock.lock) {
+            try {
+                val state = readFiredMarkerStateLocked(firedPrefs(context))
+                    ?: return@synchronized FiredOneShotMarkerInspection.NotMatched
+                if (state.alarmId != alarm.id || state.firedTriggerTime <= 0L || state.firedTriggerTime > now) {
+                    return@synchronized FiredOneShotMarkerInspection.NotMatched
+                }
+
+                val matchesPersistedTrigger = alarm.nextTriggerTime <= 0L ||
+                    alarm.nextTriggerTime == state.firedTriggerTime ||
+                    alarm.nextTriggerTime <= now
+                if (!matchesPersistedTrigger) {
+                    return@synchronized FiredOneShotMarkerInspection.NotMatched
+                }
+
+                FiredOneShotMarkerInspection.Matched(state)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                FiredOneShotMarkerInspection.ReadFailed(t)
+            }
+        }
+    }
+
+    internal fun inspectResidualFiredOneShotMarker(
+        context: Context,
+        now: Long
+    ): ResidualFiredMarkerInspection {
+        return synchronized(DirectBootStorageLock.lock) {
+            try {
+                val state = readFiredMarkerStateLocked(firedPrefs(context))
+                    ?: return@synchronized ResidualFiredMarkerInspection.Absent
+                if (state.firedTriggerTime <= 0L) {
+                    return@synchronized ResidualFiredMarkerInspection.ReadFailed(
+                        IllegalStateException("Malformed residual firedTriggerTime=${state.firedTriggerTime} for alarm ${state.alarmId}")
+                    )
+                }
+                if (state.firedTriggerTime > now) {
+                    return@synchronized ResidualFiredMarkerInspection.Absent
+                }
+                ResidualFiredMarkerInspection.Present(state)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                ResidualFiredMarkerInspection.ReadFailed(t)
+            }
+        }
+    }
+
+    internal fun clearFiredOneShotMarkerIfMatches(
+        context: Context,
+        expected: FiredOneShotMarkerMatch
+    ): FiredOneShotMarkerClearResult {
+        return synchronized(DirectBootStorageLock.lock) {
+            try {
+                val p = firedPrefs(context)
+                val currentAlarmId = p.getLong(KEY_FIRED_ALARM_ID, -1L)
+                val observed = if (currentAlarmId > 0L) {
+                    FiredOneShotMarkerMatch(
+                        alarmId = currentAlarmId,
+                        firedTriggerTime = p.getLong(KEY_FIRED_TRIGGER_TIME, 0L),
+                        firedAt = p.getLong(KEY_FIRED_AT, 0L),
+                        outputStatus = p.getString(KEY_FIRED_OUTPUT_STATUS, OUTPUT_STATUS_UNKNOWN)
+                            ?: OUTPUT_STATUS_UNKNOWN
+                    )
+                } else {
+                    pendingUncertainFiredMarkerClear
+                }
+                when {
+                    observed == null -> FiredOneShotMarkerClearResult.AlreadyAbsent
+                    observed.alarmId != expected.alarmId ||
+                        observed.firedTriggerTime != expected.firedTriggerTime ||
+                        observed.firedAt != expected.firedAt -> {
+                        if (currentAlarmId > 0L) {
+                            pendingUncertainFiredMarkerClear = null
+                        }
+                        FiredOneShotMarkerClearResult.ConcurrentDrift(
+                            observedAlarmId = observed.alarmId,
+                            observedTriggerTime = observed.firedTriggerTime,
+                            observedFiredAt = observed.firedAt
+                        )
+                    }
+                    else -> {
+                        // If a previous failed commit removed KEY_FIRED_* from SharedPreferences mMap
+                        // in memory, re-prime in-memory entries first so remove().commit() marks
+                        // changesMade=true and actually attempts disk persistence rather than
+                        // short-circuiting as a no-op.
+                        if (currentAlarmId <= 0L) {
+                            try {
+                                p.edit()
+                                    .putLong(KEY_FIRED_ALARM_ID, observed.alarmId)
+                                    .putLong(KEY_FIRED_TRIGGER_TIME, observed.firedTriggerTime)
+                                    .putLong(KEY_FIRED_AT, observed.firedAt)
+                                    .putString(KEY_FIRED_OUTPUT_STATUS, observed.outputStatus)
+                                    .commit()
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Throwable) {
+                            }
+                        }
+
+                        val committed = try {
+                            firedMarkerCommitSeam(
+                                p.edit()
+                                    .remove(KEY_FIRED_ALARM_ID)
+                                    .remove(KEY_FIRED_TRIGGER_TIME)
+                                    .remove(KEY_FIRED_AT)
+                                    .remove(KEY_FIRED_OUTPUT_STATUS)
+                            )
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (t: Throwable) {
+                            val postAlarmId = p.getLong(KEY_FIRED_ALARM_ID, -1L)
+                            if (postAlarmId <= 0L) {
+                                pendingUncertainFiredMarkerClear = observed
+                            }
+                            return@synchronized FiredOneShotMarkerClearResult.ReadFailed(t)
+                        }
+
+                        if (committed) {
+                            pendingUncertainFiredMarkerClear = null
+                            FiredOneShotMarkerClearResult.Cleared
+                        } else {
+                            val postAlarmId = p.getLong(KEY_FIRED_ALARM_ID, -1L)
+                            val postTriggerTime = p.getLong(KEY_FIRED_TRIGGER_TIME, 0L)
+                            val postFiredAt = p.getLong(KEY_FIRED_AT, 0L)
+                            if (postAlarmId > 0L &&
+                                (postAlarmId != expected.alarmId ||
+                                    postTriggerTime != expected.firedTriggerTime ||
+                                    postFiredAt != expected.firedAt)
+                            ) {
+                                pendingUncertainFiredMarkerClear = null
+                                FiredOneShotMarkerClearResult.ConcurrentDrift(
+                                    observedAlarmId = postAlarmId,
+                                    observedTriggerTime = postTriggerTime,
+                                    observedFiredAt = postFiredAt
+                                )
+                            } else {
+                                pendingUncertainFiredMarkerClear = observed
+                                if (postAlarmId <= 0L) {
+                                    // Best-effort in-memory evidence restore; never treated as disk success.
+                                    try {
+                                        p.edit()
+                                            .putLong(KEY_FIRED_ALARM_ID, observed.alarmId)
+                                            .putLong(KEY_FIRED_TRIGGER_TIME, observed.firedTriggerTime)
+                                            .putLong(KEY_FIRED_AT, observed.firedAt)
+                                            .putString(KEY_FIRED_OUTPUT_STATUS, observed.outputStatus)
+                                            .commit()
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (_: Throwable) {
+                                    }
+                                }
+                                FiredOneShotMarkerClearResult.PersistenceFailed(
+                                    "SharedPreferences.commit() returned false clearing DE fired marker for alarm ${expected.alarmId}"
+                                )
+                            }
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                FiredOneShotMarkerClearResult.ReadFailed(t)
+            }
+        }
     }
 
     fun consumeFiredOneShotMarker(context: Context, alarm: Alarm, now: Long): Boolean {
         if (alarm.isRecurringSchedule) return false
 
         synchronized(DirectBootStorageLock.lock) {
-            val prefs = prefs(context)
-            val firedAlarmId = prefs.getLong(KEY_FIRED_ALARM_ID, -1L)
-            val firedTriggerTime = prefs.getLong(KEY_FIRED_TRIGGER_TIME, 0L)
+            val p = firedPrefs(context)
+            val firedAlarmId = p.getLong(KEY_FIRED_ALARM_ID, -1L)
+            val firedTriggerTime = p.getLong(KEY_FIRED_TRIGGER_TIME, 0L)
             if (firedAlarmId != alarm.id || firedTriggerTime <= 0L || firedTriggerTime > now) {
                 return false
             }
@@ -391,12 +867,13 @@ object DirectBootAlarmCache {
                 alarm.nextTriggerTime <= now
             if (!matchesPersistedTrigger) return false
 
-            prefs.edit()
-                .remove(KEY_FIRED_ALARM_ID)
-                .remove(KEY_FIRED_TRIGGER_TIME)
-                .remove(KEY_FIRED_AT)
-                .commit()
-            return true
+            return firedMarkerCommitSeam(
+                p.edit()
+                    .remove(KEY_FIRED_ALARM_ID)
+                    .remove(KEY_FIRED_TRIGGER_TIME)
+                    .remove(KEY_FIRED_AT)
+                    .remove(KEY_FIRED_OUTPUT_STATUS)
+            )
         }
     }
 
@@ -1205,7 +1682,7 @@ object DirectBootAlarmCache {
         return PreOsDecision.Ready(snapshot = snapshot, v2Diagnostics = diagnostics)
     }
 
-    private fun writeLocked(context: Context, snapshot: DirectBootAlarmSnapshot) {
+    private fun writeLocked(context: Context, snapshot: DirectBootAlarmSnapshot): Boolean =
         prefs(context).edit()
             .putInt(KEY_SCHEMA_VERSION, snapshot.schemaVersion)
             .putLong(KEY_ALARM_ID, snapshot.alarmId)
@@ -1218,7 +1695,6 @@ object DirectBootAlarmCache {
             .putString(KEY_TIMEZONE_POLICY, snapshot.timezonePolicy)
             .putString(KEY_FIXED_TIMEZONE_ID, snapshot.fixedTimezoneId)
             .commit()
-    }
 
     @VisibleForTesting
     internal fun scheduleFallback(
@@ -1330,7 +1806,11 @@ object DirectBootAlarmCache {
         val launch = DirectBootAlarmActivity.intent(
             context = context,
             alarmId = snapshot.alarmId,
-            timeLabel = snapshot.timeLabel
+            timeLabel = snapshot.timeLabel,
+            generation = 0,
+            instanceToken = "",
+            restoreEpoch = 0L,
+            triggerTime = snapshot.triggerTime
         )
         return PendingIntent.getActivity(
             context,

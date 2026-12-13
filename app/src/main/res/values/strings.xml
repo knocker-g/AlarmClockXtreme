@@ -16,6 +16,9 @@
     <string name="direct_boot_alarm_title">Alarm</string>
     <string name="direct_boot_alarm_message">Device is still locked after reboot. Stop this fallback alarm, then unlock to restore full alarm controls.</string>
     <string name="direct_boot_alarm_stop">Stop alarm</string>
+    <string name="direct_boot_alarm_stopping">Stopping alarm…</string>
+    <string name="direct_boot_alarm_stop_unconfirmed">Could not confirm alarm stop. Tap Stop alarm to retry.</string>
+    <string name="direct_boot_alarm_stop_rejected">Alarm stop identity did not match the active alarm.</string>
 
     <!-- Navigation -->
     <string name="timer_restart">Restart</string>
