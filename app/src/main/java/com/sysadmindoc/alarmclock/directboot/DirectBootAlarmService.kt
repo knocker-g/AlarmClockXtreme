@@ -1,5 +1,7 @@
 package com.sysadmindoc.alarmclock.directboot
 
+import android.app.ActivityManager
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,12 +9,15 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.media.AudioManager
 import android.media.MediaPlayer
 import android.media.RingtoneManager
+import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.ResultReceiver
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -30,6 +35,7 @@ import com.sysadmindoc.alarmclock.directboot.outputauthority.SharedOutputAuthori
 import com.sysadmindoc.alarmclock.service.AlarmAudioRouting
 import com.sysadmindoc.alarmclock.service.AlarmService
 import com.sysadmindoc.alarmclock.worker.AlarmHealthWorker
+import kotlin.math.roundToInt
 
 class DirectBootAlarmService : Service() {
     private val handler = Handler(Looper.getMainLooper())
@@ -42,6 +48,11 @@ class DirectBootAlarmService : Service() {
     private var currentInstanceToken: String = ""
     private var currentRestoreEpoch: Long = 0L
     private var autoStopRunnable: Runnable? = null
+    private var failSafeRunnable: Runnable? = null
+    private var stopUiConfirmed: Boolean = false
+    private var lastUiReadinessReason: AlarmService.Companion.FiringUiReadinessReason =
+        AlarmService.Companion.FiringUiReadinessReason.READY
+    private var originalAlarmStreamVolume: Int? = null
     private var currentActiveNonce: String? = null
     private var currentActiveOccurrenceKey: OutputOccurrenceKey? = null
     private var currentV2OwnerSeq: Long = 0L
@@ -58,6 +69,17 @@ class DirectBootAlarmService : Service() {
     @VisibleForTesting
     internal var v2DeliveryCapableProvider: () -> Boolean = { false }
 
+    @VisibleForTesting
+    internal var canUseFullScreenIntentProvider: (Context) -> Boolean = { ctx ->
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE ||
+            ctx.getSystemService(NotificationManager::class.java)?.canUseFullScreenIntent() != false
+    }
+
+    @VisibleForTesting
+    internal var alarmAudioManagerProvider: (Context) -> AudioManager? = { ctx ->
+        ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    }
+
     internal fun getGate(): SharedOutputAuthorityGate =
         outputAuthorityGate ?: SharedOutputAuthorityGate.getInstance(this)
 
@@ -67,6 +89,14 @@ class DirectBootAlarmService : Service() {
         gate: SharedOutputAuthorityGate
     ): Boolean {
         if (v2DeliveryCapableProvider() && gate.isEnabled) return true
+        return BuildConfig.DEBUG &&
+            DirectBootAlarmCache.isD4OccurrenceAuthorizedForService(deContext, candidate)
+    }
+
+    private fun isD4MinimalVolumeAuthorized(
+        deContext: Context,
+        candidate: IncomingStartCandidate
+    ): Boolean {
         return BuildConfig.DEBUG &&
             DirectBootAlarmCache.isD4OccurrenceAuthorizedForService(deContext, candidate)
     }
@@ -81,69 +111,133 @@ class DirectBootAlarmService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
+            ACTION_CONFIRM_UI_VISIBLE -> {
+                val windowFocused = intent.getBooleanExtra(EXTRA_UI_WINDOW_FOCUSED, false)
+                val stopButtonVisible = intent.getBooleanExtra(EXTRA_STOP_BUTTON_VISIBLE, false)
+                if (currentAlarmId > 0L &&
+                    windowFocused &&
+                    stopButtonVisible &&
+                    matchesActiveOccurrence(intent, logRejections = false)
+                ) {
+                    stopUiConfirmed = true
+                    Log.i(
+                        TAG,
+                        "[BFU_UI_CONFIRMED] alarmId=$currentAlarmId gen=$currentGeneration epoch=$currentRestoreEpoch " +
+                            "windowFocused=$windowFocused stopButtonVisible=$stopButtonVisible"
+                    )
+                    if (lastUiReadinessReason == AlarmService.Companion.FiringUiReadinessReason.READY) {
+                        failSafeRunnable?.let { handler.removeCallbacks(it) }
+                        failSafeRunnable = null
+                    }
+                } else {
+                    Log.w(
+                        TAG,
+                        "[BFU_UI_CONFIRM_IGNORED] alarmId=$currentAlarmId windowFocused=$windowFocused " +
+                            "stopButtonVisible=$stopButtonVisible"
+                    )
+                }
+                return START_NOT_STICKY
+            }
             ACTION_STOP -> {
-                val stopAlarmId = intent.getLongExtra(DirectBootAlarmReceiver.EXTRA_ALARM_ID, -1L)
-                val stopTrig = intent.getLongExtra(DirectBootAlarmReceiver.EXTRA_TRIGGER_TIME, 0L)
-                val stopGen = intent.getIntExtra(DirectBootV2NormalIntentIdentity.EXTRA_GENERATION, -1)
-                val stopToken = intent.getStringExtra(DirectBootV2NormalIntentIdentity.EXTRA_INSTANCE_TOKEN)
-                val stopEpoch = intent.getLongExtra(DirectBootV2NormalIntentIdentity.EXTRA_RESTORE_EPOCH, -1L)
+                val resultReceiver: ResultReceiver? = try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        intent.getParcelableExtra(EXTRA_STOP_RESULT_RECEIVER, ResultReceiver::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        intent.getParcelableExtra(EXTRA_STOP_RESULT_RECEIVER)
+                    }
+                } catch (_: Exception) {
+                    null
+                }
 
                 if (currentAlarmId <= 0L) {
                     stopSelf()
+                    resultReceiver?.send(STOP_RESULT_NO_ACTIVE_ALARM, null)
                     return START_NOT_STICKY
                 }
 
-                if (stopAlarmId != currentAlarmId) {
-                    Log.w(TAG, "Stale ACTION_STOP for alarm $stopAlarmId rejected: active alarm is $currentAlarmId")
+                if (!matchesActiveOccurrence(intent, logRejections = true)) {
+                    resultReceiver?.send(STOP_RESULT_REJECTED, null)
                     return START_NOT_STICKY
                 }
 
-                // Fail-closed Lineage Fencing: If active alarm is V2 managed, require ALL canonical fields to match
-                val isV2Active = currentGeneration >= 1 && currentInstanceToken.isNotBlank()
-                if (isV2Active) {
-                    val isValidV2Stop = stopGen == currentGeneration &&
-                        stopEpoch == currentRestoreEpoch &&
-                        stopTrig == currentTriggerTime &&
-                        !stopToken.isNullOrBlank() &&
-                        stopToken == currentInstanceToken
-
-                    if (!isValidV2Stop) {
-                        Log.w(
-                            TAG,
-                            "Un-qualified or partial ACTION_STOP rejected for V2 active alarm $currentAlarmId " +
-                                "(active gen=$currentGeneration, epoch=$currentRestoreEpoch, trig=$currentTriggerTime; " +
-                                "stop gen=$stopGen, epoch=$stopEpoch, trig=$stopTrig, tokenPresent=${!stopToken.isNullOrBlank()})"
-                        )
-                        return START_NOT_STICKY
-                    }
-                } else {
-                    if (!stopToken.isNullOrBlank() || stopEpoch > 0L || stopGen > 0) {
-                        Log.w(
-                            TAG,
-                            "Cross-lane V2 ACTION_STOP rejected for active Legacy V1 alarm $currentAlarmId"
-                        )
-                        return START_NOT_STICKY
-                    }
-                    if (intent.hasExtra(DirectBootAlarmReceiver.EXTRA_TRIGGER_TIME) &&
-                        currentTriggerTime > 0L &&
-                        stopTrig != currentTriggerTime
-                    ) {
-                        Log.w(
-                            TAG,
-                            "Stale Legacy V1 ACTION_STOP rejected for alarm $currentAlarmId: stopTrig=$stopTrig != active=$currentTriggerTime"
-                        )
-                        return START_NOT_STICKY
-                    }
+                val ackBundle = Bundle().apply {
+                    putLong(DirectBootAlarmReceiver.EXTRA_ALARM_ID, currentAlarmId)
+                    putInt(DirectBootV2NormalIntentIdentity.EXTRA_GENERATION, currentGeneration)
+                    putString(DirectBootV2NormalIntentIdentity.EXTRA_INSTANCE_TOKEN, currentInstanceToken)
+                    putLong(DirectBootV2NormalIntentIdentity.EXTRA_RESTORE_EPOCH, currentRestoreEpoch)
+                    putLong(DirectBootAlarmReceiver.EXTRA_TRIGGER_TIME, currentTriggerTime)
                 }
 
                 completeGateTerminalIfOwned(LegacyTerminalOutcome.CONSUMED_DISMISSED)
                 stopAlarm()
                 stopSelf()
+                resultReceiver?.send(STOP_RESULT_ACCEPTED, ackBundle)
                 return START_NOT_STICKY
             }
             ACTION_START -> startDirectBootAlarm(intent)
         }
         return START_NOT_STICKY
+    }
+
+    private fun matchesActiveOccurrence(intent: Intent, logRejections: Boolean): Boolean {
+        val stopAlarmId = intent.getLongExtra(DirectBootAlarmReceiver.EXTRA_ALARM_ID, -1L)
+        val stopTrig = intent.getLongExtra(DirectBootAlarmReceiver.EXTRA_TRIGGER_TIME, 0L)
+        val stopGen = intent.getIntExtra(DirectBootV2NormalIntentIdentity.EXTRA_GENERATION, -1)
+        val stopToken = intent.getStringExtra(DirectBootV2NormalIntentIdentity.EXTRA_INSTANCE_TOKEN)
+        val stopEpoch = intent.getLongExtra(DirectBootV2NormalIntentIdentity.EXTRA_RESTORE_EPOCH, -1L)
+
+        if (stopAlarmId != currentAlarmId) {
+            if (logRejections) {
+                Log.w(TAG, "Stale ACTION_STOP for alarm $stopAlarmId rejected: active alarm is $currentAlarmId")
+            }
+            return false
+        }
+
+        // Fail-closed Lineage Fencing: If active alarm is V2 managed, require ALL canonical fields to match
+        val isV2Active = currentGeneration >= 1 && currentInstanceToken.isNotBlank()
+        if (isV2Active) {
+            val isValidV2Stop = stopGen == currentGeneration &&
+                stopEpoch == currentRestoreEpoch &&
+                stopTrig == currentTriggerTime &&
+                !stopToken.isNullOrBlank() &&
+                stopToken == currentInstanceToken
+
+            if (!isValidV2Stop) {
+                if (logRejections) {
+                    Log.w(
+                        TAG,
+                        "Un-qualified or partial ACTION_STOP rejected for V2 active alarm $currentAlarmId " +
+                            "(active gen=$currentGeneration, epoch=$currentRestoreEpoch, trig=$currentTriggerTime; " +
+                            "stop gen=$stopGen, epoch=$stopEpoch, trig=$stopTrig, tokenPresent=${!stopToken.isNullOrBlank()})"
+                    )
+                }
+                return false
+            }
+        } else {
+            if (!stopToken.isNullOrBlank() || stopEpoch > 0L || stopGen > 0) {
+                if (logRejections) {
+                    Log.w(
+                        TAG,
+                        "Cross-lane V2 ACTION_STOP rejected for active Legacy V1 alarm $currentAlarmId"
+                    )
+                }
+                return false
+            }
+            if (intent.hasExtra(DirectBootAlarmReceiver.EXTRA_TRIGGER_TIME) &&
+                currentTriggerTime > 0L &&
+                stopTrig != currentTriggerTime
+            ) {
+                if (logRejections) {
+                    Log.w(
+                        TAG,
+                        "Stale Legacy V1 ACTION_STOP rejected for alarm $currentAlarmId: stopTrig=$stopTrig != active=$currentTriggerTime"
+                    )
+                }
+                return false
+            }
+        }
+        return true
     }
 
     override fun onDestroy() {
@@ -334,6 +428,9 @@ class DirectBootAlarmService : Service() {
         stopDefaultAlarmSoundInternal()
         stopVibrationInternal()
         autoStopRunnable?.let { handler.removeCallbacks(it) }
+        failSafeRunnable?.let { handler.removeCallbacks(it) }
+        failSafeRunnable = null
+        stopUiConfirmed = false
 
         currentAlarmId = candidate.alarmId
         currentTriggerTime = candidate.triggerTime
@@ -344,32 +441,77 @@ class DirectBootAlarmService : Service() {
         currentActiveOccurrenceKey = claimedKey
         currentActiveNonce = claimedNonce
 
-        startForeground(NOTIFICATION_ID, buildNotification(timeLabel))
+        val uiDispatch = dispatchUiAndDiagnose(timeLabel)
+        if (!uiDispatch.foregroundPosted) {
+            Log.e(TAG, "[BFU_FAIL_CLOSED] Aborting Legacy V1 audio onset because startForeground failed")
+            completeGateTerminalIfOwned(LegacyTerminalOutcome.REJECTED_NO_OUTPUT)
+            stopAlarm()
+            stopSelf()
+            return
+        }
+
+        val firedAt = System.currentTimeMillis()
         DirectBootAlarmCache.recordFired(
             context = this,
             alarmId = candidate.alarmId,
             triggerTime = candidate.triggerTime,
-            firedAt = System.currentTimeMillis()
+            firedAt = firedAt
         )
 
-        if (candidate.playDefaultSound) startDefaultAlarmSound()
-        if (candidate.vibrationEnabled) startVibration()
+        val soundStarted = if (candidate.playDefaultSound) {
+            startDefaultAlarmSound(d4MinVolumeMode = false)
+        } else {
+            restoreAlarmStreamVolume()
+            false
+        }
+        val vibrationStarted = if (candidate.vibrationEnabled) startVibration() else false
+        val anyRequested = candidate.playDefaultSound || candidate.vibrationEnabled
+        val anyStarted = soundStarted || vibrationStarted
+        val allRequestedStarted = (!candidate.playDefaultSound || soundStarted) &&
+            (!candidate.vibrationEnabled || vibrationStarted)
 
-        // Schedule AutoStop with active lineage fencing
+        val outputStatus = when {
+            !anyRequested -> DirectBootAlarmCache.OUTPUT_NO_OUTPUT_REQUESTED
+            allRequestedStarted -> DirectBootAlarmCache.OUTPUT_START_ACCEPTED
+            anyStarted -> DirectBootAlarmCache.PARTIAL_OUTPUT_ACCEPTED
+            else -> DirectBootAlarmCache.OUTPUT_START_FAILED
+        }
+        val outputFailed = anyRequested && !anyStarted
+        DirectBootAlarmCache.recordFiredOutputOutcome(
+            context = this,
+            alarmId = candidate.alarmId,
+            triggerTime = candidate.triggerTime,
+            firedAt = firedAt,
+            outputStatus = outputStatus
+        )
+        activeV1OutputSnapshotRef.set(
+            ActiveV1OutputSnapshot(
+                alarmId = candidate.alarmId,
+                triggerTime = candidate.triggerTime,
+                firedAt = firedAt,
+                playRequested = candidate.playDefaultSound,
+                vibrationRequested = candidate.vibrationEnabled,
+                isAudioPlaying = soundStarted,
+                isVibrating = vibrationStarted,
+                isForegroundServiceActive = true,
+                outputFailed = outputFailed
+            )
+        )
+
+        // Schedule AutoStop (normal alarm session timeout) and Fail-Safe timeout if Stop UI unconfirmed
         val targetId = currentAlarmId
+        val targetTrig = currentTriggerTime
         val targetGen = currentGeneration
         val targetToken = currentInstanceToken
         val targetEpoch = currentRestoreEpoch
-        autoStopRunnable = Runnable {
-            if (currentAlarmId == targetId && currentGeneration == targetGen && currentInstanceToken == targetToken && currentRestoreEpoch == targetEpoch) {
-                completeGateTerminalIfOwned(LegacyTerminalOutcome.CONSUMED_AUTO_SILENCED)
-                stopAlarm()
-                stopSelf()
-            } else {
-                Log.w(TAG, "Stale AutoStop runnable ignored for alarm $targetId gen $targetGen")
-            }
-        }
-        handler.postDelayed(autoStopRunnable!!, AUTO_STOP_MS)
+        armNormalAndFailSafeTimeouts(
+            targetId = targetId,
+            targetTrig = targetTrig,
+            targetGen = targetGen,
+            targetToken = targetToken,
+            targetEpoch = targetEpoch,
+            readiness = uiDispatch.readiness
+        )
     }
 
     private fun startV2AuthorizedAlarm(
@@ -484,8 +626,12 @@ class DirectBootAlarmService : Service() {
         // 4. Stop any prior local Alarm 1 playback/autoStop now that Alarm 2 owns V2_ACTIVE
         autoStopRunnable?.let { handler.removeCallbacks(it) }
         autoStopRunnable = null
+        failSafeRunnable?.let { handler.removeCallbacks(it) }
+        failSafeRunnable = null
+        stopUiConfirmed = false
         stopDefaultAlarmSoundInternal()
         stopVibrationInternal()
+        activeV1OutputSnapshotRef.set(null)
 
         // 5. Reserve Fired Witness slot (OUTCOME_OUTPUT_STATUS_UNKNOWN) before starting foreground/audio
         val deliveryMode = when {
@@ -524,6 +670,7 @@ class DirectBootAlarmService : Service() {
             if (v2ArbiterKey != null && v2ArbiterNonce != null) {
                 gate.arbiter.releaseIfMatches(v2ArbiterKey, v2ArbiterNonce)
             }
+            restoreAlarmStreamVolume()
             clearActiveFields()
             stopSelf()
             return
@@ -545,12 +692,23 @@ class DirectBootAlarmService : Service() {
         currentActiveOccurrenceKey = v2ArbiterKey
         currentActiveNonce = v2ArbiterNonce
 
-        startForeground(NOTIFICATION_ID, buildNotification(timeLabel))
-
-        val soundStarted = if (candidate.playDefaultSound) startDefaultAlarmSound() else false
-        val vibStarted = if (candidate.vibrationEnabled) startVibration() else false
+        val d4MinVolumeMode = isD4MinimalVolumeAuthorized(deContext, candidate)
+        val uiDispatch = dispatchUiAndDiagnose(timeLabel)
+        val soundStarted = if (uiDispatch.foregroundPosted && candidate.playDefaultSound) {
+            startDefaultAlarmSound(d4MinVolumeMode = d4MinVolumeMode)
+        } else {
+            if (!candidate.playDefaultSound) restoreAlarmStreamVolume()
+            false
+        }
+        val vibStarted = if (uiDispatch.foregroundPosted && candidate.vibrationEnabled) {
+            startVibration()
+        } else {
+            false
+        }
 
         val deliveryOutcome = when {
+            !uiDispatch.foregroundPosted ->
+                DirectBootFiredWitnessRecord.OUTCOME_OUTPUT_START_FAILED
             !candidate.playDefaultSound && !candidate.vibrationEnabled ->
                 DirectBootFiredWitnessRecord.OUTCOME_NO_OUTPUT_REQUESTED
             candidate.playDefaultSound && candidate.vibrationEnabled -> when {
@@ -596,27 +754,20 @@ class DirectBootAlarmService : Service() {
             return
         }
 
-        // 7. Schedule AutoStop with 5-field active lineage fencing
+        // 7. Schedule AutoStop (normal session timeout) + Fail-Safe timeout if Stop UI unconfirmed
         val targetId = currentAlarmId
         val targetTrig = currentTriggerTime
         val targetGen = currentGeneration
         val targetToken = currentInstanceToken
         val targetEpoch = currentRestoreEpoch
-        autoStopRunnable = Runnable {
-            if (currentAlarmId == targetId &&
-                currentTriggerTime == targetTrig &&
-                currentGeneration == targetGen &&
-                currentInstanceToken == targetToken &&
-                currentRestoreEpoch == targetEpoch
-            ) {
-                completeGateTerminalIfOwned(LegacyTerminalOutcome.CONSUMED_AUTO_SILENCED)
-                stopAlarm()
-                stopSelf()
-            } else {
-                Log.w(TAG, "Stale V2 AutoStop runnable ignored for alarm $targetId gen $targetGen")
-            }
-        }
-        handler.postDelayed(autoStopRunnable!!, AUTO_STOP_MS)
+        armNormalAndFailSafeTimeouts(
+            targetId = targetId,
+            targetTrig = targetTrig,
+            targetGen = targetGen,
+            targetToken = targetToken,
+            targetEpoch = targetEpoch,
+            readiness = uiDispatch.readiness
+        )
     }
 
     private fun currentBootProvenance(): BootProvenance {
@@ -708,6 +859,7 @@ class DirectBootAlarmService : Service() {
     }
 
     private fun clearActiveFields() {
+        activeV1OutputSnapshotRef.set(null)
         currentAlarmId = -1L
         currentTriggerTime = 0L
         currentGeneration = 0
@@ -723,8 +875,14 @@ class DirectBootAlarmService : Service() {
             return false
         }
         autoStopRunnable?.let { handler.removeCallbacks(it) }
+        failSafeRunnable?.let { handler.removeCallbacks(it) }
+        failSafeRunnable = null
+        stopUiConfirmed = false
         stopDefaultAlarmSoundInternal()
         stopVibrationInternal()
+        if (currentInstanceToken.isBlank()) {
+            activeV1OutputSnapshotRef.set(null)
+        }
         currentActiveNonce = null
         currentActiveOccurrenceKey = null
         return true
@@ -990,11 +1148,227 @@ class DirectBootAlarmService : Service() {
             .setAutoCancel(false)
             .setContentIntent(fullScreenIntent)
             .setFullScreenIntent(fullScreenIntent, true)
-            .addAction(R.drawable.ic_alarm, "Stop", stopPendingIntent)
+            .addAction(R.drawable.ic_alarm, getString(R.string.direct_boot_alarm_stop), stopPendingIntent)
         return builder.build()
     }
 
-    private fun startDefaultAlarmSound(): Boolean {
+    private data class UiDispatchResult(
+        val foregroundPosted: Boolean,
+        val readiness: AlarmService.Companion.FiringUiReadinessReason
+    )
+
+    private fun assessDirectBootUiReadiness(): AlarmService.Companion.FiringUiReadinessReason {
+        return AlarmService.assessFiringUiReadiness(
+            context = this,
+            channelId = CHANNEL_ID,
+            canUseFullScreenIntentOverride = canUseFullScreenIntentProvider(this)
+        )
+    }
+
+    private fun canAttemptForegroundDirectActivityLaunch(): Boolean {
+        val powerManager = getSystemService(PowerManager::class.java)
+        val keyguardManager = getSystemService(KeyguardManager::class.java)
+        if (powerManager?.isInteractive != true) return false
+        if (keyguardManager?.isKeyguardLocked != false) return false
+        val appProcessInfo = ActivityManager.RunningAppProcessInfo()
+        ActivityManager.getMyMemoryState(appProcessInfo)
+        return appProcessInfo.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
+    }
+
+    private fun dispatchUiAndDiagnose(timeLabel: String): UiDispatchResult {
+        val readiness = assessDirectBootUiReadiness()
+        lastUiReadinessReason = readiness
+        val pm = getSystemService(PowerManager::class.java)
+        val km = getSystemService(KeyguardManager::class.java)
+        Log.i(
+            TAG,
+            "[BFU_UI_READINESS] reason=${readiness.name} alarmId=$currentAlarmId " +
+                "unlocked=${UserManagerCompat.isUserUnlocked(this)} " +
+                "interactive=${pm?.isInteractive == true} " +
+                "keyguardLocked=${km?.isKeyguardLocked != false}"
+        )
+
+        val foregroundPosted = try {
+            startForeground(NOTIFICATION_ID, buildNotification(timeLabel))
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "[BFU_FOREGROUND_FAILED] alarmId=$currentAlarmId error=${e.javaClass.simpleName}", e)
+            false
+        }
+
+        if (foregroundPosted &&
+            readiness == AlarmService.Companion.FiringUiReadinessReason.READY &&
+            canAttemptForegroundDirectActivityLaunch()
+        ) {
+            // Respect OS BAL constraints; calling startActivity() alone NEVER marks stopUiConfirmed=true.
+            val actIntent = DirectBootAlarmActivity.intent(
+                context = this,
+                alarmId = currentAlarmId,
+                timeLabel = timeLabel,
+                generation = currentGeneration,
+                instanceToken = currentInstanceToken,
+                restoreEpoch = currentRestoreEpoch,
+                triggerTime = currentTriggerTime
+            )
+            try {
+                startActivity(actIntent)
+                Log.i(TAG, "[BFU_DIRECT_ACTIVITY_ATTEMPT] status=INVOKED alarmId=$currentAlarmId")
+            } catch (e: Exception) {
+                Log.w(
+                    TAG,
+                    "[BFU_DIRECT_ACTIVITY_ATTEMPT] status=FAILED alarmId=$currentAlarmId error=${e.javaClass.simpleName}",
+                    e
+                )
+            }
+        }
+
+        return UiDispatchResult(foregroundPosted = foregroundPosted, readiness = readiness)
+    }
+
+    private fun armNormalAndFailSafeTimeouts(
+        targetId: Long,
+        targetTrig: Long,
+        targetGen: Int,
+        targetToken: String,
+        targetEpoch: Long,
+        readiness: AlarmService.Companion.FiringUiReadinessReason
+    ) {
+        autoStopRunnable = Runnable {
+            if (currentAlarmId == targetId &&
+                currentTriggerTime == targetTrig &&
+                currentGeneration == targetGen &&
+                currentInstanceToken == targetToken &&
+                currentRestoreEpoch == targetEpoch
+            ) {
+                completeGateTerminalIfOwned(LegacyTerminalOutcome.CONSUMED_AUTO_SILENCED)
+                stopAlarm()
+                stopSelf()
+            } else {
+                Log.w(TAG, "Stale AutoStop runnable ignored for alarm $targetId gen $targetGen")
+            }
+        }
+        handler.postDelayed(autoStopRunnable!!, AUTO_STOP_MS)
+
+        if (readiness != AlarmService.Companion.FiringUiReadinessReason.READY || !stopUiConfirmed) {
+            failSafeRunnable = Runnable {
+                if (currentAlarmId == targetId &&
+                    currentTriggerTime == targetTrig &&
+                    currentGeneration == targetGen &&
+                    currentInstanceToken == targetToken &&
+                    currentRestoreEpoch == targetEpoch &&
+                    (lastUiReadinessReason != AlarmService.Companion.FiringUiReadinessReason.READY || !stopUiConfirmed)
+                ) {
+                    Log.w(
+                        TAG,
+                        "[BFU_FAIL_SAFE_TIMEOUT] Stopping unconfirmed/UI-denied alarm $targetId " +
+                            "(readiness=${lastUiReadinessReason.name}, stopUiConfirmed=$stopUiConfirmed)"
+                    )
+                    completeGateTerminalIfOwned(LegacyTerminalOutcome.CONSUMED_AUTO_SILENCED)
+                    stopAlarm()
+                    stopSelf()
+                }
+            }
+            handler.postDelayed(failSafeRunnable!!, FAIL_SAFE_STOP_MS)
+            Log.i(
+                TAG,
+                "[BFU_FAIL_SAFE_ARMED] alarmId=$targetId timeoutMs=$FAIL_SAFE_STOP_MS " +
+                    "readiness=${readiness.name} stopUiConfirmed=$stopUiConfirmed"
+            )
+        }
+    }
+
+    private fun applyD4MinimumAudibleVolume(): Pair<Int, Int>? {
+        val audioManager = alarmAudioManagerProvider(this) ?: run {
+            Log.e(TAG, "[BFU_D4_VOLUME_FAIL_CLOSED] AudioManager unavailable; blocking D4 audio")
+            return null
+        }
+        return try {
+            val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_ALARM)
+            if (maxVol < MIN_AUDIBLE_STREAM_VOLUME) {
+                Log.e(TAG, "[BFU_D4_VOLUME_FAIL_CLOSED] Invalid STREAM_ALARM maxVol=$maxVol; blocking D4 audio")
+                return null
+            }
+            val osMin = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                audioManager.getStreamMinVolume(AudioManager.STREAM_ALARM)
+            } else {
+                MIN_AUDIBLE_STREAM_VOLUME
+            }
+            val targetMinVol = osMin.coerceAtLeast(MIN_AUDIBLE_STREAM_VOLUME).coerceAtMost(maxVol)
+            val currentVol = audioManager.getStreamVolume(AudioManager.STREAM_ALARM)
+            if (originalAlarmStreamVolume == null) {
+                originalAlarmStreamVolume = currentVol
+            }
+            if (currentVol != targetMinVol) {
+                audioManager.setStreamVolume(AudioManager.STREAM_ALARM, targetMinVol, 0)
+            }
+            val verifiedVol = audioManager.getStreamVolume(AudioManager.STREAM_ALARM)
+            if (verifiedVol < MIN_AUDIBLE_STREAM_VOLUME || verifiedVol > targetMinVol) {
+                Log.e(
+                    TAG,
+                    "[BFU_D4_VOLUME_FAIL_CLOSED] STREAM_ALARM readback verification failed: " +
+                        "verifiedVol=$verifiedVol expectedMin=$targetMinVol; blocking D4 audio"
+                )
+                restoreAlarmStreamVolume()
+                return null
+            }
+            verifiedVol to maxVol
+        } catch (e: Exception) {
+            Log.e(TAG, "[BFU_D4_VOLUME_FAIL_CLOSED] STREAM_ALARM setup failed: ${e.javaClass.simpleName}", e)
+            restoreAlarmStreamVolume()
+            null
+        }
+    }
+
+    private fun restoreAlarmStreamVolume() {
+        val original = originalAlarmStreamVolume ?: return
+        originalAlarmStreamVolume = null
+        val audioManager = alarmAudioManagerProvider(this) ?: return
+        try {
+            audioManager.setStreamVolume(AudioManager.STREAM_ALARM, original, 0)
+            Log.i(TAG, "[BFU_AUDIO_VOLUME_RESTORED] streamVol=$original")
+        } catch (e: Exception) {
+            Log.w(TAG, "[BFU_AUDIO_VOLUME_RESTORE_FAILED] ${e.javaClass.simpleName}", e)
+        }
+    }
+
+    private fun startDefaultAlarmSound(d4MinVolumeMode: Boolean = false): Boolean {
+        if (d4MinVolumeMode) {
+            val applied = applyD4MinimumAudibleVolume() ?: return false
+            val (appliedStreamVol, maxStreamVol) = applied
+            val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+                ?: run {
+                    restoreAlarmStreamVolume()
+                    return false
+                }
+            return try {
+                mediaPlayer = MediaPlayer().apply {
+                    setAudioAttributes(AlarmAudioRouting.alarmSonificationAttributes())
+                    setDataSource(applicationContext, uri)
+                    isLooping = true
+                    prepare()
+                    setVolume(D4_FIXED_LOW_PLAYER_GAIN, D4_FIXED_LOW_PLAYER_GAIN)
+                    start()
+                }
+                Log.i(
+                    TAG,
+                    "[BFU_D4_AUDIO_START] alarmId=$currentAlarmId streamVol=$appliedStreamVol maxVol=$maxStreamVol gain=$D4_FIXED_LOW_PLAYER_GAIN"
+                )
+                true
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to play D4 minimum-volume direct-boot alarm sound", e)
+                try {
+                    mediaPlayer?.release()
+                } catch (_: Exception) {
+                }
+                mediaPlayer = null
+                restoreAlarmStreamVolume()
+                false
+            }
+        }
+
+        // Preserve unmodified user volume behavior for normal non-D4 alarms
+        restoreAlarmStreamVolume()
         val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
             ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
             ?: return false
@@ -1065,6 +1439,14 @@ class DirectBootAlarmService : Service() {
     }
 
     private fun stopAlarm() {
+        autoStopRunnable?.let { handler.removeCallbacks(it) }
+        autoStopRunnable = null
+        failSafeRunnable?.let { handler.removeCallbacks(it) }
+        failSafeRunnable = null
+        stopUiConfirmed = false
+        lastUiReadinessReason = AlarmService.Companion.FiringUiReadinessReason.READY
+        stopDefaultAlarmSoundInternal()
+        stopVibrationInternal()
         completeGateTerminalIfOwned(LegacyTerminalOutcome.CONSUMED_AUTO_SILENCED)
         if (currentV2OwnerSeq > 0L && currentAlarmId > 0L) {
             val deContext = if (isDeviceProtectedStorage) this else createDeviceProtectedStorageContext()
@@ -1077,10 +1459,7 @@ class DirectBootAlarmService : Service() {
             )
             releaseV2ActiveOwnerIfMatching(deContext, currentV2OwnerSeq, activeCandidate)
         }
-        autoStopRunnable?.let { handler.removeCallbacks(it) }
-        autoStopRunnable = null
-        stopDefaultAlarmSoundInternal()
-        stopVibrationInternal()
+        restoreAlarmStreamVolume()
         clearActiveFields()
         try {
             wakeLock?.takeIf { it.isHeld }?.release()
@@ -1122,10 +1501,57 @@ class DirectBootAlarmService : Service() {
     companion object {
         const val ACTION_START = "com.sysadmindoc.alarmclock.directboot.START_ALARM"
         const val ACTION_STOP = "com.sysadmindoc.alarmclock.directboot.STOP_ALARM"
+        const val ACTION_CONFIRM_UI_VISIBLE = "com.sysadmindoc.alarmclock.directboot.CONFIRM_UI_VISIBLE"
+        const val EXTRA_STOP_RESULT_RECEIVER = "com.sysadmindoc.alarmclock.directboot.EXTRA_STOP_RESULT_RECEIVER"
+        const val EXTRA_UI_WINDOW_FOCUSED = "com.sysadmindoc.alarmclock.directboot.EXTRA_UI_WINDOW_FOCUSED"
+        const val EXTRA_STOP_BUTTON_VISIBLE = "com.sysadmindoc.alarmclock.directboot.EXTRA_STOP_BUTTON_VISIBLE"
+
+        const val STOP_RESULT_ACCEPTED = 1
+        const val STOP_RESULT_REJECTED = 2
+        const val STOP_RESULT_NO_ACTIVE_ALARM = 3
+
+        internal const val FAIL_SAFE_STOP_MS = 15_000L
+        internal const val MIN_AUDIBLE_STREAM_VOLUME = 1
+        internal const val D4_FIXED_LOW_PLAYER_GAIN = 0.10f
 
         private const val TAG = "DirectBootAlarmService"
         private const val CHANNEL_ID = "direct_boot_alarm_channel"
         private const val NOTIFICATION_ID = 1011
         private const val AUTO_STOP_MS = 10 * 60 * 1000L
+
+        internal data class ActiveV1OutputSnapshot(
+            val alarmId: Long,
+            val triggerTime: Long,
+            val firedAt: Long,
+            val playRequested: Boolean,
+            val vibrationRequested: Boolean,
+            val isAudioPlaying: Boolean,
+            val isVibrating: Boolean,
+            val isForegroundServiceActive: Boolean,
+            val outputFailed: Boolean
+        ) {
+            fun ownsActiveOccurrence(targetAlarmId: Long, targetTriggerTime: Long): Boolean {
+                if (alarmId != targetAlarmId || triggerTime != targetTriggerTime) return false
+                if (outputFailed) return false
+                if (isAudioPlaying || isVibrating) return true
+                return !playRequested && !vibrationRequested && isForegroundServiceActive
+            }
+        }
+
+        private val activeV1OutputSnapshotRef =
+            java.util.concurrent.atomic.AtomicReference<ActiveV1OutputSnapshot?>(null)
+
+        internal fun isActivelyFiringV1Occurrence(alarmId: Long, triggerTime: Long): Boolean {
+            if (alarmId <= 0L || triggerTime <= 0L) return false
+            return activeV1OutputSnapshotRef.get()?.ownsActiveOccurrence(alarmId, triggerTime) == true
+        }
+
+        @VisibleForTesting
+        internal fun getActiveV1OutputSnapshot(): ActiveV1OutputSnapshot? = activeV1OutputSnapshotRef.get()
+
+        @VisibleForTesting
+        internal fun clearActiveV1OutputSnapshotForTesting() {
+            activeV1OutputSnapshotRef.set(null)
+        }
     }
 }

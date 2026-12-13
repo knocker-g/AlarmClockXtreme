@@ -10,10 +10,13 @@ import com.sysadmindoc.alarmclock.data.preferences.PreferencesManager
 import com.sysadmindoc.alarmclock.data.repository.AlarmIncidentRepository
 import com.sysadmindoc.alarmclock.service.AlarmFullScreenFallback
 import com.sysadmindoc.alarmclock.data.repository.AlarmRepository
+import com.sysadmindoc.alarmclock.directboot.DirectBootAlarmCache
+import com.sysadmindoc.alarmclock.directboot.DirectBootAlarmService
 import com.sysadmindoc.alarmclock.domain.AlarmScheduler
 import com.sysadmindoc.alarmclock.service.AlarmService
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedInject
+import kotlinx.coroutines.CancellationException
 
 /**
  * Proactive fire watchdog. Enqueued [FireWatchdogPolicy.WATCHDOG_DELAY_MS] after
@@ -35,6 +38,9 @@ internal var outputAuthorityGateSeam: com.sysadmindoc.alarmclock.directboot.outp
 @org.jetbrains.annotations.VisibleForTesting
 internal var roomReceiptCheckerSeam: ((Long, Long) -> Boolean)? = null
 
+@org.jetbrains.annotations.VisibleForTesting
+internal var beforeWatchdogSlotLockBarrierSeam: (suspend (Long, Long) -> Unit)? = null
+
 @HiltWorker
 class FireWatchdogWorker @AssistedInject constructor(
     @Assisted private val context: Context,
@@ -52,174 +58,201 @@ class FireWatchdogWorker @AssistedInject constructor(
         val expectedRestoreEpoch = inputData.getLong(KEY_EXPECTED_RESTORE_EPOCH, 0L)
         val fireId = AlarmIncidentEvent.fireIdFor(alarmId, scheduledAt)
 
-        val alarm = alarmRepository.getById(alarmId)
-        if (expectedGeneration > 0 && alarm != null && !alarm.isQuickAlarm && alarm.generation != expectedGeneration) {
-            recordIncident(
+        // Pre-lock read (may become stale before entering per-alarm lock; re-verified below)
+        alarmRepository.getById(alarmId)
+        beforeWatchdogSlotLockBarrierSeam?.invoke(alarmId, scheduledAt)
+
+        return AlarmScheduler.withLegacyV1OccurrenceLock(alarmId) {
+            val alarm = alarmRepository.getById(alarmId)
+            if (expectedGeneration > 0 && alarm != null && !alarm.isQuickAlarm && alarm.generation != expectedGeneration) {
+                recordIncident(
+                    alarmId = alarmId,
+                    fireId = fireId,
+                    scheduledAt = scheduledAt,
+                    type = AlarmIncidentEvent.TYPE_SCHEDULE,
+                    status = AlarmIncidentEvent.STATUS_SKIPPED,
+                    reasonCode = "FIRE_WATCHDOG_STALE_GENERATION"
+                )
+                return@withLegacyV1OccurrenceLock Result.success()
+            }
+            if (expectedRestoreEpoch > 0L) {
+                val currentEpoch = try {
+                    alarmRepository.database.scheduleAuthorityDao().getMetaById(1)?.restoreEpoch
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    null
+                }
+                if (currentEpoch == null || currentEpoch <= 0L || currentEpoch != expectedRestoreEpoch) {
+                    recordIncident(
+                        alarmId = alarmId,
+                        fireId = fireId,
+                        scheduledAt = scheduledAt,
+                        type = AlarmIncidentEvent.TYPE_SCHEDULE,
+                        status = AlarmIncidentEvent.STATUS_SKIPPED,
+                        reasonCode = "FIRE_WATCHDOG_STALE_RESTORE_EPOCH"
+                    )
+                    return@withLegacyV1OccurrenceLock Result.success()
+                }
+            }
+            val repeatMissedEnabled = preferencesManager.getCurrentSettings().repeatMissedAlarms
+            val deliveryCount = alarmIncidentRepository.occurrenceDeliveryCount(alarmId, scheduledAt)
+            val nowMs = System.currentTimeMillis()
+            val bfuFiredEvidenceStatus = DirectBootAlarmCache.inspectFiredEvidenceForOccurrence(
+                context = context,
                 alarmId = alarmId,
-                fireId = fireId,
                 scheduledAt = scheduledAt,
-                type = AlarmIncidentEvent.TYPE_SCHEDULE,
-                status = AlarmIncidentEvent.STATUS_SKIPPED,
-                reasonCode = "FIRE_WATCHDOG_STALE_GENERATION"
+                nowMs = nowMs
             )
-            return Result.success()
-        }
-        if (expectedRestoreEpoch > 0L) {
-            val currentEpoch = try {
-                alarmRepository.database.scheduleAuthorityDao().getMetaById(1)?.restoreEpoch
-            } catch (_: Throwable) {
+            val bfuActiveOutputOwnsOccurrence = DirectBootAlarmService.isActivelyFiringV1Occurrence(
+                alarmId = alarmId,
+                triggerTime = scheduledAt
+            )
+
+            val decision = FireWatchdogPolicy.decide(
+                repeatMissedEnabled = repeatMissedEnabled,
+                alarmExists = alarm != null,
+                isEnabled = alarm?.isEnabled == true,
+                deliveryCount = deliveryCount,
+                scheduledAtMs = scheduledAt,
+                nowMs = nowMs,
+                bfuFiredEvidenceStatus = bfuFiredEvidenceStatus,
+                bfuActiveOutputOwnsOccurrence = bfuActiveOutputOwnsOccurrence
+            )
+
+            if (!decision.shouldRefire) {
+                recordIncident(
+                    alarmId = alarmId,
+                    fireId = fireId,
+                    scheduledAt = scheduledAt,
+                    type = AlarmIncidentEvent.TYPE_SCHEDULE,
+                    status = AlarmIncidentEvent.STATUS_SKIPPED,
+                    reasonCode = decision.reasonCode
+                )
+                return@withLegacyV1OccurrenceLock Result.success()
+            }
+
+            val gate = outputAuthorityGateSeam ?: com.sysadmindoc.alarmclock.directboot.outputauthority.SharedOutputAuthorityGate.getInstance(context)
+            var claimNonce: String? = null
+            val occKey = if (gate.isEnabled) {
+                if (alarmId <= 0L || scheduledAt <= 0L) {
+                    recordIncident(
+                        alarmId = alarmId,
+                        fireId = fireId,
+                        scheduledAt = scheduledAt,
+                        type = AlarmIncidentEvent.TYPE_SCHEDULE,
+                        status = AlarmIncidentEvent.STATUS_SKIPPED,
+                        reasonCode = "FIRE_WATCHDOG_INVALID_KEY"
+                    )
+                    return@withLegacyV1OccurrenceLock Result.success()
+                }
+                val key = com.sysadmindoc.alarmclock.directboot.OutputOccurrenceKey(alarmId, scheduledAt, 0)
+                val res = gate.reserveForServiceStart(context, key, com.sysadmindoc.alarmclock.directboot.LegacyClaimSource.FIRE_WATCHDOG)
+                if (res !is com.sysadmindoc.alarmclock.directboot.outputauthority.OutputAuthorizationResult.Authorized) {
+                    recordIncident(
+                        alarmId = alarmId,
+                        fireId = fireId,
+                        scheduledAt = scheduledAt,
+                        type = AlarmIncidentEvent.TYPE_SCHEDULE,
+                        status = AlarmIncidentEvent.STATUS_SKIPPED,
+                        reasonCode = "FIRE_WATCHDOG_AUTHORITY_REJECTED_${res.javaClass.simpleName}"
+                    )
+                    return@withLegacyV1OccurrenceLock Result.success()
+                }
+                claimNonce = res.activeNonce
+                key
+            } else {
                 null
             }
-            if (currentEpoch == null || currentEpoch <= 0L || currentEpoch != expectedRestoreEpoch) {
-                recordIncident(
-                    alarmId = alarmId,
-                    fireId = fireId,
-                    scheduledAt = scheduledAt,
-                    type = AlarmIncidentEvent.TYPE_SCHEDULE,
-                    status = AlarmIncidentEvent.STATUS_SKIPPED,
-                    reasonCode = "FIRE_WATCHDOG_STALE_RESTORE_EPOCH"
-                )
-                return Result.success()
-            }
-        }
-        val repeatMissedEnabled = preferencesManager.getCurrentSettings().repeatMissedAlarms
-        val deliveryCount = alarmIncidentRepository.occurrenceDeliveryCount(alarmId, scheduledAt)
 
-        val decision = FireWatchdogPolicy.decide(
-            repeatMissedEnabled = repeatMissedEnabled,
-            alarmExists = alarm != null,
-            isEnabled = alarm?.isEnabled == true,
-            deliveryCount = deliveryCount,
-            scheduledAtMs = scheduledAt,
-            nowMs = System.currentTimeMillis()
-        )
-
-        if (!decision.shouldRefire) {
-            recordIncident(
-                alarmId = alarmId,
-                fireId = fireId,
-                scheduledAt = scheduledAt,
-                type = AlarmIncidentEvent.TYPE_SCHEDULE,
-                status = AlarmIncidentEvent.STATUS_SKIPPED,
-                reasonCode = decision.reasonCode
-            )
-            return Result.success()
-        }
-
-        val gate = outputAuthorityGateSeam ?: com.sysadmindoc.alarmclock.directboot.outputauthority.SharedOutputAuthorityGate.getInstance(context)
-        var claimNonce: String? = null
-        val occKey = if (gate.isEnabled) {
-            if (alarmId <= 0L || scheduledAt <= 0L) {
-                recordIncident(
-                    alarmId = alarmId,
-                    fireId = fireId,
-                    scheduledAt = scheduledAt,
-                    type = AlarmIncidentEvent.TYPE_SCHEDULE,
-                    status = AlarmIncidentEvent.STATUS_SKIPPED,
-                    reasonCode = "FIRE_WATCHDOG_INVALID_KEY"
-                )
-                return Result.success()
-            }
-            val key = com.sysadmindoc.alarmclock.directboot.OutputOccurrenceKey(alarmId, scheduledAt, 0)
-            val res = gate.reserveForServiceStart(context, key, com.sysadmindoc.alarmclock.directboot.LegacyClaimSource.FIRE_WATCHDOG)
-            if (res !is com.sysadmindoc.alarmclock.directboot.outputauthority.OutputAuthorizationResult.Authorized) {
-                recordIncident(
-                    alarmId = alarmId,
-                    fireId = fireId,
-                    scheduledAt = scheduledAt,
-                    type = AlarmIncidentEvent.TYPE_SCHEDULE,
-                    status = AlarmIncidentEvent.STATUS_SKIPPED,
-                    reasonCode = "FIRE_WATCHDOG_AUTHORITY_REJECTED_${res.javaClass.simpleName}"
-                )
-                return Result.success()
-            }
-            claimNonce = res.activeNonce
-            key
-        } else {
-            null
-        }
-
-        // Re-fire through the same path WakeConfirmWorker uses so behavior can't
-        // diverge from a normal fire. This goes straight to the service (not via
-        // AlarmReceiver), so it writes no BROADCAST incident and cannot trigger a
-        // second watchdog.
-        val startIntent = Intent(context, AlarmService::class.java).apply {
-            action = AlarmService.ACTION_START_ALARM
-            putExtra(AlarmScheduler.EXTRA_ALARM_ID, alarmId)
-            putExtra(AlarmScheduler.EXTRA_SCHEDULED_AT, scheduledAt)
-            putExtra(AlarmScheduler.EXTRA_ALARM_FIRE_ID, fireId)
-            if (claimNonce != null) {
-                putExtra(AlarmService.EXTRA_CLAIM_NONCE, claimNonce)
-            }
-        }
-        return try {
-            context.startForegroundService(startIntent)
-            recordIncident(
-                alarmId = alarmId,
-                fireId = fireId,
-                scheduledAt = scheduledAt,
-                type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
-                status = AlarmIncidentEvent.STATUS_REQUESTED,
-                reasonCode = FireWatchdogPolicy.Decision.REFIRE.reasonCode
-            )
-            Result.success()
-        } catch (_: Exception) {
-            // Without the battery-optimisation exemption the platform refuses
-            // the foreground-service start, and the whole point of the watchdog
-            // is that a missed alarm does not stay missed. Surface it as a
-            // full-screen intent instead of failing quietly.
-            val roomChecker = roomReceiptCheckerSeam ?: try {
-                val dao = alarmRepository.database.directBootOccurrenceReceiptDao()
-                val checker: (Long, Long) -> Boolean = { aId, sAt ->
-                    dao.findByAlarmId(aId).any { it.triggerTime == sAt }
+            // Re-fire through the same path WakeConfirmWorker uses so behavior can't
+            // diverge from a normal fire. This goes straight to the service (not via
+            // AlarmReceiver), so it writes no BROADCAST incident and cannot trigger a
+            // second watchdog.
+            val startIntent = Intent(context, AlarmService::class.java).apply {
+                action = AlarmService.ACTION_START_ALARM
+                putExtra(AlarmScheduler.EXTRA_ALARM_ID, alarmId)
+                putExtra(AlarmScheduler.EXTRA_SCHEDULED_AT, scheduledAt)
+                putExtra(AlarmScheduler.EXTRA_ALARM_FIRE_ID, fireId)
+                if (claimNonce != null) {
+                    putExtra(AlarmService.EXTRA_CLAIM_NONCE, claimNonce)
                 }
-                checker
-            } catch (_: Throwable) { null }
-
-            val fallbackPosted = try {
-                alarm != null && AlarmFullScreenFallback.post(
-                    context = context,
-                    alarmId = alarm.id,
-                    scheduledAt = scheduledAt,
-                    fireId = fireId,
-                    hideLabel = preferencesManager.getCurrentSettings()
-                        .hideAlarmLabelsOnPublicSurfaces,
-                    label = alarm.label,
-                    claimNonce = claimNonce,
-                    refireCount = 0,
-                    roomReceiptChecker = roomChecker,
-                    authorityGate = if (gate.isEnabled) gate else null
-                )
-            } catch (_: Exception) {
-                false
             }
-            val abortSucceeded = if (!fallbackPosted && occKey != null && claimNonce != null) {
-                gate.abortClaim(context, occKey, claimNonce, com.sysadmindoc.alarmclock.directboot.LegacyTerminalOutcome.REJECTED_NO_OUTPUT)
-            } else {
-                true
-            }
-            if (!abortSucceeded) {
-                android.util.Log.e(SOURCE, "abortClaim failed for alarm $alarmId @ $scheduledAt; preserving fail-closed state")
+            try {
+                context.startForegroundService(startIntent)
                 recordIncident(
                     alarmId = alarmId,
                     fireId = fireId,
                     scheduledAt = scheduledAt,
                     type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
-                    status = AlarmIncidentEvent.STATUS_FAILED,
-                    reasonCode = "FIRE_WATCHDOG_ABORT_CLAIM_FAILED"
+                    status = AlarmIncidentEvent.STATUS_REQUESTED,
+                    reasonCode = decision.reasonCode
                 )
+                Result.success()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Without the battery-optimisation exemption the platform refuses
+                // the foreground-service start, and the whole point of the watchdog
+                // is that a missed alarm does not stay missed. Surface it as a
+                // full-screen intent instead of failing quietly.
+                val roomChecker = roomReceiptCheckerSeam ?: try {
+                    val dao = alarmRepository.database.directBootOccurrenceReceiptDao()
+                    val checker: (Long, Long) -> Boolean = { aId, sAt ->
+                        dao.findByAlarmId(aId).any { it.triggerTime == sAt }
+                    }
+                    checker
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) { null }
+
+                val fallbackPosted = try {
+                    alarm != null && AlarmFullScreenFallback.post(
+                        context = context,
+                        alarmId = alarm.id,
+                        scheduledAt = scheduledAt,
+                        fireId = fireId,
+                        hideLabel = preferencesManager.getCurrentSettings()
+                            .hideAlarmLabelsOnPublicSurfaces,
+                        label = alarm.label,
+                        claimNonce = claimNonce,
+                        refireCount = 0,
+                        roomReceiptChecker = roomChecker,
+                        authorityGate = if (gate.isEnabled) gate else null
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    false
+                }
+                val abortSucceeded = if (!fallbackPosted && occKey != null && claimNonce != null) {
+                    gate.abortClaim(context, occKey, claimNonce, com.sysadmindoc.alarmclock.directboot.LegacyTerminalOutcome.REJECTED_NO_OUTPUT)
+                } else {
+                    true
+                }
+                if (!abortSucceeded) {
+                    android.util.Log.e(SOURCE, "abortClaim failed for alarm $alarmId @ $scheduledAt; preserving fail-closed state")
+                    recordIncident(
+                        alarmId = alarmId,
+                        fireId = fireId,
+                        scheduledAt = scheduledAt,
+                        type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                        status = AlarmIncidentEvent.STATUS_FAILED,
+                        reasonCode = "FIRE_WATCHDOG_ABORT_CLAIM_FAILED"
+                    )
+                }
+                recordIncident(
+                    alarmId = alarmId,
+                    fireId = fireId,
+                    scheduledAt = scheduledAt,
+                    type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
+                    status = if (fallbackPosted) AlarmIncidentEvent.STATUS_SUCCEEDED
+                    else AlarmIncidentEvent.STATUS_FAILED,
+                    reasonCode = if (fallbackPosted) "FIRE_WATCHDOG_FSI_FALLBACK"
+                    else "FIRE_WATCHDOG_REFIRE_START_FAILED"
+                )
+                if (abortSucceeded) Result.success() else Result.failure()
             }
-            recordIncident(
-                alarmId = alarmId,
-                fireId = fireId,
-                scheduledAt = scheduledAt,
-                type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
-                status = if (fallbackPosted) AlarmIncidentEvent.STATUS_SUCCEEDED
-                else AlarmIncidentEvent.STATUS_FAILED,
-                reasonCode = if (fallbackPosted) "FIRE_WATCHDOG_FSI_FALLBACK"
-                else "FIRE_WATCHDOG_REFIRE_START_FAILED"
-            )
-            if (abortSucceeded) Result.success() else Result.failure()
         }
     }
 
