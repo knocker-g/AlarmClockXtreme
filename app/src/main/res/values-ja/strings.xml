@@ -12,6 +12,9 @@
     <string name="direct_boot_alarm_title">アラーム</string>
     <string name="direct_boot_alarm_message">再起動後も端末がロックされています。アラームを停止してロックを解除すると、通常の制御に戻ります。</string>
     <string name="direct_boot_alarm_stop">アラームを停止</string>
+    <string name="direct_boot_alarm_stopping">アラームを停止しています…</string>
+    <string name="direct_boot_alarm_stop_unconfirmed">アラームの停止を確認できませんでした。「アラームを停止」をタップして再試行してください。</string>
+    <string name="direct_boot_alarm_stop_rejected">アラーム停止の識別情報が実行中のアラームと一致しませんでした。</string>
     <string name="timer_restart">再開</string>
     <string name="nav_stopwatch">ストップウォッチ</string>
     <string name="nav_bedtime">就寝時刻</string>
