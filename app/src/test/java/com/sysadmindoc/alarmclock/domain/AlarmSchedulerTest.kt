@@ -2159,6 +2159,1094 @@ class AlarmSchedulerTest {
         }
     }
 
+    @Test
+    fun `KNO-166 RED cancelling earlier alarm A under LEGACY_ONLY must retain or rebuild DE V1 snapshot for remaining enabled alarm B`() = runTest {
+        val now = System.currentTimeMillis()
+        val triggerB = now + 1_200_000L
+        val triggerA = now + 600_000L // T1 < T2
+        org.robolectric.shadows.ShadowAlarmManager.setCanScheduleExactAlarms(true)
+
+        DirectBootAlarmCache.clear(context)
+        DirectBootAlarmCache.clearQueue(context)
+        val dePrefs = context.createDeviceProtectedStorageContext()
+            .getSharedPreferences("direct_boot_next_alarm", Context.MODE_PRIVATE)
+        dePrefs.edit().clear().commit()
+
+        val roomDb = androidx.room.Room.inMemoryDatabaseBuilder(
+            context,
+            com.sysadmindoc.alarmclock.data.local.AlarmDatabase::class.java
+        ).allowMainThreadQueries().build()
+
+        try {
+            val realRepo = AlarmRepository(
+                dao = roomDb.alarmDao(),
+                groupDao = roomDb.alarmGroupDao(),
+                database = roomDb
+            )
+            val alarmB = enabledAlarm(id = 2L).copy(hour = 8, minute = 0, label = "AlarmB", generation = 1, revision = 1)
+            val alarmA = enabledAlarm(id = 1L).copy(hour = 7, minute = 0, label = "AlarmA", generation = 1, revision = 1)
+            roomDb.alarmDao().insert(alarmB)
+            roomDb.alarmDao().insert(alarmA)
+
+            every { calculator.calculate(match<Alarm> { it.id == 2L }, any()) } returns triggerB
+            every { calculator.calculate(match<Alarm> { it.id == 2L }) } returns triggerB
+            every { calculator.calculate(match<Alarm> { it.id == 1L }, any()) } returns triggerA
+            every { calculator.calculate(match<Alarm> { it.id == 1L }) } returns triggerA
+
+            val legacyScheduler = AlarmScheduler(
+                context = context,
+                repository = realRepo,
+                calculator = calculator,
+                preferencesManager = preferencesManager,
+                holidayRepository = holidayRepository,
+                alarmIncidentRepository = incidentRepository,
+                weatherRepository = weatherRepository,
+                routeAuthority = ProductionSchedulingRouteAuthority()
+            )
+
+            // Seed unrelated DE state (Fired Witness, Legacy Claim, V2 Queue) to verify isolation
+            DirectBootAlarmCache.recordFired(context, alarmId = 801L, triggerTime = now - 5_000L, firedAt = now - 4_000L)
+            val legacyClaim = com.sysadmindoc.alarmclock.directboot.LegacyClaimRecord(
+                alarmId = 802L,
+                scheduledAt = now - 10_000L,
+                refireCount = 0,
+                source = com.sysadmindoc.alarmclock.directboot.LegacyClaimSource.ALARM_RECEIVER,
+                claimNonce = "nonce-802",
+                processSessionToken = "proc-802",
+                bootCount = 1L,
+                state = com.sysadmindoc.alarmclock.directboot.LegacyClaimState.CLAIMED_RECEIVER
+            )
+            val claimRes = com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.writeInitialClaim(context, legacyClaim)
+            assertTrue("Seeded legacy claim must commit", claimRes is com.sysadmindoc.alarmclock.directboot.LegacyClaimWriteResult.Committed)
+            val seededQueueItem = com.sysadmindoc.alarmclock.directboot.DirectBootQueueItem(
+                kind = com.sysadmindoc.alarmclock.directboot.DirectBootQueueItem.KIND_NORMAL,
+                alarmId = 803L,
+                triggerTime = now + 3_600_000L,
+                generation = 1,
+                instanceToken = "tok-803",
+                restoreEpoch = 1L
+            )
+            assertTrue(DirectBootAlarmCache.writeQueue(context, listOf(seededQueueItem), now))
+            val rawQueueBefore = DirectBootAlarmCache.getRawQueuePayload(context)
+            assertNotNull(rawQueueBefore)
+
+            // 1. Enable & schedule Alarm B at T2
+            val outcomeB = legacyScheduler.schedule(alarmB, requestWidgetUpdate = false)
+            assertTrue("Expected Alarm B Armed, was $outcomeB", outcomeB is ScheduleOutcome.Armed)
+            assertEquals(2L, DirectBootAlarmCache.read(context)?.alarmId)
+
+            // 2. Enable & schedule earlier Alarm A at T1 (T1 < T2)
+            val outcomeA = legacyScheduler.schedule(alarmA, requestWidgetUpdate = false)
+            assertTrue("Expected Alarm A Armed, was $outcomeA", outcomeA is ScheduleOutcome.Armed)
+
+            // 3. Verify DE V1 Snapshot was overwritten to hold earlier Alarm A
+            val preCancelSnapshot = DirectBootAlarmCache.read(context)
+            assertEquals(1L, preCancelSnapshot?.alarmId)
+            assertEquals(triggerA, preCancelSnapshot?.triggerTime)
+
+            // 4. Disable & cancel Alarm A through normal LEGACY_ONLY scheduler path
+            roomDb.alarmDao().update(alarmA.copy(isEnabled = false, nextTriggerTime = 0L))
+            val cancelledA = legacyScheduler.cancelSuspending(1L)
+            assertTrue("Normal cancelSuspending(A) must succeed", cancelledA)
+
+            // 5. Verify Alarm B remains active in Room and OS AlarmManager, while A's OS PendingIntent is gone
+            val roomB = roomDb.alarmDao().getById(2L)
+            assertNotNull(roomB)
+            assertTrue("Alarm B must remain enabled in Room", roomB!!.isEnabled)
+            assertEquals(triggerB, roomB.nextTriggerTime)
+            val lookupPi = { id: Long ->
+                android.app.PendingIntent.getBroadcast(
+                    context,
+                    id.toInt(),
+                    android.content.Intent(context, com.sysadmindoc.alarmclock.receiver.AlarmReceiver::class.java).apply {
+                        action = "com.sysadmindoc.alarmclock.ALARM_FIRE"
+                    },
+                    android.app.PendingIntent.FLAG_NO_CREATE or android.app.PendingIntent.FLAG_IMMUTABLE
+                )
+            }
+            assertNotNull("Alarm B OS AlarmReceiver PendingIntent must remain active", lookupPi(2L))
+            org.junit.Assert.assertNull("Alarm A OS AlarmReceiver PendingIntent must be cancelled", lookupPi(1L))
+
+            // 7. Verify unrelated DE evidence (Fired Witness, Legacy Claim, V2 Queue) stays untouched
+            assertTrue(
+                "Fired witness must remain untouched",
+                DirectBootAlarmCache.hasFiredWitness(context, 801L, now - 5_000L)
+            )
+            val claimStateAfter = com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.inspectStorageState(context)
+            assertTrue(
+                "Legacy claim store must remain untouched: $claimStateAfter",
+                claimStateAfter is com.sysadmindoc.alarmclock.directboot.LegacyClaimStorageState.ValidWithRecords &&
+                    claimStateAfter.records.any { it.alarmId == 802L }
+            )
+            assertEquals("V2 queue raw payload must remain untouched", rawQueueBefore, DirectBootAlarmCache.getRawQueuePayload(context))
+
+            // 6. Verify BFU DirectBoot contract via BootReceiver(LOCKED_BOOT_COMPLETED) & DE V1 Snapshot
+            @Suppress("OPT_IN_USAGE")
+            val bootReceiver = com.sysadmindoc.alarmclock.receiver.BootReceiver().apply {
+                testScope = kotlinx.coroutines.test.TestScope(kotlinx.coroutines.test.UnconfinedTestDispatcher())
+            }
+            bootReceiver.onReceive(context, android.content.Intent(android.content.Intent.ACTION_LOCKED_BOOT_COMPLETED))
+            val postCancelSnapshot = DirectBootAlarmCache.read(context)
+            val bootFallbackResult = bootReceiver.lastLegacyFallbackResult
+
+            assertNotNull(
+                "KNO-166 BFU contract violation: cancelling earlier alarm A while enabled alarm B remains armed " +
+                    "left DE V1 snapshot null and BootReceiver LOCKED_BOOT_COMPLETED result=$bootFallbackResult",
+                postCancelSnapshot
+            )
+            assertEquals("DE V1 snapshot must hold remaining earliest alarm B", 2L, postCancelSnapshot!!.alarmId)
+            assertEquals(triggerB, postCancelSnapshot.triggerTime)
+            assertTrue(
+                "BootReceiver LOCKED_BOOT_COMPLETED must arm B instead of $bootFallbackResult",
+                bootFallbackResult is com.sysadmindoc.alarmclock.directboot.DirectBootFallbackScheduleResult.ArmedAlarmClock &&
+                    bootFallbackResult.alarmId == 2L
+            )
+        } finally {
+            DirectBootAlarmCache.clear(context)
+            DirectBootAlarmCache.clearQueue(context)
+            dePrefs.edit().clear().commit()
+            roomDb.close()
+        }
+    }
+
+    @Test
+    fun `KNO-166 NEG DE fallback cancel UNKNOWN preserves A and does not replenish B`() = runTest {
+        val now = System.currentTimeMillis()
+        val triggerB = now + 1_200_000L
+        val triggerA = now + 600_000L
+        org.robolectric.shadows.ShadowAlarmManager.setCanScheduleExactAlarms(true)
+
+        DirectBootAlarmCache.clear(context)
+        val dePrefs = context.createDeviceProtectedStorageContext()
+            .getSharedPreferences("direct_boot_next_alarm", Context.MODE_PRIVATE)
+        dePrefs.edit().clear().commit()
+
+        val roomDb = androidx.room.Room.inMemoryDatabaseBuilder(
+            context,
+            com.sysadmindoc.alarmclock.data.local.AlarmDatabase::class.java
+        ).allowMainThreadQueries().build()
+
+        try {
+            val realRepo = AlarmRepository(dao = roomDb.alarmDao(), groupDao = roomDb.alarmGroupDao(), database = roomDb)
+            val alarmB = enabledAlarm(id = 2L).copy(hour = 8, minute = 0, generation = 1, revision = 1)
+            val alarmA = enabledAlarm(id = 1L).copy(hour = 7, minute = 0, generation = 1, revision = 1)
+            roomDb.alarmDao().insert(alarmB)
+            roomDb.alarmDao().insert(alarmA)
+
+            every { calculator.calculate(match<Alarm> { it.id == 2L }, any()) } returns triggerB
+            every { calculator.calculate(match<Alarm> { it.id == 2L }) } returns triggerB
+            every { calculator.calculate(match<Alarm> { it.id == 1L }, any()) } returns triggerA
+            every { calculator.calculate(match<Alarm> { it.id == 1L }) } returns triggerA
+
+            val realAm = context.getSystemService(Context.ALARM_SERVICE) as android.app.AlarmManager
+            val failingDeAm = mockk<android.app.AlarmManager>(relaxed = true)
+            every { failingDeAm.cancel(any<android.app.PendingIntent>()) } throws RuntimeException("Simulated DE fallback OS cancel UNKNOWN")
+            val deWrapper = object : android.content.ContextWrapper(context.createDeviceProtectedStorageContext()) {
+                override fun isDeviceProtectedStorage(): Boolean = true
+                override fun createDeviceProtectedStorageContext(): Context = this
+                override fun getSystemService(name: String): Any? =
+                    if (name == Context.ALARM_SERVICE) failingDeAm else super.getSystemService(name)
+            }
+            val wrappedContext = object : android.content.ContextWrapper(context) {
+                override fun isDeviceProtectedStorage(): Boolean = false
+                override fun createDeviceProtectedStorageContext(): Context = deWrapper
+            }
+
+            val setupScheduler = AlarmScheduler(
+                context = context,
+                repository = realRepo,
+                calculator = calculator,
+                preferencesManager = preferencesManager,
+                holidayRepository = holidayRepository,
+                alarmIncidentRepository = incidentRepository,
+                weatherRepository = weatherRepository,
+                routeAuthority = ProductionSchedulingRouteAuthority()
+            )
+            assertTrue(setupScheduler.schedule(alarmB, requestWidgetUpdate = false) is ScheduleOutcome.Armed)
+            assertTrue(setupScheduler.schedule(alarmA, requestWidgetUpdate = false) is ScheduleOutcome.Armed)
+            assertTrue(DirectBootAlarmCache.scheduleCachedAlarm(context, now))
+            assertEquals(1L, DirectBootAlarmCache.read(context)?.alarmId)
+
+            val unknownCancelScheduler = AlarmScheduler(
+                context = wrappedContext,
+                repository = realRepo,
+                calculator = calculator,
+                preferencesManager = preferencesManager,
+                holidayRepository = holidayRepository,
+                alarmIncidentRepository = incidentRepository,
+                weatherRepository = weatherRepository,
+                routeAuthority = ProductionSchedulingRouteAuthority()
+            ).apply {
+                testAlarmManager = realAm
+            }
+
+            roomDb.alarmDao().update(alarmA.copy(isEnabled = false, nextTriggerTime = 0L))
+            unknownCancelScheduler.cancelSuspending(1L)
+
+            val preserved = DirectBootAlarmCache.read(context)
+            assertNotNull("Snapshot A must be preserved on CancelFailedUnknown", preserved)
+            assertEquals("Snapshot A must NOT be overwritten by B on CancelFailedUnknown", 1L, preserved!!.alarmId)
+            assertEquals(triggerA, preserved.triggerTime)
+        } finally {
+            DirectBootAlarmCache.clear(context)
+            dePrefs.edit().clear().commit()
+            roomDb.close()
+        }
+    }
+
+    @Test
+    fun `KNO-166 NEG concurrent snapshot C after A removal is NOT overwritten by B`() = runTest {
+        val now = System.currentTimeMillis()
+        val triggerB = now + 1_200_000L
+        val triggerA = now + 600_000L
+        val triggerC = now + 1_800_000L // Later than B, yet concurrently written after A removal
+        org.robolectric.shadows.ShadowAlarmManager.setCanScheduleExactAlarms(true)
+
+        DirectBootAlarmCache.clear(context)
+        val dePrefs = context.createDeviceProtectedStorageContext()
+            .getSharedPreferences("direct_boot_next_alarm", Context.MODE_PRIVATE)
+        dePrefs.edit().clear().commit()
+
+        val roomDb = androidx.room.Room.inMemoryDatabaseBuilder(
+            context,
+            com.sysadmindoc.alarmclock.data.local.AlarmDatabase::class.java
+        ).allowMainThreadQueries().build()
+
+        try {
+            val realRepo = AlarmRepository(dao = roomDb.alarmDao(), groupDao = roomDb.alarmGroupDao(), database = roomDb)
+            val alarmB = enabledAlarm(id = 2L).copy(hour = 8, minute = 0, generation = 1, revision = 1)
+            val alarmA = enabledAlarm(id = 1L).copy(hour = 7, minute = 0, generation = 1, revision = 1)
+            val alarmC = enabledAlarm(id = 3L).copy(hour = 9, minute = 0, generation = 1, revision = 1)
+            roomDb.alarmDao().insert(alarmB)
+            roomDb.alarmDao().insert(alarmA)
+
+            every { calculator.calculate(match<Alarm> { it.id == 2L }, any()) } returns triggerB
+            every { calculator.calculate(match<Alarm> { it.id == 2L }) } returns triggerB
+            every { calculator.calculate(match<Alarm> { it.id == 1L }, any()) } returns triggerA
+            every { calculator.calculate(match<Alarm> { it.id == 1L }) } returns triggerA
+
+            val setupScheduler = AlarmScheduler(
+                context = context,
+                repository = realRepo,
+                calculator = calculator,
+                preferencesManager = preferencesManager,
+                holidayRepository = holidayRepository,
+                alarmIncidentRepository = incidentRepository,
+                weatherRepository = weatherRepository,
+                routeAuthority = ProductionSchedulingRouteAuthority()
+            )
+            assertTrue(setupScheduler.schedule(alarmB, requestWidgetUpdate = false) is ScheduleOutcome.Armed)
+            assertTrue(setupScheduler.schedule(alarmA, requestWidgetUpdate = false) is ScheduleOutcome.Armed)
+            assertEquals(1L, DirectBootAlarmCache.read(context)?.alarmId)
+
+            var injectedConcurrentC = false
+            val concurrentRepo = mockk<AlarmRepository>(relaxed = true)
+            every { concurrentRepo.database } returns roomDb
+            coEvery { concurrentRepo.getById(any()) } coAnswers { realRepo.getById(firstArg()) }
+            coEvery { concurrentRepo.getAuthorityByAlarmId(any()) } coAnswers { realRepo.getAuthorityByAlarmId(firstArg()) }
+            coEvery { concurrentRepo.getEnabledNormalAlarms() } coAnswers {
+                val enabled = realRepo.getEnabledNormalAlarms()
+                if (!injectedConcurrentC) {
+                    injectedConcurrentC = true
+                    // Simulate concurrent scheduling of alarm C right after A was cleared
+                    DirectBootAlarmCache.saveIfEarlier(context, alarmC, triggerC, now)
+                }
+                enabled
+            }
+
+            val cancelScheduler = AlarmScheduler(
+                context = context,
+                repository = concurrentRepo,
+                calculator = calculator,
+                preferencesManager = preferencesManager,
+                holidayRepository = holidayRepository,
+                alarmIncidentRepository = incidentRepository,
+                weatherRepository = weatherRepository,
+                routeAuthority = ProductionSchedulingRouteAuthority()
+            )
+
+            roomDb.alarmDao().update(alarmA.copy(isEnabled = false, nextTriggerTime = 0L))
+            assertTrue(cancelScheduler.cancelSuspending(1L))
+            assertTrue("Concurrent C injection must have executed during replenishment", injectedConcurrentC)
+
+            val snapshot = DirectBootAlarmCache.read(context)
+            assertNotNull("Concurrently written snapshot C must remain present", snapshot)
+            assertEquals("Replenishment must NOT overwrite concurrent snapshot C with B", 3L, snapshot!!.alarmId)
+            assertEquals(triggerC, snapshot.triggerTime)
+        } finally {
+            DirectBootAlarmCache.clear(context)
+            dePrefs.edit().clear().commit()
+            roomDb.close()
+        }
+    }
+
+    @Test
+    fun `KNO-166 NEG disabled expired or unreserved B is NOT restored after A cancel`() = runTest {
+        val now = System.currentTimeMillis()
+        val triggerA = now + 600_000L
+        val triggerFuture = now + 1_200_000L
+        org.robolectric.shadows.ShadowAlarmManager.setCanScheduleExactAlarms(true)
+
+        DirectBootAlarmCache.clear(context)
+        val dePrefs = context.createDeviceProtectedStorageContext()
+            .getSharedPreferences("direct_boot_next_alarm", Context.MODE_PRIVATE)
+        dePrefs.edit().clear().commit()
+
+        val roomDb = androidx.room.Room.inMemoryDatabaseBuilder(
+            context,
+            com.sysadmindoc.alarmclock.data.local.AlarmDatabase::class.java
+        ).allowMainThreadQueries().build()
+
+        try {
+            val realRepo = AlarmRepository(dao = roomDb.alarmDao(), groupDao = roomDb.alarmGroupDao(), database = roomDb)
+            // B1: disabled, B2: expired trigger in the past, B3: enabled+future in Room but NO OS PendingIntent reservation
+            val alarmBDisabled = enabledAlarm(id = 2L).copy(isEnabled = false, nextTriggerTime = triggerFuture, generation = 1, revision = 1)
+            val alarmBExpired = enabledAlarm(id = 3L).copy(isEnabled = true, nextTriggerTime = now - 60_000L, generation = 1, revision = 1)
+            val alarmBUnreserved = enabledAlarm(id = 4L).copy(isEnabled = true, nextTriggerTime = triggerFuture, generation = 1, revision = 1)
+            val alarmA = enabledAlarm(id = 1L).copy(hour = 7, minute = 0, generation = 1, revision = 1)
+            roomDb.alarmDao().insert(alarmBDisabled)
+            roomDb.alarmDao().insert(alarmBExpired)
+            roomDb.alarmDao().insert(alarmBUnreserved)
+            roomDb.alarmDao().insert(alarmA)
+
+            every { calculator.calculate(match<Alarm> { it.id == 1L }, any()) } returns triggerA
+            every { calculator.calculate(match<Alarm> { it.id == 1L }) } returns triggerA
+
+            val legacyScheduler = AlarmScheduler(
+                context = context,
+                repository = realRepo,
+                calculator = calculator,
+                preferencesManager = preferencesManager,
+                holidayRepository = holidayRepository,
+                alarmIncidentRepository = incidentRepository,
+                weatherRepository = weatherRepository,
+                routeAuthority = ProductionSchedulingRouteAuthority()
+            )
+            assertTrue(legacyScheduler.schedule(alarmA, requestWidgetUpdate = false) is ScheduleOutcome.Armed)
+            assertEquals(1L, DirectBootAlarmCache.read(context)?.alarmId)
+
+            roomDb.alarmDao().update(alarmA.copy(isEnabled = false, nextTriggerTime = 0L))
+            assertTrue(legacyScheduler.cancelSuspending(1L))
+
+            org.junit.Assert.assertNull(
+                "Disabled, expired, or OS-unreserved B must NOT be restored into DE V1 snapshot",
+                DirectBootAlarmCache.read(context)
+            )
+        } finally {
+            DirectBootAlarmCache.clear(context)
+            dePrefs.edit().clear().commit()
+            roomDb.close()
+        }
+    }
+
+    @Test
+    fun `KNO-166 NEG OWNER_EXCLUSIVE route does NOT run legacy V1 replenishment`() = runTest {
+        val now = System.currentTimeMillis()
+        val triggerB = now + 1_200_000L
+        val triggerA = now + 600_000L
+        org.robolectric.shadows.ShadowAlarmManager.setCanScheduleExactAlarms(true)
+
+        DirectBootAlarmCache.clear(context)
+        val dePrefs = context.createDeviceProtectedStorageContext()
+            .getSharedPreferences("direct_boot_next_alarm", Context.MODE_PRIVATE)
+        dePrefs.edit().clear().commit()
+
+        val roomDb = androidx.room.Room.inMemoryDatabaseBuilder(
+            context,
+            com.sysadmindoc.alarmclock.data.local.AlarmDatabase::class.java
+        ).allowMainThreadQueries().build()
+
+        try {
+            val realRepo = AlarmRepository(dao = roomDb.alarmDao(), groupDao = roomDb.alarmGroupDao(), database = roomDb)
+            val alarmB = enabledAlarm(id = 2L).copy(nextTriggerTime = triggerB, generation = 1, revision = 1)
+            val alarmA = enabledAlarm(id = 1L).copy(nextTriggerTime = triggerA, generation = 1, revision = 1)
+            roomDb.alarmDao().insert(alarmB)
+            roomDb.alarmDao().insert(alarmA)
+
+            // Arm B's legacy OS PI and seed A into V1 snapshot
+            every { calculator.calculate(match<Alarm> { it.id == 2L }, any()) } returns triggerB
+            every { calculator.calculate(match<Alarm> { it.id == 2L }) } returns triggerB
+            val setupScheduler = AlarmScheduler(
+                context = context,
+                repository = realRepo,
+                calculator = calculator,
+                preferencesManager = preferencesManager,
+                holidayRepository = holidayRepository,
+                alarmIncidentRepository = incidentRepository,
+                weatherRepository = weatherRepository,
+                routeAuthority = ProductionSchedulingRouteAuthority()
+            )
+            assertTrue(setupScheduler.schedule(alarmB, requestWidgetUpdate = false) is ScheduleOutcome.Armed)
+            DirectBootAlarmCache.saveIfEarlier(context, alarmA, triggerA, now)
+            assertEquals(1L, DirectBootAlarmCache.read(context)?.alarmId)
+
+            val mockOwner = mockk<ScheduleAuthorityOwner>(relaxed = true)
+            coEvery {
+                mockOwner.executeOperation(eq(1L), eq("CANCEL"), isNull<Long>(), any(), any())
+            } returns OwnerResult.OsAccepted(2L, "act-cancel-1")
+            val ownerRoute = mockk<ProductionSchedulingRouteAuthority>()
+            every { ownerRoute.isOwnerRouteActive() } returns true
+
+            val ownerScheduler = AlarmScheduler(
+                context = context,
+                repository = realRepo,
+                calculator = calculator,
+                preferencesManager = preferencesManager,
+                holidayRepository = holidayRepository,
+                alarmIncidentRepository = incidentRepository,
+                weatherRepository = weatherRepository,
+                scheduleAuthorityOwnerProvider = { mockOwner },
+                routeAuthority = ownerRoute
+            )
+
+            roomDb.alarmDao().update(alarmA.copy(isEnabled = false, nextTriggerTime = 0L))
+            assertTrue(ownerScheduler.cancelSuspending(1L))
+            coVerify(exactly = 1) { mockOwner.executeOperation(eq(1L), eq("CANCEL"), isNull<Long>(), any(), any()) }
+            org.junit.Assert.assertNull(
+                "OWNER_EXCLUSIVE route must NOT run legacy V1 snapshot replenishment",
+                DirectBootAlarmCache.read(context)
+            )
+        } finally {
+            DirectBootAlarmCache.clear(context)
+            dePrefs.edit().clear().commit()
+            roomDb.close()
+        }
+    }
+
+    @Test
+    fun `KNO-166 NEG authority read failure forbids replenishment and propagates cancellation`() = runTest {
+        val now = System.currentTimeMillis()
+        val triggerC = now + 1_800_000L
+        val triggerB = now + 1_200_000L
+        val triggerA = now + 600_000L
+        org.robolectric.shadows.ShadowAlarmManager.setCanScheduleExactAlarms(true)
+
+        DirectBootAlarmCache.clear(context)
+        val dePrefs = context.createDeviceProtectedStorageContext()
+            .getSharedPreferences("direct_boot_next_alarm", Context.MODE_PRIVATE)
+        dePrefs.edit().clear().commit()
+
+        val roomDb = androidx.room.Room.inMemoryDatabaseBuilder(
+            context,
+            com.sysadmindoc.alarmclock.data.local.AlarmDatabase::class.java
+        ).allowMainThreadQueries().build()
+
+        try {
+            val realRepo = AlarmRepository(dao = roomDb.alarmDao(), groupDao = roomDb.alarmGroupDao(), database = roomDb)
+            val alarmC = enabledAlarm(id = 3L).copy(hour = 9, minute = 0, generation = 1, revision = 1)
+            val alarmB = enabledAlarm(id = 2L).copy(hour = 8, minute = 0, generation = 1, revision = 1)
+            val alarmA = enabledAlarm(id = 1L).copy(hour = 7, minute = 0, generation = 1, revision = 1)
+            roomDb.alarmDao().insert(alarmC)
+            roomDb.alarmDao().insert(alarmB)
+            roomDb.alarmDao().insert(alarmA)
+
+            every { calculator.calculate(match<Alarm> { it.id == 3L }, any()) } returns triggerC
+            every { calculator.calculate(match<Alarm> { it.id == 3L }) } returns triggerC
+            every { calculator.calculate(match<Alarm> { it.id == 2L }, any()) } returns triggerB
+            every { calculator.calculate(match<Alarm> { it.id == 2L }) } returns triggerB
+            every { calculator.calculate(match<Alarm> { it.id == 1L }, any()) } returns triggerA
+            every { calculator.calculate(match<Alarm> { it.id == 1L }) } returns triggerA
+
+            val setupScheduler = AlarmScheduler(
+                context = context,
+                repository = realRepo,
+                calculator = calculator,
+                preferencesManager = preferencesManager,
+                holidayRepository = holidayRepository,
+                alarmIncidentRepository = incidentRepository,
+                weatherRepository = weatherRepository,
+                routeAuthority = ProductionSchedulingRouteAuthority()
+            )
+            assertTrue(setupScheduler.schedule(alarmC, requestWidgetUpdate = false) is ScheduleOutcome.Armed)
+            assertTrue(setupScheduler.schedule(alarmB, requestWidgetUpdate = false) is ScheduleOutcome.Armed)
+            assertTrue(setupScheduler.schedule(alarmA, requestWidgetUpdate = false) is ScheduleOutcome.Armed)
+            assertEquals(1L, DirectBootAlarmCache.read(context)?.alarmId)
+
+            var throwCancellation = false
+            val failingAuthorityRepo = mockk<AlarmRepository>(relaxed = true)
+            every { failingAuthorityRepo.database } returns roomDb
+            coEvery { failingAuthorityRepo.getById(any()) } coAnswers { realRepo.getById(firstArg()) }
+            coEvery { failingAuthorityRepo.getEnabledNormalAlarms() } coAnswers { realRepo.getEnabledNormalAlarms() }
+            coEvery { failingAuthorityRepo.getAuthorityByAlarmId(any()) } coAnswers {
+                val id = firstArg<Long>()
+                if (id == 2L) {
+                    if (throwCancellation) {
+                        throw kotlinx.coroutines.CancellationException("Simulated cancellation during authority read")
+                    } else {
+                        throw IllegalStateException("Simulated SQLite read failure for ScheduleAuthority")
+                    }
+                }
+                realRepo.getAuthorityByAlarmId(id)
+            }
+
+            val cancelScheduler = AlarmScheduler(
+                context = context,
+                repository = failingAuthorityRepo,
+                calculator = calculator,
+                preferencesManager = preferencesManager,
+                holidayRepository = holidayRepository,
+                alarmIncidentRepository = incidentRepository,
+                weatherRepository = weatherRepository,
+                routeAuthority = ProductionSchedulingRouteAuthority()
+            )
+
+            roomDb.alarmDao().update(alarmA.copy(isEnabled = false, nextTriggerTime = 0L))
+            assertTrue(cancelScheduler.cancelSuspending(1L))
+            org.junit.Assert.assertNull(
+                "Authority DB read failure on B must fail-closed and forbid replenishing B or skipping to C",
+                DirectBootAlarmCache.read(context)
+            )
+
+            // Re-arm A and verify CancellationException propagates rather than being swallowed
+            roomDb.alarmDao().update(alarmA.copy(isEnabled = true, nextTriggerTime = triggerA))
+            assertTrue(setupScheduler.schedule(alarmA, requestWidgetUpdate = false) is ScheduleOutcome.Armed)
+            assertEquals(1L, DirectBootAlarmCache.read(context)?.alarmId)
+
+            throwCancellation = true
+            roomDb.alarmDao().update(alarmA.copy(isEnabled = false, nextTriggerTime = 0L))
+            var propagatedCancellation = false
+            try {
+                cancelScheduler.cancelSuspending(1L)
+            } catch (_: kotlinx.coroutines.CancellationException) {
+                propagatedCancellation = true
+            }
+            assertTrue("CancellationException during Authority read must propagate", propagatedCancellation)
+            org.junit.Assert.assertNull(DirectBootAlarmCache.read(context))
+        } finally {
+            DirectBootAlarmCache.clear(context)
+            dePrefs.edit().clear().commit()
+            roomDb.close()
+        }
+    }
+
+    @Test
+    fun `KNO-166 NEG DE snapshot commit failure returns false and stops replenishment`() = runTest {
+        val now = System.currentTimeMillis()
+        val triggerC = now + 1_800_000L
+        val triggerB = now + 1_200_000L
+        val triggerA = now + 600_000L
+        org.robolectric.shadows.ShadowAlarmManager.setCanScheduleExactAlarms(true)
+
+        DirectBootAlarmCache.clear(context)
+        val realDeContext = context.createDeviceProtectedStorageContext()
+        val dePrefs = realDeContext.getSharedPreferences("direct_boot_next_alarm", Context.MODE_PRIVATE)
+        dePrefs.edit().clear().commit()
+
+        val roomDb = androidx.room.Room.inMemoryDatabaseBuilder(
+            context,
+            com.sysadmindoc.alarmclock.data.local.AlarmDatabase::class.java
+        ).allowMainThreadQueries().build()
+
+        try {
+            val realRepo = AlarmRepository(dao = roomDb.alarmDao(), groupDao = roomDb.alarmGroupDao(), database = roomDb)
+            val alarmC = enabledAlarm(id = 3L).copy(hour = 9, minute = 0, generation = 1, revision = 1)
+            val alarmB = enabledAlarm(id = 2L).copy(hour = 8, minute = 0, generation = 1, revision = 1)
+            val alarmA = enabledAlarm(id = 1L).copy(hour = 7, minute = 0, generation = 1, revision = 1)
+            roomDb.alarmDao().insert(alarmC)
+            roomDb.alarmDao().insert(alarmB)
+            roomDb.alarmDao().insert(alarmA)
+
+            every { calculator.calculate(match<Alarm> { it.id == 3L }, any()) } returns triggerC
+            every { calculator.calculate(match<Alarm> { it.id == 3L }) } returns triggerC
+            every { calculator.calculate(match<Alarm> { it.id == 2L }, any()) } returns triggerB
+            every { calculator.calculate(match<Alarm> { it.id == 2L }) } returns triggerB
+            every { calculator.calculate(match<Alarm> { it.id == 1L }, any()) } returns triggerA
+            every { calculator.calculate(match<Alarm> { it.id == 1L }) } returns triggerA
+
+            val setupScheduler = AlarmScheduler(
+                context = context,
+                repository = realRepo,
+                calculator = calculator,
+                preferencesManager = preferencesManager,
+                holidayRepository = holidayRepository,
+                alarmIncidentRepository = incidentRepository,
+                weatherRepository = weatherRepository,
+                routeAuthority = ProductionSchedulingRouteAuthority()
+            )
+            assertTrue(setupScheduler.schedule(alarmC, requestWidgetUpdate = false) is ScheduleOutcome.Armed)
+            assertTrue(setupScheduler.schedule(alarmB, requestWidgetUpdate = false) is ScheduleOutcome.Armed)
+            assertTrue(setupScheduler.schedule(alarmA, requestWidgetUpdate = false) is ScheduleOutcome.Armed)
+            assertEquals(1L, DirectBootAlarmCache.read(context)?.alarmId)
+
+            var snapshotWriteCommitAttempts = 0
+            val failingPrefs = object : android.content.SharedPreferences by dePrefs {
+                override fun edit(): android.content.SharedPreferences.Editor {
+                    val delegate = dePrefs.edit()
+                    return object : android.content.SharedPreferences.Editor by delegate {
+                        private var isSnapshotWrite = false
+
+                        override fun putLong(key: String?, value: Long): android.content.SharedPreferences.Editor {
+                            if (key == "alarm_id") isSnapshotWrite = true
+                            delegate.putLong(key, value)
+                            return this
+                        }
+
+                        override fun putInt(key: String?, value: Int): android.content.SharedPreferences.Editor {
+                            delegate.putInt(key, value)
+                            return this
+                        }
+
+                        override fun putString(key: String?, value: String?): android.content.SharedPreferences.Editor {
+                            delegate.putString(key, value)
+                            return this
+                        }
+
+                        override fun putBoolean(key: String?, value: Boolean): android.content.SharedPreferences.Editor {
+                            delegate.putBoolean(key, value)
+                            return this
+                        }
+
+                        override fun commit(): Boolean {
+                            return if (isSnapshotWrite) {
+                                snapshotWriteCommitAttempts++
+                                false
+                            } else {
+                                delegate.commit()
+                            }
+                        }
+                    }
+                }
+            }
+            val deWrapper = object : android.content.ContextWrapper(realDeContext) {
+                override fun isDeviceProtectedStorage(): Boolean = true
+                override fun createDeviceProtectedStorageContext(): Context = this
+                override fun getSharedPreferences(name: String?, mode: Int): android.content.SharedPreferences =
+                    if (name == "direct_boot_next_alarm") failingPrefs else super.getSharedPreferences(name, mode)
+            }
+            val failingDeContext = object : android.content.ContextWrapper(context) {
+                override fun isDeviceProtectedStorage(): Boolean = false
+                override fun createDeviceProtectedStorageContext(): Context = deWrapper
+            }
+
+            val cancelScheduler = AlarmScheduler(
+                context = failingDeContext,
+                repository = realRepo,
+                calculator = calculator,
+                preferencesManager = preferencesManager,
+                holidayRepository = holidayRepository,
+                alarmIncidentRepository = incidentRepository,
+                weatherRepository = weatherRepository,
+                routeAuthority = ProductionSchedulingRouteAuthority()
+            )
+
+            roomDb.alarmDao().update(alarmA.copy(isEnabled = false, nextTriggerTime = 0L))
+            assertTrue(cancelScheduler.cancelSuspending(1L))
+            assertEquals("Replenishment must stop after first PERSIST_FAILED instead of skipping to C", 1, snapshotWriteCommitAttempts)
+            org.junit.Assert.assertNull(
+                "DE snapshot must remain absent when SharedPreferences commit fails",
+                DirectBootAlarmCache.read(context)
+            )
+
+            // Verify direct saveIfSnapshotAbsent API also reports false & PERSIST_FAILED on commit failure
+            org.junit.Assert.assertFalse(
+                "saveIfSnapshotAbsent must return false when commit() returns false",
+                DirectBootAlarmCache.saveIfSnapshotAbsent(failingDeContext, alarmB, triggerB, now)
+            )
+            assertEquals(
+                DirectBootAlarmCache.DirectBootV1SaveStatus.PERSIST_FAILED,
+                DirectBootAlarmCache.saveIfSnapshotAbsentWithStatus(failingDeContext, alarmB, triggerB, now)
+            )
+        } finally {
+            DirectBootAlarmCache.clear(context)
+            dePrefs.edit().clear().commit()
+            roomDb.close()
+        }
+    }
+
+    @Test
+    fun `KNO-166 RED production-equivalent repo save and LEGACY_ONLY schedule must replenish B DE V1 snapshot after cancelling earlier alarm A`() = runTest {
+        val now = System.currentTimeMillis()
+        val triggerB = now + 1_200_000L
+        val triggerA = now + 600_000L // T1 < T2
+        org.robolectric.shadows.ShadowAlarmManager.setCanScheduleExactAlarms(true)
+
+        DirectBootAlarmCache.clear(context)
+        DirectBootAlarmCache.clearQueue(context)
+        val dePrefs = context.createDeviceProtectedStorageContext()
+            .getSharedPreferences("direct_boot_next_alarm", Context.MODE_PRIVATE)
+        dePrefs.edit().clear().commit()
+
+        val roomDb = androidx.room.Room.inMemoryDatabaseBuilder(
+            context,
+            com.sysadmindoc.alarmclock.data.local.AlarmDatabase::class.java
+        )
+            .addCallback(com.sysadmindoc.alarmclock.data.local.AlarmDatabase.DATABASE_CALLBACK)
+            .allowMainThreadQueries()
+            .build()
+
+        try {
+            val realRepo = AlarmRepository(
+                dao = roomDb.alarmDao(),
+                groupDao = roomDb.alarmGroupDao(),
+                database = roomDb
+            )
+            // Production-equivalent drafts (id = 0, nextTriggerTime = 0L, identical to AlarmEditViewModel)
+            val draftB = enabledAlarm(id = 0L).copy(hour = 8, minute = 0, label = "ProdSaveB")
+            val draftA = enabledAlarm(id = 0L).copy(hour = 7, minute = 0, label = "ProdSaveA")
+
+            val idB = realRepo.save(draftB)
+            val idA = realRepo.save(draftA)
+            assertTrue("repo.save(draftB) must assign positive id", idB > 0L)
+            assertTrue("repo.save(draftA) must assign positive id", idA > 0L)
+            assertTrue("Distinct ids must be assigned", idA != idB)
+
+            // Guarantee ScheduleAuthority rows exist so replenishment enters if (authority != null)
+            val initialAuthB = realRepo.getAuthorityByAlarmId(idB)
+            val initialAuthA = realRepo.getAuthorityByAlarmId(idA)
+            assertNotNull("repo.save must admit ScheduleAuthority row for B", initialAuthB)
+            assertNotNull("repo.save must admit ScheduleAuthority row for A", initialAuthA)
+            assertEquals("LIVE", initialAuthB!!.lifecycle)
+            assertEquals("SET", initialAuthB.desiredOperation)
+            assertEquals(0L, initialAuthB.desiredTriggerMillis)
+
+            val savedB = realRepo.getById(idB)!!
+            val savedA = realRepo.getById(idA)!!
+
+            every { calculator.calculate(match<Alarm> { it.id == idB }, any()) } returns triggerB
+            every { calculator.calculate(match<Alarm> { it.id == idB }) } returns triggerB
+            every { calculator.calculate(match<Alarm> { it.id == idA }, any()) } returns triggerA
+            every { calculator.calculate(match<Alarm> { it.id == idA }) } returns triggerA
+
+            val legacyScheduler = AlarmScheduler(
+                context = context,
+                repository = realRepo,
+                calculator = calculator,
+                preferencesManager = preferencesManager,
+                holidayRepository = holidayRepository,
+                alarmIncidentRepository = incidentRepository,
+                weatherRepository = weatherRepository,
+                routeAuthority = ProductionSchedulingRouteAuthority()
+            )
+
+            // 1. Register B via LEGACY_ONLY AlarmScheduler
+            val outcomeB = legacyScheduler.schedule(savedB, requestWidgetUpdate = false)
+            assertTrue("Expected B Armed, was $outcomeB", outcomeB is ScheduleOutcome.Armed)
+            assertEquals(idB, DirectBootAlarmCache.read(context)?.alarmId)
+            assertEquals(triggerB, DirectBootAlarmCache.read(context)?.triggerTime)
+
+            // 2. Register earlier A via LEGACY_ONLY AlarmScheduler
+            val outcomeA = legacyScheduler.schedule(savedA, requestWidgetUpdate = false)
+            assertTrue("Expected A Armed, was $outcomeA", outcomeA is ScheduleOutcome.Armed)
+            assertEquals(idA, DirectBootAlarmCache.read(context)?.alarmId)
+            assertEquals(triggerA, DirectBootAlarmCache.read(context)?.triggerTime)
+
+            // Confirm B authority row is still present and LEGACY_ONLY schedule left desiredTriggerMillis=0
+            val preCancelAuthB = realRepo.getAuthorityByAlarmId(idB)
+            assertNotNull("ScheduleAuthority row for B must exist before cancel", preCancelAuthB)
+            val preCancelRoomB = realRepo.getById(idB)!!
+            assertTrue(preCancelRoomB.isEnabled)
+            assertEquals(triggerB, preCancelRoomB.nextTriggerTime)
+
+            // 3. Cancel A via production-equivalent disable + LEGACY_ONLY cancelSuspending
+            realRepo.setEnabled(idA, enabled = false, nextTrigger = 0L)
+            val cancelledA = legacyScheduler.cancelSuspending(idA)
+            assertTrue("cancelSuspending(A) must succeed", cancelledA)
+
+            val lookupPi = { id: Long ->
+                android.app.PendingIntent.getBroadcast(
+                    context,
+                    id.toInt(),
+                    android.content.Intent(context, com.sysadmindoc.alarmclock.receiver.AlarmReceiver::class.java).apply {
+                        action = "com.sysadmindoc.alarmclock.ALARM_FIRE"
+                    },
+                    android.app.PendingIntent.FLAG_NO_CREATE or android.app.PendingIntent.FLAG_IMMUTABLE
+                )
+            }
+            org.junit.Assert.assertNull("A OS PendingIntent must be cancelled", lookupPi(idA))
+            assertNotNull("B OS PendingIntent must remain active", lookupPi(idB))
+
+            // 4. Expect B's DE V1 snapshot to be replenished
+            val postCancelSnapshot = DirectBootAlarmCache.read(context)
+            val expectedDefRevB = ScheduleAuthorityBootstrapAdapter.computeDefinitionRevision(preCancelRoomB)
+            assertNotNull(
+                "KNO-166 R2-D1 RED: DE V1 snapshot for remaining alarm B ($idB) was NOT replenished " +
+                    "when ScheduleAuthority existed under LEGACY_ONLY " +
+                    "(desiredTriggerMillis=${preCancelAuthB!!.desiredTriggerMillis} vs nextTriggerTime=${preCancelRoomB.nextTriggerTime}, " +
+                    "authorityDefRev=${preCancelAuthB.definitionRevision} vs expectedDefRev=$expectedDefRevB)",
+                postCancelSnapshot
+            )
+            assertEquals(idB, postCancelSnapshot!!.alarmId)
+            assertEquals(triggerB, postCancelSnapshot.triggerTime)
+        } finally {
+            DirectBootAlarmCache.clear(context)
+            dePrefs.edit().clear().commit()
+            roomDb.close()
+        }
+    }
+
+    @Test
+    fun `KNO-166 LEGACY_ONLY replenishment allows stale trigger, pre-ID defRev, RECONCILING, and ENFORCED or legacy-absent meta`() = runTest {
+        val now = System.currentTimeMillis()
+        val triggerB = now + 1_200_000L
+        val triggerA = now + 600_000L
+        org.robolectric.shadows.ShadowAlarmManager.setCanScheduleExactAlarms(true)
+
+        DirectBootAlarmCache.clear(context)
+        DirectBootAlarmCache.clearQueue(context)
+        val dePrefs = context.createDeviceProtectedStorageContext()
+            .getSharedPreferences("direct_boot_next_alarm", Context.MODE_PRIVATE)
+        dePrefs.edit().clear().commit()
+
+        val roomDb = androidx.room.Room.inMemoryDatabaseBuilder(
+            context,
+            com.sysadmindoc.alarmclock.data.local.AlarmDatabase::class.java
+        )
+            .addCallback(com.sysadmindoc.alarmclock.data.local.AlarmDatabase.DATABASE_CALLBACK)
+            .allowMainThreadQueries()
+            .build()
+
+        try {
+            val realRepo = AlarmRepository(
+                dao = roomDb.alarmDao(),
+                groupDao = roomDb.alarmGroupDao(),
+                database = roomDb
+            )
+            val idB = realRepo.save(enabledAlarm(id = 0L).copy(hour = 8, minute = 0, label = "CompatB"))
+            val idA = realRepo.save(enabledAlarm(id = 0L).copy(hour = 7, minute = 0, label = "CompatA"))
+            val alarmB = realRepo.getById(idB)!!
+            val alarmA = realRepo.getById(idA)!!
+
+            every { calculator.calculate(match<Alarm> { it.id == idB }, any()) } returns triggerB
+            every { calculator.calculate(match<Alarm> { it.id == idB }) } returns triggerB
+            every { calculator.calculate(match<Alarm> { it.id == idA }, any()) } returns triggerA
+            every { calculator.calculate(match<Alarm> { it.id == idA }) } returns triggerA
+
+            val legacyScheduler = AlarmScheduler(
+                context = context,
+                repository = realRepo,
+                calculator = calculator,
+                preferencesManager = preferencesManager,
+                holidayRepository = holidayRepository,
+                alarmIncidentRepository = incidentRepository,
+                weatherRepository = weatherRepository,
+                routeAuthority = ProductionSchedulingRouteAuthority()
+            )
+
+            data class CompatCase(
+                val label: String,
+                val setupAuthorityAndMeta: suspend () -> Unit
+            )
+
+            val cases = listOf(
+                CompatCase("stale non-zero desiredTriggerMillis + pre-ID defRev + INITIALIZED") {
+                    val epoch = 501L
+                    roomDb.scheduleAuthorityDao().insertMeta(
+                        com.sysadmindoc.alarmclock.data.local.entity.ScheduleAuthorityMeta(
+                            id = 1,
+                            restoreEpoch = epoch,
+                            bootstrapState = "INITIALIZED"
+                        )
+                    )
+                    val baseAuth = realRepo.getAuthorityByAlarmId(idB)!!
+                    roomDb.scheduleAuthorityDao().insertAuthority(
+                        baseAuth.copy(
+                            definitionRevision = 12345L,
+                            desiredTriggerMillis = triggerB - 300_000L,
+                            reconcileState = "SETTLED",
+                            restoreEpoch = epoch
+                        )
+                    )
+                },
+                CompatCase("legitimate toggle/edit RECONCILING via real AlarmRepository CAS + ENFORCED") {
+                    val epoch = 502L
+                    roomDb.scheduleAuthorityDao().insertMeta(
+                        com.sysadmindoc.alarmclock.data.local.entity.ScheduleAuthorityMeta(
+                            id = 1,
+                            restoreEpoch = epoch,
+                            bootstrapState = "ENFORCED"
+                        )
+                    )
+                    val baseAuth = realRepo.getAuthorityByAlarmId(idB)!!
+                    roomDb.scheduleAuthorityDao().insertAuthority(baseAuth.copy(restoreEpoch = epoch))
+                    // Production toggle leaves reconcileState = "RECONCILING" under LEGACY_ONLY
+                    realRepo.setEnabled(idB, enabled = false, nextTrigger = 0L)
+                    realRepo.setEnabled(idB, enabled = true, nextTrigger = triggerB)
+                    assertEquals("RECONCILING", realRepo.getAuthorityByAlarmId(idB)?.reconcileState)
+                },
+                CompatCase("clean legacy pre-V35 absence (meta=null and authority=null)") {
+                    roomDb.openHelper.writableDatabase.execSQL("DELETE FROM schedule_authority")
+                    roomDb.openHelper.writableDatabase.execSQL("DELETE FROM schedule_authority_meta")
+                }
+            )
+
+            for (case in cases) {
+                DirectBootAlarmCache.clear(context)
+                realRepo.setEnabled(idB, enabled = true, nextTrigger = triggerB)
+                realRepo.setEnabled(idA, enabled = true, nextTrigger = triggerA)
+                assertTrue(legacyScheduler.schedule(alarmB.copy(isEnabled = true, nextTriggerTime = triggerB), requestWidgetUpdate = false) is ScheduleOutcome.Armed)
+                assertTrue(legacyScheduler.schedule(alarmA.copy(isEnabled = true, nextTriggerTime = triggerA), requestWidgetUpdate = false) is ScheduleOutcome.Armed)
+                assertEquals(idA, DirectBootAlarmCache.read(context)?.alarmId)
+
+                case.setupAuthorityAndMeta()
+
+                roomDb.alarmDao().setEnabled(idA, enabled = false, nextTrigger = 0L)
+                assertTrue("cancelSuspending(A) must succeed for ${case.label}", legacyScheduler.cancelSuspending(idA))
+
+                val replenished = DirectBootAlarmCache.read(context)
+                assertNotNull("Expected DE V1 replenishment for case: ${case.label}", replenished)
+                assertEquals("Expected B alarmId for case: ${case.label}", idB, replenished!!.alarmId)
+                assertEquals("Expected B triggerTime for case: ${case.label}", triggerB, replenished.triggerTime)
+            }
+        } finally {
+            DirectBootAlarmCache.clear(context)
+            dePrefs.edit().clear().commit()
+            roomDb.close()
+        }
+    }
+
+    @Test
+    fun `KNO-166 NEG LEGACY_ONLY replenishment rejects invalid authority reconcileState, lifecycle, operation, epoch, and meta bootstrapState`() = runTest {
+        val now = System.currentTimeMillis()
+        val triggerB = now + 1_200_000L
+        val triggerA = now + 600_000L
+        org.robolectric.shadows.ShadowAlarmManager.setCanScheduleExactAlarms(true)
+
+        DirectBootAlarmCache.clear(context)
+        DirectBootAlarmCache.clearQueue(context)
+        val dePrefs = context.createDeviceProtectedStorageContext()
+            .getSharedPreferences("direct_boot_next_alarm", Context.MODE_PRIVATE)
+        dePrefs.edit().clear().commit()
+
+        val roomDb = androidx.room.Room.inMemoryDatabaseBuilder(
+            context,
+            com.sysadmindoc.alarmclock.data.local.AlarmDatabase::class.java
+        ).allowMainThreadQueries().build()
+
+        try {
+            val realRepo = AlarmRepository(
+                dao = roomDb.alarmDao(),
+                groupDao = roomDb.alarmGroupDao(),
+                database = roomDb
+            )
+            val alarmB = enabledAlarm(id = 2L).copy(hour = 8, minute = 0, generation = 1, revision = 1)
+            val alarmA = enabledAlarm(id = 1L).copy(hour = 7, minute = 0, generation = 1, revision = 1)
+            roomDb.alarmDao().insert(alarmB)
+            roomDb.alarmDao().insert(alarmA)
+
+            every { calculator.calculate(match<Alarm> { it.id == 2L }, any()) } returns triggerB
+            every { calculator.calculate(match<Alarm> { it.id == 2L }) } returns triggerB
+            every { calculator.calculate(match<Alarm> { it.id == 1L }, any()) } returns triggerA
+            every { calculator.calculate(match<Alarm> { it.id == 1L }) } returns triggerA
+
+            var failMetaRead = false
+            val guardedDaoProxy = mockk<com.sysadmindoc.alarmclock.data.local.ScheduleAuthorityDao>(relaxed = true)
+            coEvery { guardedDaoProxy.getMetaById(any()) } coAnswers {
+                if (failMetaRead) throw IllegalStateException("Simulated SQLite read failure for ScheduleAuthorityMeta")
+                roomDb.scheduleAuthorityDao().getMetaById(firstArg())
+            }
+            val dbProxy = mockk<com.sysadmindoc.alarmclock.data.local.AlarmDatabase>(relaxed = true)
+            every { dbProxy.alarmDao() } returns roomDb.alarmDao()
+            every { dbProxy.alarmGroupDao() } returns roomDb.alarmGroupDao()
+            every { dbProxy.scheduleAuthorityDao() } returns guardedDaoProxy
+
+            val wrappedRepo = mockk<AlarmRepository>(relaxed = true)
+            every { wrappedRepo.database } returns dbProxy
+            coEvery { wrappedRepo.getById(any()) } coAnswers { realRepo.getById(firstArg()) }
+            coEvery { wrappedRepo.getEnabledNormalAlarms() } coAnswers { realRepo.getEnabledNormalAlarms() }
+            coEvery { wrappedRepo.getAuthorityByAlarmId(any()) } coAnswers { realRepo.getAuthorityByAlarmId(firstArg()) }
+            coEvery { wrappedRepo.updateNextTrigger(any(), any()) } coAnswers {
+                realRepo.updateNextTrigger(firstArg(), secondArg())
+            }
+            coEvery { wrappedRepo.casUpdateNextTrigger(any(), any(), any()) } coAnswers {
+                realRepo.casUpdateNextTrigger(firstArg(), secondArg(), thirdArg())
+            }
+
+            val setupScheduler = AlarmScheduler(
+                context = context,
+                repository = realRepo,
+                calculator = calculator,
+                preferencesManager = preferencesManager,
+                holidayRepository = holidayRepository,
+                alarmIncidentRepository = incidentRepository,
+                weatherRepository = weatherRepository,
+                routeAuthority = ProductionSchedulingRouteAuthority()
+            )
+            val guardedScheduler = AlarmScheduler(
+                context = context,
+                repository = wrappedRepo,
+                calculator = calculator,
+                preferencesManager = preferencesManager,
+                holidayRepository = holidayRepository,
+                alarmIncidentRepository = incidentRepository,
+                weatherRepository = weatherRepository,
+                routeAuthority = ProductionSchedulingRouteAuthority()
+            )
+
+            val validMeta = com.sysadmindoc.alarmclock.data.local.entity.ScheduleAuthorityMeta(
+                id = 1,
+                restoreEpoch = 700L,
+                bootstrapState = "INITIALIZED"
+            )
+            val validAuthB = com.sysadmindoc.alarmclock.data.local.entity.ScheduleAuthority(
+                alarmId = 2L,
+                instanceToken = "auth_2_gen_1",
+                definitionRevision = 10L,
+                scheduleRevision = 1L,
+                lifecycle = "LIVE",
+                desiredOperation = "SET",
+                desiredTriggerMillis = 0L,
+                reconcileState = "SETTLED",
+                restoreEpoch = 700L,
+                actionKey = null
+            )
+
+            data class RejectCase(
+                val label: String,
+                val meta: com.sysadmindoc.alarmclock.data.local.entity.ScheduleAuthorityMeta?,
+                val authB: com.sysadmindoc.alarmclock.data.local.entity.ScheduleAuthority?,
+                val triggerMetaReadFailure: Boolean = false
+            )
+
+            val rejectCases = listOf(
+                RejectCase("DISABLED lifecycle", validMeta, validAuthB.copy(lifecycle = "DISABLED")),
+                RejectCase("CANCEL desiredOperation", validMeta, validAuthB.copy(desiredOperation = "CANCEL", desiredTriggerMillis = null)),
+                RejectCase("non-positive scheduleRevision", validMeta, validAuthB.copy(scheduleRevision = 0L)),
+                RejectCase("QUARANTINE reconcileState", validMeta, validAuthB.copy(reconcileState = "QUARANTINE")),
+                RejectCase("PENDING reconcileState", validMeta, validAuthB.copy(reconcileState = "PENDING")),
+                RejectCase("unknown reconcileState", validMeta, validAuthB.copy(reconcileState = "UNKNOWN_RECONCILE")),
+                RejectCase("restoreEpoch mismatch", validMeta, validAuthB.copy(restoreEpoch = 699L)),
+                RejectCase("invalid zero authority restoreEpoch", validMeta, validAuthB.copy(restoreEpoch = 0L)),
+                RejectCase("present meta with invalid zero restoreEpoch", validMeta.copy(restoreEpoch = 0L), validAuthB.copy(restoreEpoch = 0L)),
+                RejectCase("PREPARING bootstrapState", validMeta.copy(bootstrapState = "PREPARING"), validAuthB),
+                RejectCase("unknown bootstrapState", validMeta.copy(bootstrapState = "UNKNOWN_BOOTSTRAP"), validAuthB),
+                RejectCase("meta absent while authority present", null, validAuthB),
+                RejectCase("meta DB ReadFailed", validMeta, validAuthB, triggerMetaReadFailure = true)
+            )
+
+            for (case in rejectCases) {
+                failMetaRead = false
+                DirectBootAlarmCache.clear(context)
+                roomDb.openHelper.writableDatabase.execSQL("DELETE FROM schedule_authority")
+                roomDb.openHelper.writableDatabase.execSQL("DELETE FROM schedule_authority_meta")
+
+                roomDb.alarmDao().update(alarmB.copy(isEnabled = true, nextTriggerTime = triggerB))
+                roomDb.alarmDao().update(alarmA.copy(isEnabled = true, nextTriggerTime = triggerA))
+                assertTrue(setupScheduler.schedule(alarmB, requestWidgetUpdate = false) is ScheduleOutcome.Armed)
+                assertTrue(setupScheduler.schedule(alarmA, requestWidgetUpdate = false) is ScheduleOutcome.Armed)
+                assertEquals(1L, DirectBootAlarmCache.read(context)?.alarmId)
+
+                if (case.meta != null) {
+                    roomDb.scheduleAuthorityDao().insertMeta(case.meta)
+                }
+                if (case.authB != null) {
+                    roomDb.scheduleAuthorityDao().insertAuthority(case.authB)
+                }
+                failMetaRead = case.triggerMetaReadFailure
+
+                roomDb.alarmDao().update(alarmA.copy(isEnabled = false, nextTriggerTime = 0L))
+                assertTrue("cancelSuspending(A) must still return true for ${case.label}", guardedScheduler.cancelSuspending(1L))
+                org.junit.Assert.assertNull(
+                    "DE V1 replenishment MUST be rejected for case: ${case.label}",
+                    DirectBootAlarmCache.read(context)
+                )
+            }
+        } finally {
+            DirectBootAlarmCache.clear(context)
+            dePrefs.edit().clear().commit()
+            roomDb.close()
+        }
+    }
+
     private fun enabledAlarm(id: Long): Alarm = Alarm(
         id = id,
         hour = 7,

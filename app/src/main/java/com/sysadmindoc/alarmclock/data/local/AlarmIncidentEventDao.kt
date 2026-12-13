@@ -95,6 +95,17 @@ interface AlarmIncidentEventDao {
     )
     suspend fun findRecentDismissedScheduledTimes(alarmId: Long): List<Long>
 
+    @Query(
+        "SELECT * FROM alarm_incident_events " +
+            "WHERE alarmId = :alarmId AND scheduledAt = :scheduledAt " +
+            "AND status = 'SUCCEEDED' " +
+            "ORDER BY eventAt DESC, id DESC"
+    )
+    suspend fun findSucceededIncidentsByOccurrence(
+        alarmId: Long,
+        scheduledAt: Long
+    ): List<AlarmIncidentEvent>
+
     @Query("DELETE FROM alarm_incident_events")
     suspend fun deleteAll()
 }

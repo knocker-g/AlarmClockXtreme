@@ -84,6 +84,9 @@ class AlarmScheduler @Inject constructor(
     internal var testOnPreOsRegistrationBarrier: (suspend (alarmId: Long, triggerTime: Long) -> Unit)? = null
 
     @androidx.annotation.VisibleForTesting
+    internal var testBeforeResidualOsCancelBarrier: (suspend (alarmId: Long, triggerTime: Long) -> Unit)? = null
+
+    @androidx.annotation.VisibleForTesting
     internal var testOnImmediatePreOsBarrier: (suspend (alarmId: Long, triggerTime: Long) -> Unit)? = null
 
     sealed interface DirectBootProjectionHookOutcome {
@@ -293,6 +296,36 @@ class AlarmScheduler @Inject constructor(
                 false
             }
         }
+
+        private class ActiveLegacyV1OccurrenceLockContext(
+            private val heldMutexes: Set<Mutex> = emptySet()
+        ) : kotlin.coroutines.AbstractCoroutineContextElement(Key) {
+            companion object Key : kotlin.coroutines.CoroutineContext.Key<ActiveLegacyV1OccurrenceLockContext>
+
+            fun isHeld(mutex: Mutex): Boolean = mutex in heldMutexes
+            fun plus(mutex: Mutex): ActiveLegacyV1OccurrenceLockContext =
+                ActiveLegacyV1OccurrenceLockContext(heldMutexes + mutex)
+        }
+
+        private val legacyV1OccurrenceSlotLocks = ConcurrentHashMap<Long, Mutex>()
+
+        internal suspend fun <T> withLegacyV1OccurrenceLock(
+            alarmId: Long,
+            block: suspend () -> T
+        ): T {
+            if (alarmId <= 0L) return block()
+            val mutex = legacyV1OccurrenceSlotLocks.computeIfAbsent(alarmId) { Mutex() }
+            val activeLocks = kotlin.coroutines.coroutineContext[ActiveLegacyV1OccurrenceLockContext]
+            if (activeLocks != null && activeLocks.isHeld(mutex)) {
+                return block()
+            }
+            return mutex.withLock {
+                val updated = (activeLocks ?: ActiveLegacyV1OccurrenceLockContext()).plus(mutex)
+                kotlinx.coroutines.withContext(updated) {
+                    block()
+                }
+            }
+        }
     }
 
     /**
@@ -324,12 +357,16 @@ class AlarmScheduler @Inject constructor(
             ?: mainSlotMutexMap.computeIfAbsent(alarmId) { Mutex() }
         val activeLocks = coroutineContext[ScheduleAuthorityOwner.ActiveMainSlotLockContext]
         if (activeLocks != null && activeLocks.isHeld(slotMutex)) {
-            return block()
+            return withLegacyV1OccurrenceLock(alarmId) {
+                block()
+            }
         }
         return slotMutex.withLock {
             val updatedLocks = (activeLocks ?: ScheduleAuthorityOwner.ActiveMainSlotLockContext.empty()).plus(slotMutex)
             kotlinx.coroutines.withContext(updatedLocks) {
-                block()
+                withLegacyV1OccurrenceLock(alarmId) {
+                    block()
+                }
             }
         }
     }
@@ -1206,6 +1243,58 @@ class AlarmScheduler @Inject constructor(
         }
     }
 
+    private fun legacyV1OneShotCeSettlementReason(generation: Int, restoreEpoch: Long?): String =
+        "LEGACY_V1_ONE_SHOT_CE_SETTLED_GEN_${generation}_EPOCH_${restoreEpoch ?: 0L}"
+
+    private suspend fun recordLegacyV1OneShotCeSettlementWitness(
+        alarm: Alarm,
+        firedTriggerTime: Long,
+        restoreEpoch: Long?
+    ) {
+        alarmIncidentRepository.record(
+            alarmId = alarm.id,
+            fireId = AlarmIncidentEvent.fireIdFor(alarm.id, firedTriggerTime),
+            scheduledAt = firedTriggerTime,
+            type = AlarmIncidentEvent.TYPE_SCHEDULE,
+            status = AlarmIncidentEvent.STATUS_SUCCEEDED,
+            reasonCode = legacyV1OneShotCeSettlementReason(alarm.generation, restoreEpoch),
+            source = "AlarmScheduler"
+        )
+    }
+
+    private suspend fun hasLegacyV1OneShotCeSettlementWitness(
+        alarmId: Long,
+        firedTriggerTime: Long,
+        generation: Int,
+        restoreEpoch: Long?
+    ): Boolean {
+        val expectedReason = legacyV1OneShotCeSettlementReason(generation, restoreEpoch)
+        return try {
+            val incidentDao = repository.database.alarmIncidentEventDao()
+            incidentDao.findSucceededIncidentsByOccurrence(alarmId, firedTriggerTime).any { event ->
+                event.type == AlarmIncidentEvent.TYPE_SCHEDULE &&
+                    event.status == AlarmIncidentEvent.STATUS_SUCCEEDED &&
+                    event.reasonCode == expectedReason
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            try {
+                alarmIncidentRepository.getRecent(100).any { event ->
+                    event.alarmId == alarmId &&
+                        event.scheduledAt == firedTriggerTime &&
+                        event.type == AlarmIncidentEvent.TYPE_SCHEDULE &&
+                        event.status == AlarmIncidentEvent.STATUS_SUCCEEDED &&
+                        event.reasonCode == expectedReason
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                false
+            }
+        }
+    }
+
     private suspend fun rescheduleAllInBatchesAssumingRecoveryLock(
         forceRecalculate: Boolean = false,
         batchSize: Int = 25,
@@ -1227,12 +1316,144 @@ class AlarmScheduler @Inject constructor(
         }
         enabledAlarms.chunked(safeBatchSize).forEach { batch ->
             batch.forEach { alarm ->
-                if (DirectBootAlarmCache.consumeFiredOneShotMarker(context, alarm, now)) {
-                    repository.setEnabled(alarm.id, enabled = false, nextTrigger = 0)
-                    cancelScheduledEntriesAssumingRecoveryLock(alarm.id)
-                    val outcome = ScheduleOutcome.NoArm(alarm.id, "ONE_SHOT_CONSUMED")
-                    outcomesMap[alarm.id] = outcome
-                    noArm++
+                val settlementOutcome: ScheduleOutcome? = withMainSlotLock(alarm.id) {
+                    val freshAlarm = repository.getById(alarm.id)
+                        ?: return@withMainSlotLock ScheduleOutcome.NoArm(alarm.id, "MISSING_ALARM")
+                    if (!freshAlarm.isEnabled) {
+                        return@withMainSlotLock ScheduleOutcome.NoArm(alarm.id, "ALREADY_DISABLED")
+                    }
+                    when (val markerInspection = DirectBootAlarmCache.inspectFiredOneShotMarker(context, freshAlarm, now)) {
+                        is DirectBootAlarmCache.FiredOneShotMarkerInspection.NotMatched -> null
+                        is DirectBootAlarmCache.FiredOneShotMarkerInspection.ReadFailed -> {
+                            Log.w(
+                                "AlarmScheduler",
+                                "Fail-closed reading DE fired one-shot marker for alarm ${freshAlarm.id}; preserving state for retry",
+                                markerInspection.cause
+                            )
+                            ScheduleOutcome.RegistrationFailed(freshAlarm.id, markerInspection.cause)
+                        }
+                        is DirectBootAlarmCache.FiredOneShotMarkerInspection.Matched -> {
+                            val marker = markerInspection.match
+                            val eligibility = DirectBootAlarmCache.classifyFiredOutputStatus(marker.outputStatus)
+                            val deferredOutcome: ScheduleOutcome? = when (eligibility) {
+                                DirectBootAlarmCache.FiredMarkerSettlementEligibility.DELIVERED_CONSUMED -> null
+                                DirectBootAlarmCache.FiredMarkerSettlementEligibility.OUTPUT_START_FAILED -> {
+                                    val deliveryCount = alarmIncidentRepository.occurrenceDeliveryCount(
+                                        freshAlarm.id,
+                                        marker.firedTriggerTime
+                                    )
+                                    val repeatMissedEnabled = preferencesManager.getCurrentSettings().repeatMissedAlarms
+                                    val age = now - marker.firedTriggerTime
+                                    if (deliveryCount == 0 && repeatMissedEnabled && age <= FireWatchdogPolicy.MAX_AGE_MS) {
+                                        Log.i(
+                                            "AlarmScheduler",
+                                            "Deferring one-shot settlement for alarm ${freshAlarm.id} @ ${marker.firedTriggerTime}: BFU OUTPUT_START_FAILED rescue pending"
+                                        )
+                                        ScheduleOutcome.NoArm(freshAlarm.id, "ONE_SHOT_OUTPUT_FAILED_RESCUE_PENDING")
+                                    } else {
+                                        null
+                                    }
+                                }
+                                DirectBootAlarmCache.FiredMarkerSettlementEligibility.OUTPUT_STATUS_UNKNOWN -> {
+                                    val deliveryCount = alarmIncidentRepository.occurrenceDeliveryCount(
+                                        freshAlarm.id,
+                                        marker.firedTriggerTime
+                                    )
+                                    if (deliveryCount == 0) {
+                                        Log.i(
+                                            "AlarmScheduler",
+                                            "Deferring one-shot settlement for alarm ${freshAlarm.id} @ ${marker.firedTriggerTime}: BFU OUTPUT_STATUS_UNKNOWN retained (SAFE_DEFER_AND_RETAIN)"
+                                        )
+                                        ScheduleOutcome.NoArm(freshAlarm.id, "ONE_SHOT_OUTPUT_STATUS_UNKNOWN_DEFERRED")
+                                    } else {
+                                        null
+                                    }
+                                }
+                            }
+                            if (deferredOutcome != null) {
+                                return@withMainSlotLock deferredOutcome
+                            }
+                            val settledInCe = try {
+                                repository.setEnabled(freshAlarm.id, enabled = false, nextTrigger = 0)
+                                true
+                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                throw e
+                            } catch (t: Throwable) {
+                                Log.w(
+                                    "AlarmScheduler",
+                                    "CE setEnabled(false) failed during DE fired one-shot settlement for alarm ${freshAlarm.id}; preserving DE fired marker for retry",
+                                    t
+                                )
+                                false
+                            }
+                            if (!settledInCe) {
+                                return@withMainSlotLock ScheduleOutcome.RegistrationFailed(
+                                    freshAlarm.id,
+                                    IllegalStateException("CE setEnabled(false) failed while settling DE fired one-shot marker")
+                                )
+                            }
+                            val currentEpoch = currentRestoreEpochOrNull()
+                            recordLegacyV1OneShotCeSettlementWitness(
+                                alarm = freshAlarm,
+                                firedTriggerTime = marker.firedTriggerTime,
+                                restoreEpoch = currentEpoch
+                            )
+                            val osCancelled = cancelScheduledEntriesAssumingRecoveryLock(
+                                alarmId = freshAlarm.id,
+                                expectedGeneration = freshAlarm.generation.takeIf { it > 0 },
+                                expectedMaxNextTrigger = marker.firedTriggerTime,
+                                expectedRestoreEpoch = currentEpoch
+                            )
+                            if (!osCancelled) {
+                                Log.w(
+                                    "AlarmScheduler",
+                                    "OS cancel failed during DE fired one-shot settlement for alarm ${freshAlarm.id}; preserving DE fired marker for retry"
+                                )
+                                return@withMainSlotLock ScheduleOutcome.RegistrationFailed(
+                                    freshAlarm.id,
+                                    IllegalStateException("OS cancel failed while settling DE fired one-shot marker")
+                                )
+                            }
+                            when (val clearResult = DirectBootAlarmCache.clearFiredOneShotMarkerIfMatches(context, marker)) {
+                                DirectBootAlarmCache.FiredOneShotMarkerClearResult.Cleared,
+                                DirectBootAlarmCache.FiredOneShotMarkerClearResult.AlreadyAbsent ->
+                                    ScheduleOutcome.NoArm(freshAlarm.id, "ONE_SHOT_CONSUMED")
+                                is DirectBootAlarmCache.FiredOneShotMarkerClearResult.ConcurrentDrift -> {
+                                    Log.i(
+                                        "AlarmScheduler",
+                                        "Preserved drifted DE fired marker during one-shot settlement for alarm ${freshAlarm.id}: $clearResult"
+                                    )
+                                    ScheduleOutcome.NoArm(freshAlarm.id, "ONE_SHOT_CONCURRENT_DRIFT_PRESERVED")
+                                }
+                                is DirectBootAlarmCache.FiredOneShotMarkerClearResult.ReadFailed -> {
+                                    Log.w(
+                                        "AlarmScheduler",
+                                        "DE fired marker read failed during CAS clear for alarm ${freshAlarm.id}; preserving retryability",
+                                        clearResult.cause
+                                    )
+                                    ScheduleOutcome.RegistrationFailed(freshAlarm.id, clearResult.cause)
+                                }
+                                is DirectBootAlarmCache.FiredOneShotMarkerClearResult.PersistenceFailed -> {
+                                    Log.w(
+                                        "AlarmScheduler",
+                                        "DE fired marker commit failed during CAS clear for alarm ${freshAlarm.id}; preserving retryability: ${clearResult.reason}"
+                                    )
+                                    ScheduleOutcome.RegistrationFailed(
+                                        freshAlarm.id,
+                                        IllegalStateException(clearResult.reason)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                if (settlementOutcome != null) {
+                    outcomesMap[alarm.id] = settlementOutcome
+                    when (settlementOutcome) {
+                        is ScheduleOutcome.NoArm -> noArm++
+                        is ScheduleOutcome.RegistrationFailed -> failed++
+                        else -> {}
+                    }
                     return@forEach
                 }
                 val outcome = if (!forceRecalculate && alarm.nextTriggerTime > now) {
@@ -1411,6 +1632,189 @@ class AlarmScheduler @Inject constructor(
         } catch (e: Exception) {
             Log.w("AlarmScheduler", "Failed to reconcile unresolved cancellation intents during rescheduleAllInBatches", e)
             failed++
+        }
+
+        when (val residualInspection = DirectBootAlarmCache.inspectResidualFiredOneShotMarker(context, now)) {
+            DirectBootAlarmCache.ResidualFiredMarkerInspection.Absent -> Unit
+            is DirectBootAlarmCache.ResidualFiredMarkerInspection.ReadFailed -> {
+                Log.w(
+                    "AlarmScheduler",
+                    "Fail-closed reading residual DE fired marker during rescheduleAllInBatches",
+                    residualInspection.cause
+                )
+                failed++
+            }
+            is DirectBootAlarmCache.ResidualFiredMarkerInspection.Present -> {
+                val initialMatch = residualInspection.match
+                if (initialMatch.alarmId !in enabledIds) {
+                    withMainSlotLock(initialMatch.alarmId) {
+                        val reReadMatch = when (val reRead = DirectBootAlarmCache.inspectResidualFiredOneShotMarker(context, now)) {
+                            DirectBootAlarmCache.ResidualFiredMarkerInspection.Absent -> return@withMainSlotLock
+                            is DirectBootAlarmCache.ResidualFiredMarkerInspection.ReadFailed -> {
+                                Log.w(
+                                    "AlarmScheduler",
+                                    "Fail-closed re-reading residual DE fired marker for alarm ${initialMatch.alarmId}",
+                                    reRead.cause
+                                )
+                                failed++
+                                return@withMainSlotLock
+                            }
+                            is DirectBootAlarmCache.ResidualFiredMarkerInspection.Present -> reRead.match
+                        }
+                        if (reReadMatch.alarmId != initialMatch.alarmId ||
+                            reReadMatch.firedTriggerTime != initialMatch.firedTriggerTime ||
+                            reReadMatch.firedAt != initialMatch.firedAt
+                        ) {
+                            Log.i(
+                                "AlarmScheduler",
+                                "Withholding residual DE recovery due to concurrent marker drift: initial=$initialMatch observed=$reReadMatch"
+                            )
+                            return@withMainSlotLock
+                        }
+
+                        val residualEligibility = DirectBootAlarmCache.classifyFiredOutputStatus(reReadMatch.outputStatus)
+                        if (residualEligibility != DirectBootAlarmCache.FiredMarkerSettlementEligibility.DELIVERED_CONSUMED) {
+                            val deliveryCount = alarmIncidentRepository.occurrenceDeliveryCount(
+                                reReadMatch.alarmId,
+                                reReadMatch.firedTriggerTime
+                            )
+                            if (deliveryCount == 0) {
+                                val shouldDefer = when (residualEligibility) {
+                                    DirectBootAlarmCache.FiredMarkerSettlementEligibility.OUTPUT_STATUS_UNKNOWN -> true
+                                    DirectBootAlarmCache.FiredMarkerSettlementEligibility.OUTPUT_START_FAILED -> {
+                                        val repeatMissedEnabled = preferencesManager.getCurrentSettings().repeatMissedAlarms
+                                        val age = now - reReadMatch.firedTriggerTime
+                                        repeatMissedEnabled && age <= FireWatchdogPolicy.MAX_AGE_MS
+                                    }
+                                    DirectBootAlarmCache.FiredMarkerSettlementEligibility.DELIVERED_CONSUMED -> false
+                                }
+                                if (shouldDefer) {
+                                    Log.i(
+                                        "AlarmScheduler",
+                                        "Withholding residual OS cancel/clear for alarm ${reReadMatch.alarmId}: eligibility=$residualEligibility deliveryCount=0"
+                                    )
+                                    return@withMainSlotLock
+                                }
+                            }
+                        }
+
+                        val freshAlarm = repository.getById(reReadMatch.alarmId)
+                        if (freshAlarm == null) {
+                            Log.w(
+                                "AlarmScheduler",
+                                "Residual DE fired marker for deleted alarm ${reReadMatch.alarmId}; treating V1 identity as UNKNOWN and withholding OS cancel"
+                            )
+                            return@withMainSlotLock
+                        }
+                        if (freshAlarm.isEnabled ||
+                            freshAlarm.isRecurringSchedule ||
+                            freshAlarm.isQuickAlarm ||
+                            freshAlarm.nextTriggerTime != 0L
+                        ) {
+                            Log.i(
+                                "AlarmScheduler",
+                                "Withholding residual OS cancel for alarm ${freshAlarm.id}: state not settled disabled one-shot"
+                            )
+                            return@withMainSlotLock
+                        }
+
+                        val currentEpoch = currentRestoreEpochOrNull()
+                        val authority = try {
+                            repository.getAuthorityByAlarmId(freshAlarm.id)
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (_: Throwable) {
+                            null
+                        }
+                        if (authority != null && currentEpoch != null && authority.restoreEpoch != currentEpoch) {
+                            Log.w(
+                                "AlarmScheduler",
+                                "Residual DE fired marker for alarm ${freshAlarm.id} has restoreEpoch mismatch (${authority.restoreEpoch} != $currentEpoch); treating V1 identity as UNKNOWN"
+                            )
+                            return@withMainSlotLock
+                        }
+
+                        val hasCeWitness = hasLegacyV1OneShotCeSettlementWitness(
+                            alarmId = freshAlarm.id,
+                            firedTriggerTime = reReadMatch.firedTriggerTime,
+                            generation = freshAlarm.generation,
+                            restoreEpoch = currentEpoch
+                        )
+                        if (!hasCeWitness) {
+                            Log.w(
+                                "AlarmScheduler",
+                                "Residual DE fired marker for alarm ${freshAlarm.id} lacks matching CE one-shot settlement witness (gen=${freshAlarm.generation}, epoch=$currentEpoch); treating V1 identity as UNKNOWN and withholding OS cancel"
+                            )
+                            return@withMainSlotLock
+                        }
+
+                        testBeforeResidualOsCancelBarrier?.invoke(reReadMatch.alarmId, reReadMatch.firedTriggerTime)
+                        val preCancelMatch = when (val preCancel = DirectBootAlarmCache.inspectResidualFiredOneShotMarker(context, now)) {
+                            DirectBootAlarmCache.ResidualFiredMarkerInspection.Absent -> return@withMainSlotLock
+                            is DirectBootAlarmCache.ResidualFiredMarkerInspection.ReadFailed -> {
+                                Log.w(
+                                    "AlarmScheduler",
+                                    "Fail-closed re-reading residual DE fired marker right before OS cancel for alarm ${reReadMatch.alarmId}",
+                                    preCancel.cause
+                                )
+                                failed++
+                                return@withMainSlotLock
+                            }
+                            is DirectBootAlarmCache.ResidualFiredMarkerInspection.Present -> preCancel.match
+                        }
+                        if (preCancelMatch.alarmId != reReadMatch.alarmId ||
+                            preCancelMatch.firedTriggerTime != reReadMatch.firedTriggerTime ||
+                            preCancelMatch.firedAt != reReadMatch.firedAt
+                        ) {
+                            Log.i(
+                                "AlarmScheduler",
+                                "Withholding residual OS cancel due to pre-cancel concurrent marker drift: expected=$reReadMatch observed=$preCancelMatch"
+                            )
+                            return@withMainSlotLock
+                        }
+
+                        val osCancelled = cancelScheduledEntriesAssumingRecoveryLock(
+                            alarmId = preCancelMatch.alarmId,
+                            expectedGeneration = freshAlarm.generation.takeIf { it > 0 },
+                            expectedMaxNextTrigger = preCancelMatch.firedTriggerTime,
+                            expectedRestoreEpoch = currentEpoch
+                        )
+                        if (!osCancelled) {
+                            Log.w(
+                                "AlarmScheduler",
+                                "Residual OS cancel failed for settled one-shot alarm ${preCancelMatch.alarmId}; preserving DE fired marker for retry"
+                            )
+                            failed++
+                            return@withMainSlotLock
+                        }
+                        when (val clearResult = DirectBootAlarmCache.clearFiredOneShotMarkerIfMatches(context, preCancelMatch)) {
+                            DirectBootAlarmCache.FiredOneShotMarkerClearResult.Cleared,
+                            DirectBootAlarmCache.FiredOneShotMarkerClearResult.AlreadyAbsent -> Unit
+                            is DirectBootAlarmCache.FiredOneShotMarkerClearResult.ConcurrentDrift -> {
+                                Log.i(
+                                    "AlarmScheduler",
+                                    "Preserved drifted residual DE fired marker for alarm ${preCancelMatch.alarmId}: $clearResult"
+                                )
+                            }
+                            is DirectBootAlarmCache.FiredOneShotMarkerClearResult.ReadFailed -> {
+                                Log.w(
+                                    "AlarmScheduler",
+                                    "Residual DE fired marker read failed during CAS clear for alarm ${preCancelMatch.alarmId}",
+                                    clearResult.cause
+                                )
+                                failed++
+                            }
+                            is DirectBootAlarmCache.FiredOneShotMarkerClearResult.PersistenceFailed -> {
+                                Log.w(
+                                    "AlarmScheduler",
+                                    "Residual DE fired marker commit failed during CAS clear for alarm ${preCancelMatch.alarmId}: ${clearResult.reason}"
+                                )
+                                failed++
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         runCatching { reconcileOrphanPreparedOccurrences() }
@@ -2558,7 +2962,8 @@ class AlarmScheduler @Inject constructor(
         expectedMaxNextTrigger: Long? = null,
         expectedRestoreEpoch: Long? = null
     ): Boolean {
-        return withMainSlotLock(alarmId) {
+        var shouldReplenishDirectBootV1 = false
+        val cancelCompleted = withMainSlotLock(alarmId) {
             var isCancelAccepted = false
             var isStaleRejected = false
             var osCancelFailed = false
@@ -2653,7 +3058,9 @@ class AlarmScheduler @Inject constructor(
                 return@withMainSlotLock false
             }
 
-            DirectBootAlarmCache.removeIfMatches(context, alarmId)
+            val removeOutcome = DirectBootAlarmCache.removeIfMatchesWithOutcome(context, alarmId)
+            shouldReplenishDirectBootV1 = !routeAuthority.isOwnerRouteActive() &&
+                removeOutcome.status == DirectBootAlarmCache.DirectBootV1RemoveStatus.CLEARED
 
             val smartCancelOk = cancelSmartAlarmStart(alarmId)
             val hueCancelStatus = cancelHueSunrise(alarmId)
@@ -2674,6 +3081,186 @@ class AlarmScheduler @Inject constructor(
                 com.sysadmindoc.alarmclock.worker.WakeConfirmOccurrenceStore.cancelAllForAlarm(context, alarmId)
             }
             smartCancelOk && hueCancelStatus == HueCancelRequestStatus.REQUESTED_ASYNC_OPERATION_OBTAINED
+        }
+        if (shouldReplenishDirectBootV1 &&
+            coroutineContext[ScheduleAuthorityOwner.ActiveMainSlotLockContext] == null
+        ) {
+            replenishDirectBootV1SnapshotAfterLegacyCancel(cancelledAlarmId = alarmId)
+        }
+        return cancelCompleted
+    }
+
+    private sealed interface AuthorityReadResult<out T> {
+        data object Absent : AuthorityReadResult<Nothing>
+        data class Present<T>(val value: T) : AuthorityReadResult<T>
+        data class ReadFailed(val cause: Throwable) : AuthorityReadResult<Nothing>
+    }
+
+    private inline fun <T : Any> readAuthorityState(block: () -> T?): AuthorityReadResult<T> =
+        try {
+            val value = block()
+            if (value == null) AuthorityReadResult.Absent else AuthorityReadResult.Present(value)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            AuthorityReadResult.ReadFailed(t)
+        }
+
+    private suspend fun replenishDirectBootV1SnapshotAfterLegacyCancel(cancelledAlarmId: Long) {
+        if (routeAuthority.isOwnerRouteActive()) return
+        if (!canScheduleExactAlarms()) return
+
+        try {
+            val now = System.currentTimeMillis()
+            if (DirectBootAlarmCache.read(context) != null) return
+
+            val preliminaryCandidates = repository.getEnabledNormalAlarms()
+                .asSequence()
+                .filter { candidate ->
+                    candidate.id > 0L &&
+                        candidate.id != cancelledAlarmId &&
+                        candidate.isEnabled &&
+                        candidate.isNormalAlarm &&
+                        !candidate.isQuickAlarm &&
+                        candidate.generation >= 1 &&
+                        candidate.revision >= 1 &&
+                        candidate.nextTriggerTime > now
+                }
+                .sortedBy { it.nextTriggerTime }
+                .toList()
+
+            if (preliminaryCandidates.isEmpty()) return
+
+            for (candidate in preliminaryCandidates) {
+                if (DirectBootAlarmCache.read(context) != null) return
+
+                val stopSearch = withMainSlotLock(candidate.id) {
+                    val freshNow = System.currentTimeMillis()
+                    if (!canScheduleExactAlarms()) return@withMainSlotLock true
+                    if (DirectBootAlarmCache.read(context) != null) return@withMainSlotLock true
+
+                    val freshCandidate = repository.getById(candidate.id)?.sanitized()
+                        ?: return@withMainSlotLock false
+                    if (freshCandidate.id <= 0L ||
+                        freshCandidate.id == cancelledAlarmId ||
+                        !freshCandidate.isEnabled ||
+                        !freshCandidate.isNormalAlarm ||
+                        freshCandidate.isQuickAlarm ||
+                        freshCandidate.generation < 1 ||
+                        freshCandidate.revision < 1 ||
+                        freshCandidate.nextTriggerTime <= freshNow
+                    ) {
+                        return@withMainSlotLock false
+                    }
+
+                    if (DirectBootAlarmCache.hasFiredWitness(
+                            context,
+                            freshCandidate.id,
+                            freshCandidate.nextTriggerTime
+                        )
+                    ) {
+                        return@withMainSlotLock false
+                    }
+
+                    // OS reservation proof boundary (matches BootRescheduleWorker):
+                    // FLAG_NO_CREATE != null proves only that the Legacy V1 PendingIntent token
+                    // (AlarmReceiver, ALARM_FIRE, requestCode=alarmId.toInt(), data=null) exists and
+                    // was not cancelled; Android AlarmManager exposes no general queue query for
+                    // setExactAndAllowWhileIdle, and Intent.filterEquals ignores triggerTime/fireId extras.
+                    if (lookupPendingIntentForCancel(freshCandidate.id) == null) {
+                        return@withMainSlotLock false
+                    }
+
+                    val meta = when (
+                        val metaRead = readAuthorityState {
+                            repository.database.scheduleAuthorityDao().getMetaById(1)
+                        }
+                    ) {
+                        is AuthorityReadResult.ReadFailed -> {
+                            Log.w(
+                                "AlarmScheduler",
+                                "Aborting DirectBoot V1 replenishment after cancelling alarm $cancelledAlarmId: failed reading ScheduleAuthorityMeta",
+                                metaRead.cause
+                            )
+                            return@withMainSlotLock true
+                        }
+                        is AuthorityReadResult.Absent -> null
+                        is AuthorityReadResult.Present -> metaRead.value
+                    }
+                    if (meta != null) {
+                        val validBootstrapState = meta.bootstrapState == "INITIALIZED" ||
+                            meta.bootstrapState == "ENFORCED"
+                        if (meta.id != 1 || meta.restoreEpoch <= 0L || !validBootstrapState) {
+                            return@withMainSlotLock true
+                        }
+                    }
+
+                    // Fail-closed: distinguish clean LEGACY_ONLY absence from DB read failure.
+                    val authority = when (
+                        val authorityRead = readAuthorityState {
+                            repository.getAuthorityByAlarmId(freshCandidate.id)
+                        }
+                    ) {
+                        is AuthorityReadResult.ReadFailed -> {
+                            Log.w(
+                                "AlarmScheduler",
+                                "Aborting DirectBoot V1 replenishment for candidate ${freshCandidate.id}: failed reading ScheduleAuthority",
+                                authorityRead.cause
+                            )
+                            return@withMainSlotLock true
+                        }
+                        is AuthorityReadResult.Absent -> null
+                        is AuthorityReadResult.Present -> authorityRead.value
+                    }
+                    if (authority != null) {
+                        // LEGACY_ONLY route contract: ScheduleAuthority may legitimately carry
+                        // desiredTriggerMillis=0/stale, pre-ID definitionRevision, or
+                        // reconcileState="RECONCILING" from edits/toggles/restores without an Owner
+                        // reconciler. Enforce only LEGACY_ONLY safety fences; strict OWNER_EXCLUSIVE
+                        // invariants remain isolated in DirectBootNormalCandidatePlanner.
+                        val epochMatches = meta != null &&
+                            meta.restoreEpoch > 0L &&
+                            authority.restoreEpoch > 0L &&
+                            authority.restoreEpoch == meta.restoreEpoch
+                        val reconcileStateAllowed = authority.reconcileState == "SETTLED" ||
+                            authority.reconcileState == "RECONCILING"
+                        val authorityValid = authority.lifecycle == "LIVE" &&
+                            authority.desiredOperation == "SET" &&
+                            reconcileStateAllowed &&
+                            authority.scheduleRevision > 0L &&
+                            epochMatches
+                        if (!authorityValid) {
+                            return@withMainSlotLock false
+                        }
+                    }
+
+                    when (
+                        DirectBootAlarmCache.saveIfSnapshotAbsentWithStatus(
+                            context = context,
+                            alarm = freshCandidate,
+                            triggerTime = freshCandidate.nextTriggerTime,
+                            now = freshNow
+                        )
+                    ) {
+                        DirectBootAlarmCache.DirectBootV1SaveStatus.SAVED -> true
+                        DirectBootAlarmCache.DirectBootV1SaveStatus.ALREADY_PRESENT -> true
+                        DirectBootAlarmCache.DirectBootV1SaveStatus.PERSIST_FAILED -> {
+                            Log.w(
+                                "AlarmScheduler",
+                                "DirectBoot V1 replenishment persistence failed (commit returned false) for candidate ${freshCandidate.id}"
+                            )
+                            true
+                        }
+                        DirectBootAlarmCache.DirectBootV1SaveStatus.INVALID_INPUT -> false
+                    }
+                }
+
+                if (stopSearch) return
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            Log.w("AlarmScheduler", "Failed replenishing DirectBoot V1 snapshot after cancelling alarm $cancelledAlarmId", e)
         }
     }
 

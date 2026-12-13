@@ -1,5 +1,7 @@
 package com.sysadmindoc.alarmclock.worker
 
+import com.sysadmindoc.alarmclock.directboot.DirectBootAlarmCache
+
 /**
  * Pure decision function for the proactive fire watchdog.
  *
@@ -40,14 +42,20 @@ object FireWatchdogPolicy {
      *   occurrence (0 = the alarm never reached the user).
      * @param scheduledAtMs the occurrence's scheduled fire time.
      * @param nowMs injected wall clock.
+     * @param bfuFiredEvidenceStatus persisted DE fired marker + output status classification.
+     * @param bfuActiveOutputOwnsOccurrence whether [com.sysadmindoc.alarmclock.directboot.DirectBootAlarmService]
+     *   is currently actively outputting audio/vibration (or no-output foreground) for this occurrence.
      */
-    fun decide(
+    internal fun decide(
         repeatMissedEnabled: Boolean,
         alarmExists: Boolean,
         isEnabled: Boolean,
         deliveryCount: Int,
         scheduledAtMs: Long,
-        nowMs: Long
+        nowMs: Long,
+        bfuFiredEvidenceStatus: DirectBootAlarmCache.DirectBootV1FiredEvidenceStatus =
+            DirectBootAlarmCache.DirectBootV1FiredEvidenceStatus.AbsentOrOtherOccurrence,
+        bfuActiveOutputOwnsOccurrence: Boolean = false
     ): Decision {
         if (!repeatMissedEnabled) return Decision.SKIP_DISABLED_SETTING
         if (!alarmExists) return Decision.SKIP_NO_ALARM
@@ -56,15 +64,32 @@ object FireWatchdogPolicy {
         if (scheduledAtMs <= 0L) return Decision.SKIP_STALE
         val age = nowMs - scheduledAtMs
         if (age < MIN_AGE_MS || age > MAX_AGE_MS) return Decision.SKIP_STALE
-        return Decision.REFIRE
+        if (bfuActiveOutputOwnsOccurrence) return Decision.SKIP_BFU_OUTPUT_ACTIVE
+        return when (bfuFiredEvidenceStatus) {
+            is DirectBootAlarmCache.DirectBootV1FiredEvidenceStatus.DeliveredConsumed ->
+                Decision.SKIP_BFU_ALREADY_FIRED
+            is DirectBootAlarmCache.DirectBootV1FiredEvidenceStatus.OutputUnknown ->
+                Decision.SKIP_BFU_OUTPUT_UNKNOWN
+            is DirectBootAlarmCache.DirectBootV1FiredEvidenceStatus.ReadFailed ->
+                Decision.SKIP_BFU_EVIDENCE_READ_FAILED
+            is DirectBootAlarmCache.DirectBootV1FiredEvidenceStatus.OutputStartFailed ->
+                Decision.REFIRE_AFTER_BFU_OUTPUT_FAILED
+            DirectBootAlarmCache.DirectBootV1FiredEvidenceStatus.AbsentOrOtherOccurrence ->
+                Decision.REFIRE
+        }
     }
 
     enum class Decision(val shouldRefire: Boolean, val reasonCode: String) {
         REFIRE(true, "FIRE_WATCHDOG_REFIRE"),
+        REFIRE_AFTER_BFU_OUTPUT_FAILED(true, "FIRE_WATCHDOG_BFU_OUTPUT_FAILED_RESCUE"),
         SKIP_DISABLED_SETTING(false, "FIRE_WATCHDOG_SETTING_OFF"),
         SKIP_NO_ALARM(false, "FIRE_WATCHDOG_ALARM_ROW_MISSING"),
         SKIP_DISABLED(false, "FIRE_WATCHDOG_ALARM_DISABLED"),
         SKIP_ALREADY_FIRED(false, "FIRE_WATCHDOG_ALREADY_FIRED"),
+        SKIP_BFU_OUTPUT_ACTIVE(false, "FIRE_WATCHDOG_BFU_OUTPUT_ACTIVE"),
+        SKIP_BFU_ALREADY_FIRED(false, "FIRE_WATCHDOG_BFU_ALREADY_FIRED"),
+        SKIP_BFU_OUTPUT_UNKNOWN(false, "FIRE_WATCHDOG_BFU_OUTPUT_UNKNOWN"),
+        SKIP_BFU_EVIDENCE_READ_FAILED(false, "FIRE_WATCHDOG_BFU_EVIDENCE_READ_FAILED"),
         SKIP_STALE(false, "FIRE_WATCHDOG_OUTSIDE_WINDOW")
     }
 }
