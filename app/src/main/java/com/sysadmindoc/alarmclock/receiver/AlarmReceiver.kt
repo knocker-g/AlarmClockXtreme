@@ -35,19 +35,13 @@ class AlarmReceiver : BroadcastReceiver() {
         if (alarmId == -1L) return
         val scheduledAt = intent.getLongExtra(AlarmScheduler.EXTRA_SCHEDULED_AT, 0L)
 
-        // C7-I1 Legacy / DirectBoot Owner Safety Fence:
-        // Reject legacy broadcast if DirectBoot has already delivered this occurrence.
-        if (isOccurrenceDeliveredByDirectBoot(context, alarmId, scheduledAt)) {
-            Log.w("AlarmReceiver", "Legacy broadcast for alarm $alarmId @ $scheduledAt rejected: already delivered by DirectBoot")
-            return
-        }
+        val deContext = if (context.isDeviceProtectedStorage) context else context.createDeviceProtectedStorageContext()
 
-        // Synchronously commit durable legacy delivery claim to DE ledger BEFORE starting service
-        if (alarmId > 0L && scheduledAt > 0L) {
-            if (!claimLegacyDelivery(context, alarmId, scheduledAt)) {
-                Log.w("AlarmReceiver", "Legacy delivery claim rejected for alarm $alarmId @ $scheduledAt: already claimed by DirectBoot or concurrent receiver")
-                return
-            }
+        // C7-I1 Legacy / DirectBoot Owner Safety Fence:
+        // Reject legacy broadcast if DirectBoot has already delivered this occurrence (or DE stores are corrupt/unverifiable).
+        if (isOccurrenceDeliveredByDirectBoot(context, alarmId, scheduledAt)) {
+            Log.w("AlarmReceiver", "Legacy broadcast for alarm $alarmId @ $scheduledAt rejected: already delivered by DirectBoot or DE witness invalid")
+            return
         }
 
         val fireId = intent.getStringExtra(AlarmScheduler.EXTRA_ALARM_FIRE_ID)
@@ -61,7 +55,10 @@ class AlarmReceiver : BroadcastReceiver() {
 
         val gate = outputAuthorityGateSeam ?: com.sysadmindoc.alarmclock.directboot.outputauthority.SharedOutputAuthorityGate.getInstance(context)
         var claimNonce: String? = null
-        val occKey = if (gate.isEnabled) {
+        var occKey: com.sysadmindoc.alarmclock.directboot.OutputOccurrenceKey? = null
+        var unlockedClaimNonce: String? = null
+        var unlockedOccKey: com.sysadmindoc.alarmclock.directboot.OutputOccurrenceKey? = null
+        if (gate.isEnabled) {
             if (alarmId <= 0L || scheduledAt <= 0L) {
                 Log.w("AlarmReceiver", "Authority reservation rejected: invalid occurrence identity (alarmId=$alarmId, scheduledAt=$scheduledAt)")
                 return
@@ -84,9 +81,25 @@ class AlarmReceiver : BroadcastReceiver() {
                 return
             }
             claimNonce = res.activeNonce
-            key
-        } else {
-            null
+            occKey = key
+        } else if (alarmId > 0L && scheduledAt > 0L) {
+            val uNonce = gate.nextNonce("unlocked")
+            val effectiveBootCount = gate.resolveBootCount(context) ?: 0L
+            val res = com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.reserveUnlockedNormalClaim(
+                context = deContext,
+                alarmId = alarmId,
+                scheduledAt = scheduledAt,
+                source = com.sysadmindoc.alarmclock.directboot.LegacyClaimSource.ALARM_RECEIVER,
+                claimNonce = uNonce,
+                processSessionToken = gate.processSessionToken,
+                bootCount = effectiveBootCount
+            )
+            if (res !is com.sysadmindoc.alarmclock.directboot.UnlockedNormalReserveResult.Reserved) {
+                Log.w("AlarmReceiver", "Unlocked normal claim rejected for alarm $alarmId @ $scheduledAt: $res")
+                return
+            }
+            unlockedClaimNonce = res.claimNonce
+            unlockedOccKey = res.key
         }
 
         val incidents = mutableListOf(
@@ -111,6 +124,9 @@ class AlarmReceiver : BroadcastReceiver() {
         ).apply {
             if (claimNonce != null) {
                 putExtra(AlarmService.EXTRA_CLAIM_NONCE, claimNonce)
+            }
+            if (unlockedClaimNonce != null) {
+                putExtra(AlarmService.EXTRA_UNLOCKED_CLAIM_NONCE, unlockedClaimNonce)
             }
         }
         val deliveryWakeLock = AlarmDeliveryWakeLock.acquire(context)
@@ -165,9 +181,19 @@ class AlarmReceiver : BroadcastReceiver() {
                         if (occKey != null && claimNonce != null) {
                             abortHandled = true
                             val aborted = gate.abortClaim(context, occKey, claimNonce, com.sysadmindoc.alarmclock.directboot.LegacyTerminalOutcome.REJECTED_NO_OUTPUT)
-                            if (!aborted) {
+                            if (aborted) {
+                                com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.retireCompletedLegacyClaim(deContext, occKey)
+                            } else {
                                 Log.e("AlarmReceiver", "abortClaim failed while dependencies unavailable for alarm $alarmId")
                             }
+                        } else if (unlockedOccKey != null && unlockedClaimNonce != null) {
+                            abortHandled = true
+                            com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.abortAndRetireUnlockedClaim(
+                                deContext,
+                                unlockedOccKey,
+                                unlockedClaimNonce,
+                                com.sysadmindoc.alarmclock.directboot.LegacyTerminalOutcome.REJECTED_NO_OUTPUT
+                            )
                         }
                         return@launch
                     }
@@ -211,7 +237,9 @@ class AlarmReceiver : BroadcastReceiver() {
                                 claimNonce,
                                 com.sysadmindoc.alarmclock.directboot.LegacyTerminalOutcome.REJECTED_NO_OUTPUT
                             )
-                            if (!aborted) {
+                            if (aborted) {
+                                com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.retireCompletedLegacyClaim(deContext, occKey)
+                            } else {
                                 Log.e("AlarmReceiver", "abortClaim failed after stale fire rejection for alarm $alarmId")
                                 incidents += ReceiverAlarmIncident(
                                     alarmId = alarmId,
@@ -223,6 +251,14 @@ class AlarmReceiver : BroadcastReceiver() {
                                     source = "AlarmReceiver"
                                 )
                             }
+                        } else if (unlockedOccKey != null && unlockedClaimNonce != null) {
+                            abortHandled = true
+                            com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.abortAndRetireUnlockedClaim(
+                                deContext,
+                                unlockedOccKey,
+                                unlockedClaimNonce,
+                                com.sysadmindoc.alarmclock.directboot.LegacyTerminalOutcome.REJECTED_NO_OUTPUT
+                            )
                         }
                         incidents += ReceiverAlarmIncident(
                             alarmId = alarmId,
@@ -308,6 +344,18 @@ class AlarmReceiver : BroadcastReceiver() {
 
                             if (fallbackPosted) {
                                 abortHandled = true
+                                if (unlockedOccKey != null && unlockedClaimNonce != null) {
+                                    com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.transitionUnlockedClaim(
+                                        context = deContext,
+                                        key = unlockedOccKey,
+                                        expectedFrom = com.sysadmindoc.alarmclock.directboot.LegacyClaimState.START_REQUESTED,
+                                        toState = com.sysadmindoc.alarmclock.directboot.LegacyClaimState.OUTPUT_OBSERVED,
+                                        expectedNonce = unlockedClaimNonce,
+                                        newNonce = unlockedClaimNonce,
+                                        processSessionToken = gate.processSessionToken,
+                                        bootCount = gate.resolveBootCount(context) ?: 0L
+                                    )
+                                }
                                 val ackSuccess = if (issueToken.isNotBlank()) {
                                     issuedDao.acknowledgeFallbackPosted(issueToken, leaseToken, System.currentTimeMillis()) == 1
                                 } else {
@@ -339,7 +387,19 @@ class AlarmReceiver : BroadcastReceiver() {
                             } else {
                                 val abortSucceeded = if (occKey != null && claimNonce != null) {
                                     abortHandled = true
-                                    gate.abortClaim(context, occKey, claimNonce, com.sysadmindoc.alarmclock.directboot.LegacyTerminalOutcome.REJECTED_NO_OUTPUT)
+                                    val aborted = gate.abortClaim(context, occKey, claimNonce, com.sysadmindoc.alarmclock.directboot.LegacyTerminalOutcome.REJECTED_NO_OUTPUT)
+                                    if (aborted) {
+                                        com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.retireCompletedLegacyClaim(deContext, occKey)
+                                    }
+                                    aborted
+                                } else if (unlockedOccKey != null && unlockedClaimNonce != null) {
+                                    abortHandled = true
+                                    com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.abortAndRetireUnlockedClaim(
+                                        deContext,
+                                        unlockedOccKey,
+                                        unlockedClaimNonce,
+                                        com.sysadmindoc.alarmclock.directboot.LegacyTerminalOutcome.REJECTED_NO_OUTPUT
+                                    )
                                 } else {
                                     abortHandled = true
                                     true
@@ -377,7 +437,9 @@ class AlarmReceiver : BroadcastReceiver() {
                             if (occKey != null && claimNonce != null) {
                                 abortHandled = true
                                 val aborted = gate.abortClaim(context, occKey, claimNonce, com.sysadmindoc.alarmclock.directboot.LegacyTerminalOutcome.REJECTED_NO_OUTPUT)
-                                if (!aborted) {
+                                if (aborted) {
+                                    com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.retireCompletedLegacyClaim(deContext, occKey)
+                                } else {
                                     Log.e("AlarmReceiver", "abortClaim failed after lease rejection for alarm $alarmId; preserving fail-closed state")
                                     incidents += ReceiverAlarmIncident(
                                         alarmId = alarmId,
@@ -389,6 +451,14 @@ class AlarmReceiver : BroadcastReceiver() {
                                         source = "AlarmReceiver"
                                     )
                                 }
+                            } else if (unlockedOccKey != null && unlockedClaimNonce != null) {
+                                abortHandled = true
+                                com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.abortAndRetireUnlockedClaim(
+                                    deContext,
+                                    unlockedOccKey,
+                                    unlockedClaimNonce,
+                                    com.sysadmindoc.alarmclock.directboot.LegacyTerminalOutcome.REJECTED_NO_OUTPUT
+                                )
                             }
                         }
                     } else {
@@ -396,7 +466,9 @@ class AlarmReceiver : BroadcastReceiver() {
                         if (occKey != null && claimNonce != null) {
                             abortHandled = true
                             val aborted = gate.abortClaim(context, occKey, claimNonce, com.sysadmindoc.alarmclock.directboot.LegacyTerminalOutcome.REJECTED_NO_OUTPUT)
-                            if (!aborted) {
+                            if (aborted) {
+                                com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.retireCompletedLegacyClaim(deContext, occKey)
+                            } else {
                                 Log.e("AlarmReceiver", "abortClaim failed after occurrence admission rejection for alarm $alarmId; preserving fail-closed state")
                                 incidents += ReceiverAlarmIncident(
                                     alarmId = alarmId,
@@ -408,6 +480,14 @@ class AlarmReceiver : BroadcastReceiver() {
                                     source = "AlarmReceiver"
                                 )
                             }
+                        } else if (unlockedOccKey != null && unlockedClaimNonce != null) {
+                            abortHandled = true
+                            com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.abortAndRetireUnlockedClaim(
+                                deContext,
+                                unlockedOccKey,
+                                unlockedClaimNonce,
+                                com.sysadmindoc.alarmclock.directboot.LegacyTerminalOutcome.REJECTED_NO_OUTPUT
+                            )
                         }
                     }
                     }
@@ -431,7 +511,9 @@ class AlarmReceiver : BroadcastReceiver() {
                     Log.e("AlarmReceiver", "Asynchronous fallback recovery failed for alarm $alarmId", fallbackError)
                     if (!abortHandled && occKey != null && claimNonce != null) {
                         val aborted = gate.abortClaim(context, occKey, claimNonce, com.sysadmindoc.alarmclock.directboot.LegacyTerminalOutcome.REJECTED_NO_OUTPUT)
-                        if (!aborted) {
+                        if (aborted) {
+                            com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.retireCompletedLegacyClaim(deContext, occKey)
+                        } else {
                             Log.e("AlarmReceiver", "abortClaim failed in fallback error handler for alarm $alarmId; preserving fail-closed state")
                             incidents += ReceiverAlarmIncident(
                                 alarmId = alarmId,
@@ -443,6 +525,13 @@ class AlarmReceiver : BroadcastReceiver() {
                                 source = "AlarmReceiver"
                             )
                         }
+                    } else if (!abortHandled && unlockedOccKey != null && unlockedClaimNonce != null) {
+                        com.sysadmindoc.alarmclock.directboot.DirectBootLegacyClaimStore.abortAndRetireUnlockedClaim(
+                            deContext,
+                            unlockedOccKey,
+                            unlockedClaimNonce,
+                            com.sysadmindoc.alarmclock.directboot.LegacyTerminalOutcome.REJECTED_NO_OUTPUT
+                        )
                     }
                     resolvedIncidentRepo?.let { repo ->
                         runCatching {
@@ -496,21 +585,42 @@ class AlarmReceiver : BroadcastReceiver() {
         }
 
         @org.jetbrains.annotations.VisibleForTesting
-        internal fun isOccurrenceDeliveredByDirectBoot(context: Context, alarmId: Long, scheduledAt: Long): Boolean {
+        @JvmOverloads
+        internal fun isOccurrenceDeliveredByDirectBoot(
+            context: Context,
+            alarmId: Long,
+            scheduledAt: Long,
+            kind: String = com.sysadmindoc.alarmclock.directboot.DirectBootDeliveryRecord.KIND_NORMAL
+        ): Boolean {
             val deContext = if (context.isDeviceProtectedStorage) context else context.createDeviceProtectedStorageContext()
             val ceContext = context.applicationContext
             return try {
                 val ledgerState = com.sysadmindoc.alarmclock.directboot.DirectBootDeliveryLedger.readUnacknowledgedRecords(deContext)
-                val inLedger = if (ledgerState is com.sysadmindoc.alarmclock.directboot.LedgerStorageState.ValidWithRecords) {
-                    ledgerState.records.any { it.alarmId == alarmId && (scheduledAt <= 0L || it.triggerTime == scheduledAt) }
-                } else false
+                val inLedger = when (ledgerState) {
+                    is com.sysadmindoc.alarmclock.directboot.LedgerStorageState.Corrupt,
+                    is com.sysadmindoc.alarmclock.directboot.LedgerStorageState.UnsupportedSchema -> true
+                    is com.sysadmindoc.alarmclock.directboot.LedgerStorageState.ValidWithRecords ->
+                        ledgerState.records.any {
+                            it.kind == kind &&
+                                it.alarmId == alarmId &&
+                                (scheduledAt <= 0L || it.triggerTime == scheduledAt)
+                        }
+                    is com.sysadmindoc.alarmclock.directboot.LedgerStorageState.Absent,
+                    is com.sysadmindoc.alarmclock.directboot.LedgerStorageState.ValidEmpty -> false
+                }
 
                 if (inLedger) return true
 
                 val ceState = com.sysadmindoc.alarmclock.directboot.DirectBootCeTakeoverStore.inspectStorageState(ceContext)
                 if (ceState is com.sysadmindoc.alarmclock.directboot.CeTakeoverStorageState.ValidWithRecords) {
-                    ceState.records.any { it.alarmId == alarmId && (scheduledAt <= 0L || it.triggerTime == scheduledAt) }
+                    ceState.records.any {
+                        it.kind == kind &&
+                            it.alarmId == alarmId &&
+                            (scheduledAt <= 0L || it.triggerTime == scheduledAt)
+                    }
                 } else false
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (_: Exception) {
                 false
             }

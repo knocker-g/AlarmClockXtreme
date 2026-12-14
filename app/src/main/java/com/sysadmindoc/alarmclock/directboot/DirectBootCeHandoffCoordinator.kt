@@ -142,7 +142,61 @@ object DirectBootCeHandoffCoordinator {
                 )
             is CeHandoffResult.Rejected.DeStorageUncertain ->
                 CeQualifiedAckResult.Rejected.DeStorageUncertain(failed.storeDomain, failed.reason)
+            is CeHandoffResult.Rejected.OwnerActive ->
+                CeQualifiedAckResult.Rejected.OwnerActive(failed.state, failed.ownerSeq, failed.details)
             else -> CeQualifiedAckResult.Rejected.InvalidRecordOrIdentity("Unexpected DE failure: $failed")
+        }
+    }
+
+    private fun checkOwnerGateForHandoffLocked(
+        deContext: Context,
+        alarmId: Long,
+        triggerTime: Long
+    ): CeHandoffResult.Rejected? {
+        return when (
+            val gate = DirectBootDurableOwnerStore.checkOccurrenceRetirementAllowed(
+                deContext,
+                alarmId,
+                triggerTime
+            )
+        ) {
+            is DirectBootDurableOwnerStore.OwnerRetirementGate.Allowed -> null
+            is DirectBootDurableOwnerStore.OwnerRetirementGate.BlockedByActiveOwner ->
+                CeHandoffResult.Rejected.OwnerActive(gate.state, gate.ownerSeq, gate.reason)
+            is DirectBootDurableOwnerStore.OwnerRetirementGate.FailClosedCorrupt ->
+                CeHandoffResult.Rejected.DeStorageCorrupt("DirectBootDurableOwnerStore", gate.reason)
+            is DirectBootDurableOwnerStore.OwnerRetirementGate.FailClosedUnsupportedSchema ->
+                CeHandoffResult.Rejected.DeUnsupportedSchema(
+                    "DirectBootDurableOwnerStore",
+                    gate.foundVersion,
+                    gate.expectedVersion
+                )
+        }
+    }
+
+    private fun checkOwnerGateForAckLocked(
+        deContext: Context,
+        alarmId: Long,
+        triggerTime: Long
+    ): CeQualifiedAckResult.Rejected? {
+        return when (
+            val gate = DirectBootDurableOwnerStore.checkOccurrenceRetirementAllowed(
+                deContext,
+                alarmId,
+                triggerTime
+            )
+        ) {
+            is DirectBootDurableOwnerStore.OwnerRetirementGate.Allowed -> null
+            is DirectBootDurableOwnerStore.OwnerRetirementGate.BlockedByActiveOwner ->
+                CeQualifiedAckResult.Rejected.OwnerActive(gate.state, gate.ownerSeq, gate.reason)
+            is DirectBootDurableOwnerStore.OwnerRetirementGate.FailClosedCorrupt ->
+                CeQualifiedAckResult.Rejected.DeStorageCorrupt("DirectBootDurableOwnerStore", gate.reason)
+            is DirectBootDurableOwnerStore.OwnerRetirementGate.FailClosedUnsupportedSchema ->
+                CeQualifiedAckResult.Rejected.DeUnsupportedSchema(
+                    "DirectBootDurableOwnerStore",
+                    gate.foundVersion,
+                    gate.expectedVersion
+                )
         }
     }
 
@@ -212,6 +266,12 @@ object DirectBootCeHandoffCoordinator {
         }
 
         synchronized(DirectBootStorageLock.lock) {
+            checkOwnerGateForHandoffLocked(
+                deContext = deContext,
+                alarmId = candidateRecord.alarmId,
+                triggerTime = candidateRecord.triggerTime
+            )?.let { return it }
+
             val snapshot = when (val s = inspectBothDeStores(deContext)) {
                 is DeStoresSnapshot.Failed -> return s.result
                 is DeStoresSnapshot.Valid -> s
@@ -341,6 +401,12 @@ object DirectBootCeHandoffCoordinator {
         }
 
         synchronized(DirectBootStorageLock.lock) {
+            checkOwnerGateForHandoffLocked(
+                deContext = deContext,
+                alarmId = candidateRecord.alarmId,
+                triggerTime = candidateRecord.triggerTime
+            )?.let { return it }
+
             val snapshot = when (val s = inspectBothDeStores(deContext)) {
                 is DeStoresSnapshot.Failed -> return s.result
                 is DeStoresSnapshot.Valid -> s
@@ -1027,6 +1093,11 @@ object DirectBootCeHandoffCoordinator {
             synchronized(DirectBootCeTakeoverStore.ceStorageLock) {
                 // Check 1 & Check 2 live inside lock
                 checkCePrerequisitesForAck(ceContext, unlockGate)?.let { return it }
+                checkOwnerGateForAckLocked(
+                    deContext = deContext,
+                    alarmId = candidateRecord.alarmId,
+                    triggerTime = candidateRecord.triggerTime
+                )?.let { return it }
 
                 // Check 10: Both DE stores healthy + epoch-scoped opposite DE store mutual exclusion
                 val snapshot = when (val s = inspectBothDeStores(deContext)) {
@@ -1393,6 +1464,11 @@ object DirectBootCeHandoffCoordinator {
             synchronized(DirectBootCeTakeoverStore.ceStorageLock) {
                 // Check 1 & Check 2 live inside lock
                 checkCePrerequisitesForAck(ceContext, unlockGate)?.let { return it }
+                checkOwnerGateForAckLocked(
+                    deContext = deContext,
+                    alarmId = candidateRecord.alarmId,
+                    triggerTime = candidateRecord.triggerTime
+                )?.let { return it }
 
                 // Check 10: Both DE stores healthy + epoch-scoped opposite DE store mutual exclusion
                 val snapshot = when (val s = inspectBothDeStores(deContext)) {
@@ -1832,6 +1908,11 @@ sealed class CeHandoffResult {
             val currentCount: Int,
             val provisionalMaxCapacity: Int = DirectBootCeTakeoverStore.PROVISIONAL_MAX_CAPACITY
         ) : Rejected()
+        data class OwnerActive(
+            val state: OwnerState,
+            val ownerSeq: Long,
+            val details: String
+        ) : Rejected()
         data class PreCommitFailure(val details: String, val cause: Throwable) : Rejected()
     }
 
@@ -1931,6 +2012,11 @@ sealed class CeQualifiedAckResult {
         data class CeCapacityBlocked(
             val currentCount: Int,
             val provisionalMaxCapacity: Int = DirectBootCeTakeoverStore.PROVISIONAL_MAX_CAPACITY
+        ) : Rejected()
+        data class OwnerActive(
+            val state: OwnerState,
+            val ownerSeq: Long,
+            val details: String
         ) : Rejected()
         data class PreCeCommitFailure(val details: String, val cause: Throwable) : Rejected()
         data class PreAckCommitFailure(val details: String, val cause: Throwable) : Rejected()

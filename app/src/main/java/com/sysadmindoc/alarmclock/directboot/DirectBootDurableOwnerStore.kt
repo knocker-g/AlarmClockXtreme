@@ -682,6 +682,79 @@ object DirectBootDurableOwnerStore {
         )
     }
 
+    /**
+     * Unified Owner Retirement Gate result (KNO-166 G3 / C1).
+     * Shared across DE->CE handoff, Consumer pre-check, DE ACK, Witness ACK, and Legacy Orphan Repair.
+     */
+    sealed class OwnerRetirementGate {
+        data class Allowed(val ownerSeq: Long?) : OwnerRetirementGate()
+        data class BlockedByActiveOwner(
+            val state: OwnerState,
+            val ownerSeq: Long,
+            val reason: String
+        ) : OwnerRetirementGate()
+        data class FailClosedCorrupt(val reason: String) : OwnerRetirementGate()
+        data class FailClosedUnsupportedSchema(
+            val foundVersion: Int,
+            val expectedVersion: Int
+        ) : OwnerRetirementGate()
+    }
+
+    /**
+     * Conservative fail-closed predicate determining whether [owner] protects [(alarmId, triggerTime)]
+     * from handoff, consumption, or retirement.
+     */
+    fun isOccurrenceProtectedByOwner(
+        owner: DirectBootDurableOwner,
+        alarmId: Long,
+        triggerTime: Long
+    ): Boolean {
+        return when (owner.state) {
+            OwnerState.IDLE -> false
+            OwnerState.HANDOVER_PENDING -> {
+                val claim = owner.handoverClaim ?: return true
+                claim.alarmId == alarmId && claim.triggerTime == triggerTime
+            }
+            OwnerState.V2_ACTIVE -> {
+                val active = owner.activeSession ?: return true
+                active.alarmId == alarmId && active.triggerTime == triggerTime
+            }
+        }
+    }
+
+    /**
+     * Reads live [DirectBootDurableOwnerStore] state under [DirectBootStorageLock.lock] (re-entrant when
+     * already held by caller) and returns a unified fail-closed [OwnerRetirementGate] decision.
+     */
+    fun checkOccurrenceRetirementAllowed(
+        context: Context,
+        alarmId: Long,
+        triggerTime: Long
+    ): OwnerRetirementGate {
+        synchronized(DirectBootStorageLock.lock) {
+            return when (val result = read(context)) {
+                is OwnerReadResult.Absent -> OwnerRetirementGate.Allowed(ownerSeq = null)
+                is OwnerReadResult.Corrupt -> OwnerRetirementGate.FailClosedCorrupt(result.reason)
+                is OwnerReadResult.UnsupportedSchema -> OwnerRetirementGate.FailClosedUnsupportedSchema(
+                    foundVersion = result.foundVersion,
+                    expectedVersion = result.expectedVersion
+                )
+                is OwnerReadResult.Success -> {
+                    val owner = result.owner
+                    if (isOccurrenceProtectedByOwner(owner, alarmId, triggerTime)) {
+                        OwnerRetirementGate.BlockedByActiveOwner(
+                            state = owner.state,
+                            ownerSeq = owner.ownerSeq,
+                            reason = "Occurrence (alarmId=$alarmId, triggerTime=$triggerTime) is protected by ${owner.state} (ownerSeq=${owner.ownerSeq})"
+                        )
+                    } else {
+                        OwnerRetirementGate.Allowed(ownerSeq = owner.ownerSeq)
+                    }
+                }
+            }
+        }
+    }
+
     private fun dePrefs(context: Context): SharedPreferences {
         val deCtx = if (context.isDeviceProtectedStorage) {
             context

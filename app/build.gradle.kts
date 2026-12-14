@@ -222,6 +222,11 @@ val verifyLocalizedPrimaryScreens by tasks.registering {
             "key-press-scale", "barcodeScan", "scanLine", "dotWidth\$index",
             "alarm-edit-page-transition", "delete_bg", "driftPhaseX", "driftPhaseY", "settings-pane-transition"
         )
+        val nonUiBranchLiteralsByFileSuffix = mapOf(
+            "directboot/DirectBootDeliveryRecord.kt" to setOf(
+                "delivery_QUICK_\${alarmId}_trig\${triggerTime}"
+            )
+        )
         val animationLabelPattern = Regex("""\blabel\s*=\s*"([^"\r\n]*)"""")
         val interpolation = Regex("""\$\{[^}]*\}|\$[A-Za-z_][A-Za-z0-9_]*""")
         val wireConstant = Regex("""^[A-Z0-9_]+$""")
@@ -233,10 +238,16 @@ val verifyLocalizedPrimaryScreens by tasks.registering {
 
         primaryComposeScreenFiles.forEach { sourceFile ->
             val source = sourceFile.readText()
+            val relativePath = sourceFile.invariantSeparatorsPath
+            val ignoredBranchLiterals = nonUiBranchLiteralsByFileSuffix.entries
+                .firstOrNull { (suffix, _) -> relativePath.endsWith(suffix) }
+                ?.value
+                .orEmpty()
             val report = { match: MatchResult, requireCopyShape: Boolean ->
                 val literal = match.groupValues[1]
                 val bare = interpolation.replace(literal, " ").trim()
-                val isProse = translatableRun.containsMatchIn(bare) &&
+                val isProse = !(requireCopyShape && literal in ignoredBranchLiterals) &&
+                    translatableRun.containsMatchIn(bare) &&
                     !wireConstant.matches(bare) &&
                     !urlLiteral.containsMatchIn(bare) &&
                     !dateFormatPattern.matches(bare) &&

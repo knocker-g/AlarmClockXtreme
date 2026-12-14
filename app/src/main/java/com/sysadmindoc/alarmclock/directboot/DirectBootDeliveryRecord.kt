@@ -38,9 +38,14 @@ data class DirectBootDeliveryRecord(
     val schemaVersion: Int = CURRENT_SCHEMA_VERSION
 ) {
     /**
-     * Evaluates record validity according to KNO-75 invariants.
+     * Evaluates record validity according to KNO-75 / KNO-166 D1-R2 invariants.
+     *
+     * @param allowLegacyQuickRecordId When true (persisted readback path ONLY), accepts exact legacy
+     * un-epoched Quick recordId ("delivery_QUICK_${alarmId}_trig${triggerTime}") for schemaVersion 1 or 2.
+     * Mismatched _epochX_ tags are ALWAYS rejected regardless of this flag.
      */
-    fun evaluateValidation(): DeliveryValidationStatus {
+    @JvmOverloads
+    fun evaluateValidation(allowLegacyQuickRecordId: Boolean = false): DeliveryValidationStatus {
         if (schemaVersion != CURRENT_SCHEMA_VERSION && schemaVersion != 1) {
             return DeliveryValidationStatus.INVALID_SCHEMA_VERSION
         }
@@ -53,18 +58,38 @@ data class DirectBootDeliveryRecord(
             if (generation < 1) return DeliveryValidationStatus.MISSING_NORMAL_GENERATION
             if (instanceToken.isBlank()) return DeliveryValidationStatus.MISSING_NORMAL_INSTANCE_TOKEN
             if (schemaVersion >= 2 && restoreEpoch <= 0L) return DeliveryValidationStatus.INVALID_RESTORE_EPOCH
+        } else {
+            if (generation != 0 || instanceToken.isNotEmpty()) {
+                return DeliveryValidationStatus.RECORD_ID_MISMATCH
+            }
+            if (restoreEpoch < 0L) {
+                return DeliveryValidationStatus.INVALID_RESTORE_EPOCH
+            }
         }
 
-        // Validate recordId matches expected canonical lineage
-        val expectedRecordId = computeRecordId(kind, alarmId, triggerTime, generation, instanceToken)
+        // Validate recordId matches expected canonical lineage (or exact persisted legacy Quick format on readback)
+        val expectedRecordId = computeRecordId(
+            kind = kind,
+            alarmId = alarmId,
+            triggerTime = triggerTime,
+            generation = generation,
+            instanceToken = instanceToken,
+            restoreEpoch = restoreEpoch
+        )
         if (recordId != expectedRecordId) {
-            return DeliveryValidationStatus.RECORD_ID_MISMATCH
+            val isAllowedPersistedLegacyQuick = allowLegacyQuickRecordId &&
+                kind == KIND_QUICK &&
+                (schemaVersion == 1 || schemaVersion == CURRENT_SCHEMA_VERSION) &&
+                recordId == computeLegacyQuickRecordId(alarmId, triggerTime)
+            if (!isAllowedPersistedLegacyQuick) {
+                return DeliveryValidationStatus.RECORD_ID_MISMATCH
+            }
         }
 
         return DeliveryValidationStatus.VALID
     }
 
-    val isValid: Boolean get() = evaluateValidation() == DeliveryValidationStatus.VALID
+    val isValid: Boolean get() = evaluateValidation(allowLegacyQuickRecordId = false) == DeliveryValidationStatus.VALID
 
     /**
      * Serializes delivery record into JSON for Device Protected Storage.
@@ -87,19 +112,44 @@ data class DirectBootDeliveryRecord(
         const val CURRENT_SCHEMA_VERSION = 2
         const val KIND_NORMAL = Alarm.KIND_NORMAL
         const val KIND_QUICK = Alarm.KIND_QUICK
+        const val PROVENANCE_LEGACY_DELIVERY = "LEGACY_DELIVERY"
 
+        fun computeLegacyQuickRecordId(alarmId: Long, triggerTime: Long): String {
+            return "delivery_QUICK_${alarmId}_trig${triggerTime}"
+        }
+
+        @JvmOverloads
         fun computeRecordId(
             kind: String,
             alarmId: Long,
             triggerTime: Long,
             generation: Int,
-            instanceToken: String
+            instanceToken: String,
+            restoreEpoch: Long = 0L
         ): String {
             return if (kind == KIND_NORMAL) {
                 "delivery_NORMAL_${alarmId}_gen${generation}_${instanceToken}_trig${triggerTime}"
+            } else if (restoreEpoch > 0L) {
+                "delivery_QUICK_${alarmId}_epoch${restoreEpoch}_trig${triggerTime}"
             } else {
-                "delivery_QUICK_${alarmId}_trig${triggerTime}"
+                computeLegacyQuickRecordId(alarmId, triggerTime)
             }
+        }
+
+        @JvmOverloads
+        fun isValidQuickRecordId(
+            recordId: String,
+            alarmId: Long,
+            triggerTime: Long,
+            restoreEpoch: Long,
+            schemaVersion: Int,
+            allowLegacyRead: Boolean = true
+        ): Boolean {
+            if (alarmId <= 0L || triggerTime <= 0L || restoreEpoch < 0L) return false
+            if (schemaVersion != CURRENT_SCHEMA_VERSION && schemaVersion != 1) return false
+            val canonical = computeRecordId(KIND_QUICK, alarmId, triggerTime, 0, "", restoreEpoch)
+            if (recordId == canonical) return true
+            return allowLegacyRead && recordId == computeLegacyQuickRecordId(alarmId, triggerTime)
         }
 
         /**
@@ -132,7 +182,7 @@ data class DirectBootDeliveryRecord(
 
         /**
          * Creates a Quick delivery record.
-         * Generates recordId based on kind, alarmId, and triggerTime.
+         * Generates epoch-qualified recordId when [restoreEpoch] > 0L, or legacy un-epoched format when 0L.
          */
         fun createQuick(
             alarmId: Long,
@@ -143,7 +193,7 @@ data class DirectBootDeliveryRecord(
             schemaVersion: Int = CURRENT_SCHEMA_VERSION
         ): DirectBootDeliveryRecord {
             return DirectBootDeliveryRecord(
-                recordId = computeRecordId(KIND_QUICK, alarmId, triggerTime, 0, ""),
+                recordId = computeRecordId(KIND_QUICK, alarmId, triggerTime, 0, "", restoreEpoch),
                 kind = KIND_QUICK,
                 alarmId = alarmId,
                 triggerTime = triggerTime,
