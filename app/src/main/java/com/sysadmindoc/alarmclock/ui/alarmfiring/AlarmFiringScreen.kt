@@ -45,6 +45,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AcUnit
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Alarm
 import androidx.compose.material.icons.filled.AlarmOff
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.AccessTime
@@ -162,9 +163,10 @@ import kotlin.math.roundToInt
 @Composable
 fun AlarmFiringScreen(
     onDismiss: () -> Unit,
-    onSnooze: () -> Unit,
-    onSnoozeCustom: (Int) -> Unit = { onSnooze() },
-    onSnoozeUntil: (Long) -> Unit = { onSnooze() },
+    onSnooze: (gestureEnvelope: com.sysadmindoc.alarmclock.service.AlarmFireDismissContract.CanonicalEnvelope?) -> Unit,
+    onSnoozeCustom: (Int) -> Unit = { onSnooze(null) },
+    onSnoozeUntil: (Long) -> Unit = { onSnooze(null) },
+    onWakeUp: () -> Unit = {},
     onTakePhoto: () -> Unit = {},
     viewModel: AlarmFiringViewModel = hiltViewModel()
 ) {
@@ -185,8 +187,10 @@ fun AlarmFiringScreen(
         firingControlMode == "hybrid" &&
         accessibilityManager?.isTouchExplorationEnabled == true
     ) stringResource(R.string.alarmfiring_buttons) else firingControlMode
-    val showSwipeControls = effectiveControlMode != "buttons"
-    val showButtonControls = effectiveControlMode != "swipe"
+    val isCanonicalMode = state.sessionId.isNotBlank()
+    val isQuickAlarm = state.isQuickAlarm || state.alarm?.isQuickAlarm == true
+    val showSwipeControls = effectiveControlMode != "buttons" && !isQuickAlarm
+    val showButtonControls = isCanonicalMode || effectiveControlMode != "swipe"
     val is24Hour = DateFormat.is24HourFormat(context)
     val currentTime by produceState(initialValue = LocalTime.now()) {
         while (true) {
@@ -248,9 +252,13 @@ fun AlarmFiringScreen(
     var showSnoozeUntilPicker by remember { mutableStateOf(false) }
     var swipeHint by remember { mutableStateOf("") }
     var swipeCumulativeDrag by remember { mutableFloatStateOf(0f) }
+    var dragStartEnvelope by remember {
+        mutableStateOf<com.sysadmindoc.alarmclock.service.AlarmFireDismissContract.CanonicalEnvelope?>(null)
+    }
+    var gestureConsumed by remember { mutableStateOf(false) }
     val swipeThreshold = 200f
     val defaultSnoozeMinutes = state.alarm?.snoozeDurationMinutes ?: 10
-    val holdToDismissEnabled = state.alarm?.holdToDismissEnabled == true
+    val holdToDismissEnabled = !isCanonicalMode && state.alarm?.holdToDismissEnabled == true
     var customSnoozeMinutes by remember(defaultSnoozeMinutes) {
         mutableIntStateOf(defaultSnoozeMinutes.coerceIn(MIN_CUSTOM_SNOOZE_MINUTES, MAX_CUSTOM_SNOOZE_MINUTES))
     }
@@ -280,21 +288,43 @@ fun AlarmFiringScreen(
         ""
     }
     val isSnoozed = state.activeState == "SNOOZED"
+    val isWakeCheckActive = state.activeState == "WAKE_CHECK_ACTIVE"
+    val nowEpochMs by produceState(initialValue = System.currentTimeMillis(), isWakeCheckActive) {
+        while (isWakeCheckActive) {
+            value = System.currentTimeMillis()
+            delay(1_000)
+        }
+    }
     val snoozeUntilText = if (isSnoozed && state.refireAt > 0) {
         stringResource(R.string.notif_snooze_countdown_text, AlarmTimeFormatter.format(state.refireAt, is24Hour))
     } else ""
 
     val statusLine = when {
+        isWakeCheckActive -> stringResource(
+            R.string.wake_check_remaining_seconds,
+            ((state.wakeCheckDeadlineEpochMs - nowEpochMs).coerceAtLeast(0L) / 1000L).toInt()
+        )
         isSnoozed -> snoozeUntilText
         state.canDismiss && holdToDismissEnabled ->
             stringResource(R.string.firing_status_hold_or_snooze, holdDurationSeconds)
-        state.canDismiss -> stringResource(R.string.firing_status_swipe_or_snooze)
+        state.canDismiss -> if (isQuickAlarm || !state.snoozeAllowed) {
+            stringResource(R.string.firing_tap_dismiss)
+        } else if (isCanonicalMode) {
+            stringResource(R.string.firing_swipe_right_snooze)
+        } else {
+            stringResource(R.string.firing_status_swipe_or_snooze)
+        }
         locationDismissActive && state.wakeChallengeReady -> locationDismissMessage
         challenge == null && holdToDismissEnabled ->
             stringResource(R.string.firing_status_hold_to_stop, holdDurationSeconds)
-        challenge == null -> stringResource(R.string.firing_status_swipe_to_stop)
+        challenge == null -> if (isQuickAlarm || isCanonicalMode) {
+            stringResource(R.string.firing_tap_dismiss)
+        } else {
+            stringResource(R.string.firing_status_swipe_to_stop)
+        }
         else -> challenge.statusDescription()
     }
+    val tapDismissHint = stringResource(R.string.firing_tap_dismiss)
     val holdButtonHint = stringResource(R.string.firing_hold_button_hint, holdDurationSeconds)
     val holdDismissHint = stringResource(R.string.firing_hold_dismiss_short, holdDurationSeconds)
     val releaseDismissHint = stringResource(R.string.firing_release_dismiss)
@@ -317,54 +347,99 @@ fun AlarmFiringScreen(
                 )
             )
             .let { mod ->
-                if (!showSwipeControls) return@let mod
-                mod.pointerInput(state.canDismiss, holdToDismissEnabled, state.snoozeAllowed) {
-                detectHorizontalDragGestures(
-                    onDragStart = { swipeCumulativeDrag = 0f },
-                    onDragEnd = {
-                        if (swipeCumulativeDrag < -swipeThreshold && state.canDismiss) {
-                            if (holdToDismissEnabled) {
-                                swipeHint = holdButtonHint
+                if (!showSwipeControls || state.actionInFlight || isWakeCheckActive) return@let mod
+                mod.pointerInput(
+                    state.canDismiss,
+                    holdToDismissEnabled,
+                    state.snoozeAllowed,
+                    state.sessionId,
+                    state.sessionVersion,
+                    state.leaseToken
+                ) {
+                    detectHorizontalDragGestures(
+                        onDragStart = {
+                            swipeCumulativeDrag = 0f
+                            gestureConsumed = false
+                            dragStartEnvelope = state.canonicalEnvelope
+                        },
+                        onDragEnd = {
+                            val startEnv = dragStartEnvelope
+                            val currentEnv = state.canonicalEnvelope
+                            val isCanonical = state.sessionId.isNotBlank()
+                            val envelopeMatches = if (isCanonical) {
+                                startEnv != null &&
+                                    currentEnv != null &&
+                                    startEnv == currentEnv &&
+                                    startEnv.hasOperationalLease
                             } else {
-                                onDismiss()
+                                true
+                            }
+                            if (gestureConsumed || state.actionInFlight || state.activeState != "FIRING") {
+                                swipeHint = ""
+                                swipeCumulativeDrag = 0f
+                                return@detectHorizontalDragGestures
+                            }
+                            if (swipeCumulativeDrag < -swipeThreshold) {
+                                if (isCanonical) {
+                                    // KNO-43: Stop via swipe is strictly forbidden in canonical mode.
+                                    swipeHint = tapDismissHint
+                                } else if (state.canDismiss) {
+                                    if (holdToDismissEnabled) {
+                                        swipeHint = holdButtonHint
+                                    } else {
+                                        onDismiss()
+                                        swipeHint = ""
+                                    }
+                                }
+                            } else if (swipeCumulativeDrag > swipeThreshold) {
+                                if (isQuickAlarm) {
+                                    swipeHint = ""
+                                } else if (!state.snoozeAllowed) {
+                                    swipeHint = noSnoozesLeftHint
+                                } else if (!envelopeMatches) {
+                                    // Stale gesture invalidated mid-gesture
+                                    swipeHint = ""
+                                } else {
+                                    gestureConsumed = true
+                                    onSnooze(startEnv)
+                                    swipeHint = ""
+                                }
+                            } else {
                                 swipeHint = ""
                             }
-                        } else if (swipeCumulativeDrag > swipeThreshold) {
-                            if (state.snoozeAllowed) {
-                                onSnooze()
-                                swipeHint = ""
-                            } else {
-                                swipeHint = noSnoozesLeftHint
-                            }
-                        } else {
+                            swipeCumulativeDrag = 0f
+                        },
+                        onDragCancel = {
                             swipeHint = ""
+                            swipeCumulativeDrag = 0f
+                            gestureConsumed = true
+                            dragStartEnvelope = null
+                        },
+                        onHorizontalDrag = { _, dragAmount ->
+                            swipeCumulativeDrag += dragAmount
+                            swipeHint = when {
+                                swipeCumulativeDrag < -swipeThreshold / 2 && isCanonicalMode ->
+                                    tapDismissHint
+                                swipeCumulativeDrag < -swipeThreshold / 2 && state.canDismiss && holdToDismissEnabled ->
+                                    holdDismissHint
+                                swipeCumulativeDrag < -swipeThreshold / 2 && state.canDismiss ->
+                                    releaseDismissHint
+                                swipeCumulativeDrag > swipeThreshold / 2 ->
+                                    if (state.snoozeAllowed && !isQuickAlarm) releaseSnoozeHint else noSnoozesLeftHint
+                                swipeCumulativeDrag < -50 && isCanonicalMode ->
+                                    tapDismissHint
+                                swipeCumulativeDrag < -50 && state.canDismiss && holdToDismissEnabled ->
+                                    swipeProtectedHint
+                                swipeCumulativeDrag < -50 && state.canDismiss ->
+                                    swipeLeftHint
+                                swipeCumulativeDrag < -50 -> finishStepHint
+                                swipeCumulativeDrag > 50 ->
+                                    if (state.snoozeAllowed && !isQuickAlarm) swipeRightHint else noSnoozesLeftHint
+                                else -> ""
+                            }
                         }
-                        swipeCumulativeDrag = 0f
-                    },
-                    onDragCancel = {
-                        swipeHint = ""
-                        swipeCumulativeDrag = 0f
-                    },
-                    onHorizontalDrag = { _, dragAmount ->
-                        swipeCumulativeDrag += dragAmount
-                        swipeHint = when {
-                            swipeCumulativeDrag < -swipeThreshold / 2 && state.canDismiss && holdToDismissEnabled ->
-                                holdDismissHint
-                            swipeCumulativeDrag < -swipeThreshold / 2 && state.canDismiss ->
-                                releaseDismissHint
-                            swipeCumulativeDrag > swipeThreshold / 2 ->
-                                releaseSnoozeHint
-                            swipeCumulativeDrag < -50 && state.canDismiss && holdToDismissEnabled ->
-                                swipeProtectedHint
-                            swipeCumulativeDrag < -50 && state.canDismiss ->
-                                swipeLeftHint
-                            swipeCumulativeDrag < -50 -> finishStepHint
-                            swipeCumulativeDrag > 50 -> swipeRightHint
-                            else -> ""
-                        }
-                    }
-                )
-            }
+                    )
+                }
             }
     ) {
         if (firingBackgroundImage != null) {
@@ -442,6 +517,7 @@ fun AlarmFiringScreen(
                     }
                     AppStatusChip(
                         label = when {
+                            isWakeCheckActive -> stringResource(R.string.wake_check_title)
                             isSnoozed -> stringResource(R.string.alarmlist_action_snoozed)
                             state.canDismiss && holdToDismissEnabled -> stringResource(R.string.firing_hold_required)
                             state.canDismiss -> stringResource(R.string.firing_dismiss_ready)
@@ -450,12 +526,18 @@ fun AlarmFiringScreen(
                             else -> stringResource(R.string.firing_dismiss_locked)
                         },
                         icon = when {
+                            isWakeCheckActive -> Icons.Default.Alarm
                             isSnoozed -> Icons.Default.Snooze
                             state.canDismiss -> Icons.Default.CheckCircle
                             locationDismissActive && state.wakeChallengeReady -> Icons.Default.LocationOn
                             else -> Icons.Default.WarningAmber
                         },
-                        color = if (isSnoozed) SnoozeYellow else if (state.canDismiss) DismissGreen else SnoozeYellow
+                        color = when {
+                            isWakeCheckActive -> AccentBlue
+                            isSnoozed -> SnoozeYellow
+                            state.canDismiss -> DismissGreen
+                            else -> SnoozeYellow
+                        }
                     )
                     if (state.challengeBypassRemainingSeconds > 0 && !state.canDismiss) {
                         AppStatusChip(
@@ -511,6 +593,17 @@ fun AlarmFiringScreen(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    if (state.backgroundWaitingCount > 0) {
+                        AppStatusChip(
+                            label = pluralStringResource(
+                                R.plurals.firing_background_waiting_count,
+                                state.backgroundWaitingCount,
+                                state.backgroundWaitingCount
+                            ),
+                            icon = Icons.Default.Alarm,
+                            color = AccentBlue
+                        )
+                    }
                     if (state.firedEarlyForWeather) {
                         AppStatusChip(
                             label = stringResource(
@@ -588,6 +681,71 @@ fun AlarmFiringScreen(
                 }
             }
 
+            if (isWakeCheckActive) {
+                val wakeRemainingSeconds =
+                    ((state.wakeCheckDeadlineEpochMs - nowEpochMs).coerceAtLeast(0L) / 1000L).toInt()
+                val originalStartText = state.originalSessionStartEpochMs
+                    .takeIf { it > 0L }
+                    ?.let { AlarmTimeFormatter.format(it, is24Hour) }
+                    .orEmpty()
+                AppSurfaceCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    highlighted = true
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 12.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Alarm,
+                            contentDescription = null,
+                            tint = AccentBlue,
+                            modifier = Modifier.size(64.dp)
+                        )
+                        Text(
+                            text = stringResource(R.string.wake_check_title),
+                            color = TextPrimary,
+                            style = MaterialTheme.typography.headlineSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        if (originalStartText.isNotBlank()) {
+                            Text(
+                                text = stringResource(R.string.wake_check_started_at, originalStartText),
+                                color = TextSecondary,
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                        }
+                        Text(
+                            text = stringResource(R.string.wake_check_remaining_seconds, wakeRemainingSeconds),
+                            color = SnoozeYellow,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Button(
+                            onClick = onWakeUp,
+                            enabled = !state.actionInFlight,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(56.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = DismissGreen,
+                                disabledContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                                disabledContentColor = TextMuted
+                            ),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Text(
+                                text = stringResource(R.string.wake_check_action_wake_up),
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 16.sp
+                            )
+                        }
+                    }
+                }
+            } else {
             AppSurfaceCard(
                 modifier = Modifier.fillMaxWidth(),
                 highlighted = !state.canDismiss
@@ -956,7 +1114,15 @@ fun AlarmFiringScreen(
                 if (showSwipeControls) {
                     Text(
                         text = if (swipeHint.isBlank()) {
-                            if (state.canDismiss) {
+                            if (isCanonicalMode) {
+                                if (state.canDismiss) {
+                                    stringResource(R.string.firing_swipe_right_snooze)
+                                } else if (!state.snoozeAllowed) {
+                                    noSnoozesLeftHint
+                                } else {
+                                    stringResource(R.string.firing_challenge_snooze_hint)
+                                }
+                            } else if (state.canDismiss) {
                                 if (holdToDismissEnabled && flipToSnoozeEnabled) {
                                     stringResource(
                                         R.string.firing_swipe_hold_flip_hint,
@@ -982,7 +1148,7 @@ fun AlarmFiringScreen(
                         color = when {
                             swipeCumulativeDrag > swipeThreshold / 2 ||
                                 (swipeCumulativeDrag < -swipeThreshold / 2 &&
-                                    state.canDismiss && !holdToDismissEnabled) ->
+                                    state.canDismiss && !holdToDismissEnabled && !isCanonicalMode) ->
                                 MaterialTheme.colorScheme.primary
                             state.canDismiss -> TextSecondary
                             else -> TextMuted
@@ -1020,7 +1186,7 @@ fun AlarmFiringScreen(
                         label = when {
                             state.canDismiss && holdToDismissEnabled ->
                                 stringResource(R.string.firing_hold_to_finish)
-                            state.canDismiss && showSwipeControls ->
+                            state.canDismiss && showSwipeControls && !isCanonicalMode ->
                                 stringResource(R.string.firing_swipe_left_dismiss)
                             state.canDismiss -> stringResource(R.string.firing_tap_dismiss)
                             locationDismissActive && state.wakeChallengeReady ->
@@ -1030,30 +1196,34 @@ fun AlarmFiringScreen(
                         icon = if (state.canDismiss) Icons.Default.CheckCircle else Icons.Default.WarningAmber,
                         color = if (state.canDismiss) DismissGreen else TextMuted
                     )
-                    AppStatusChip(
-                        label = when {
-                            !state.snoozeAllowed ->
-                                stringResource(R.string.firing_snoozes_none_left)
-                            showSwipeControls ->
-                                stringResource(R.string.firing_swipe_right_snooze)
-                            else -> stringResource(R.string.firing_tap_snooze)
-                        },
-                        icon = Icons.Default.Snooze,
-                        color = if (state.snoozeAllowed) SnoozeYellow else TextMuted
-                    )
+                    if (!isQuickAlarm) {
+                        AppStatusChip(
+                            label = when {
+                                !state.snoozeAllowed ->
+                                    stringResource(R.string.firing_snoozes_none_left)
+                                showSwipeControls ->
+                                    stringResource(R.string.firing_swipe_right_snooze)
+                                else -> stringResource(R.string.firing_tap_snooze)
+                            },
+                            icon = Icons.Default.Snooze,
+                            color = if (state.snoozeAllowed) SnoozeYellow else TextMuted
+                        )
+                    }
                 }
 
+                val dismissInteractive = state.canDismiss && !state.actionInFlight
+                val snoozeInteractive = state.snoozeAllowed && !state.actionInFlight
                 if (showButtonControls) {
                     if (holdToDismissEnabled) {
                         HoldToDismissButton(
-                            enabled = state.canDismiss,
+                            enabled = dismissInteractive,
                             durationMillis = holdToDismissMillis.toLong(),
                             onDismiss = onDismiss
                         )
                     } else {
                         Button(
                             onClick = onDismiss,
-                            enabled = state.canDismiss,
+                            enabled = dismissInteractive,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(56.dp),
@@ -1077,96 +1247,102 @@ fun AlarmFiringScreen(
                         }
                     }
 
-                    LongPressSnoozeButton(
-                        minutes = defaultSnoozeMinutes,
-                        enabled = state.snoozeAllowed,
-                        onClick = onSnooze,
-                        onLongClick = {
-                            customSnoozeMinutes = defaultSnoozeMinutes
-                                .coerceIn(MIN_CUSTOM_SNOOZE_MINUTES, MAX_CUSTOM_SNOOZE_MINUTES)
-                            showSnoozeOptions = true
-                        }
-                    )
-
-                    val snoozesLeft = state.snoozesRemaining
-                    Text(
-                        text = when {
-                            !state.snoozeAllowed ->
-                                stringResource(R.string.firing_snoozes_none_left)
-                            // Zero remaining on an alarm with no dismiss gate
-                            // still snoozes; it just ends the alarm. Saying
-                            // "0 snoozes left" beside a live button would read
-                            // as a contradiction, so fall through to the hint.
-                            snoozesLeft != null && snoozesLeft > 0 -> pluralStringResource(
-                                R.plurals.firing_snoozes_left,
-                                snoozesLeft,
-                                snoozesLeft
-                            )
-                            else -> stringResource(R.string.firing_snooze_hint)
-                        },
-                        color = TextMuted,
-                        style = MaterialTheme.typography.bodySmall,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
-                    TextButton(
-                        onClick = { showSnoozeOptions = !showSnoozeOptions },
-                        enabled = state.snoozeAllowed,
-                        modifier = Modifier.align(Alignment.CenterHorizontally)
-                    ) {
-                        Text(
-                            text = if (showSnoozeOptions) {
-                                stringResource(R.string.firing_hide_snooze_choices)
-                            } else {
-                                stringResource(R.string.firing_choose_snooze)
-                            },
-                            color = TextSecondary
-                        )
-                    }
-
-                    if (showSnoozeOptions) {
-                        Row(
-                            modifier = Modifier.horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            listOf(1, 3, 5, 15, 30).forEach { minutes ->
-                                QuickSnoozeButton(
-                                    minutes = minutes,
-                                    isDefault = minutes == defaultSnoozeMinutes,
-                                    onClick = { onSnoozeCustom(minutes) }
-                                )
+                    if (!isQuickAlarm) {
+                        LongPressSnoozeButton(
+                            minutes = defaultSnoozeMinutes,
+                            enabled = snoozeInteractive,
+                            onClick = { onSnooze(null) },
+                            onLongClick = {
+                                customSnoozeMinutes = defaultSnoozeMinutes
+                                    .coerceIn(MIN_CUSTOM_SNOOZE_MINUTES, MAX_CUSTOM_SNOOZE_MINUTES)
+                                showSnoozeOptions = true
                             }
-                        }
-
-                        SnoozeMinutePicker(
-                            minutes = customSnoozeMinutes,
-                            onMinutesChange = { minutes ->
-                                customSnoozeMinutes = minutes.coerceIn(
-                                    MIN_CUSTOM_SNOOZE_MINUTES,
-                                    MAX_CUSTOM_SNOOZE_MINUTES
-                                )
-                            },
-                            onSnooze = { onSnoozeCustom(customSnoozeMinutes) }
                         )
 
-                        OutlinedButton(
-                            onClick = { showSnoozeUntilPicker = true },
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.2.dp, SnoozeYellow.copy(alpha = 0.74f)),
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = SnoozeYellow)
+                        val snoozesLeft = state.snoozesRemaining
+                        Text(
+                            text = when {
+                                !state.snoozeAllowed ->
+                                    stringResource(R.string.firing_snoozes_none_left)
+                                // Zero remaining on an alarm with no dismiss gate
+                                // still snoozes; it just ends the alarm. Saying
+                                // "0 snoozes left" beside a live button would read
+                                // as a contradiction, so fall through to the hint.
+                                snoozesLeft != null && snoozesLeft > 0 -> pluralStringResource(
+                                    R.plurals.firing_snoozes_left,
+                                    snoozesLeft,
+                                    snoozesLeft
+                                )
+                                else -> stringResource(R.string.firing_snooze_hint)
+                            },
+                            color = TextMuted,
+                            style = MaterialTheme.typography.bodySmall,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        TextButton(
+                            onClick = { showSnoozeOptions = !showSnoozeOptions },
+                            enabled = snoozeInteractive,
+                            modifier = Modifier.align(Alignment.CenterHorizontally)
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.AccessTime,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp)
+                            Text(
+                                text = if (showSnoozeOptions) {
+                                    stringResource(R.string.firing_hide_snooze_choices)
+                                } else {
+                                    stringResource(R.string.firing_choose_snooze)
+                                },
+                                color = TextSecondary
                             )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(stringResource(R.string.firing_choose_snooze_until))
+                        }
+
+                        if (showSnoozeOptions) {
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                listOf(1, 3, 5, 15, 30).forEach { minutes ->
+                                    QuickSnoozeButton(
+                                        minutes = minutes,
+                                        isDefault = minutes == defaultSnoozeMinutes,
+                                        enabled = snoozeInteractive,
+                                        onClick = { onSnoozeCustom(minutes) }
+                                    )
+                                }
+                            }
+
+                            SnoozeMinutePicker(
+                                minutes = customSnoozeMinutes,
+                                enabled = snoozeInteractive,
+                                onMinutesChange = { minutes ->
+                                    customSnoozeMinutes = minutes.coerceIn(
+                                        MIN_CUSTOM_SNOOZE_MINUTES,
+                                        MAX_CUSTOM_SNOOZE_MINUTES
+                                    )
+                                },
+                                onSnooze = { onSnoozeCustom(customSnoozeMinutes) }
+                            )
+
+                            OutlinedButton(
+                                onClick = { showSnoozeUntilPicker = true },
+                                enabled = snoozeInteractive,
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.2.dp, SnoozeYellow.copy(alpha = 0.74f)),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = SnoozeYellow)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.AccessTime,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(stringResource(R.string.firing_choose_snooze_until))
+                            }
                         }
                     }
                 }
+            }
             }
         }
     }
@@ -1553,6 +1729,7 @@ private fun LongPressSnoozeButton(
 @Composable
 private fun SnoozeMinutePicker(
     minutes: Int,
+    enabled: Boolean = true,
     onMinutesChange: (Int) -> Unit,
     onSnooze: () -> Unit
 ) {
@@ -1594,6 +1771,7 @@ private fun SnoozeMinutePicker(
 
         Slider(
             value = minutes.toFloat(),
+            enabled = enabled,
             onValueChange = { onMinutesChange(it.roundToInt()) },
             valueRange = MIN_CUSTOM_SNOOZE_MINUTES.toFloat()..MAX_CUSTOM_SNOOZE_MINUTES.toFloat(),
             steps = MAX_CUSTOM_SNOOZE_MINUTES - MIN_CUSTOM_SNOOZE_MINUTES - 1,
@@ -1611,16 +1789,17 @@ private fun SnoozeMinutePicker(
         ) {
             IconButton(
                 onClick = { onMinutesChange(minutes - 1) },
-                enabled = minutes > MIN_CUSTOM_SNOOZE_MINUTES
+                enabled = enabled && minutes > MIN_CUSTOM_SNOOZE_MINUTES
             ) {
                 Icon(
                     imageVector = Icons.Default.Remove,
                     contentDescription = stringResource(R.string.firing_decrease_snooze),
-                    tint = if (minutes > MIN_CUSTOM_SNOOZE_MINUTES) TextSecondary else TextMuted
+                    tint = if (enabled && minutes > MIN_CUSTOM_SNOOZE_MINUTES) TextSecondary else TextMuted
                 )
             }
             OutlinedButton(
                 onClick = onSnooze,
+                enabled = enabled,
                 modifier = Modifier
                     .weight(1f)
                     .height(48.dp),
@@ -1637,12 +1816,12 @@ private fun SnoozeMinutePicker(
             }
             IconButton(
                 onClick = { onMinutesChange(minutes + 1) },
-                enabled = minutes < MAX_CUSTOM_SNOOZE_MINUTES
+                enabled = enabled && minutes < MAX_CUSTOM_SNOOZE_MINUTES
             ) {
                 Icon(
                     imageVector = Icons.Default.Add,
                     contentDescription = stringResource(R.string.firing_increase_snooze),
-                    tint = if (minutes < MAX_CUSTOM_SNOOZE_MINUTES) TextSecondary else TextMuted
+                    tint = if (enabled && minutes < MAX_CUSTOM_SNOOZE_MINUTES) TextSecondary else TextMuted
                 )
             }
         }
@@ -1653,10 +1832,12 @@ private fun SnoozeMinutePicker(
 private fun QuickSnoozeButton(
     minutes: Int,
     isDefault: Boolean,
+    enabled: Boolean = true,
     onClick: () -> Unit
 ) {
     OutlinedButton(
         onClick = onClick,
+        enabled = enabled,
         modifier = Modifier
             .height(44.dp),
         shape = RoundedCornerShape(12.dp),

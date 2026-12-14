@@ -40,11 +40,16 @@ open class NormalAlarmAdmissionFactory(
      * - Tombstone horizon is absoluteDeadlineMs
      */
     open fun prepareAdmission(event: AlarmSessionEvent.AdmitSession): PreparedAdmission {
-        val snapshot = AlarmConfigurationSnapshot.from(
+        val baseSnapshot = AlarmConfigurationSnapshot.from(
             alarm = event.alarm,
             settings = event.settings,
             effectiveNormalAutoSilenceMinutes = event.effectiveNormalAutoSilenceMinutes
         )
+        val snapshot = if (event.initialClaimBinding != null) {
+            baseSnapshot.copy(unlockedClaimBindings = listOf(event.initialClaimBinding))
+        } else {
+            baseSnapshot
+        }
         val snapshotJson = snapshotAdapter.toJson(snapshot)
 
         val admissionKey = "admission_${event.alarm.id}_${event.occurrenceKey}"
@@ -79,7 +84,26 @@ open class NormalAlarmAdmissionFactory(
             configurationSnapshotJson = snapshotJson,
             snapshotVersion = 1,
             terminalReason = null,
-            completedAtEpochMs = null
+            completedAtEpochMs = null,
+            fgAccumulatedElapsedMs = 0L,
+            fgSegmentStartElapsedMs = if (event.elapsedRealtimeMs > 0L && event.bootCount > 0L && !event.deferFgTimerStartUntilElection) {
+                event.elapsedRealtimeMs
+            } else {
+                -1L
+            },
+            fgSegmentBootCount = if (event.elapsedRealtimeMs > 0L && event.bootCount > 0L && !event.deferFgTimerStartUntilElection) {
+                event.bootCount
+            } else {
+                -1L
+            },
+            fgTimerState = when {
+                event.elapsedRealtimeMs <= 0L || event.bootCount <= 0L -> "UNINITIALIZED"
+                event.deferFgTimerStartUntilElection -> "PAUSED_BG"
+                else -> "RUNNING"
+            },
+            wakeCheckDeadlineElapsedMs = -1L,
+            wakeCheckDeadlineEpochMs = 0L,
+            wakeCheckBootCount = -1L
         )
 
         val tombstoneEntity = AlarmAdmissionTombstoneEntity(

@@ -2,7 +2,10 @@ package com.sysadmindoc.alarmclock.directboot
 
 import android.Manifest
 import android.app.Application
+import android.content.ComponentName
 import android.content.Context
+import android.content.ContextWrapper
+import android.content.Intent
 import android.content.SharedPreferences
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
@@ -12,25 +15,54 @@ import androidx.work.testing.WorkManagerTestInitHelper
 import com.sysadmindoc.alarmclock.data.local.AlarmDatabase
 import com.sysadmindoc.alarmclock.data.local.entity.AlarmEvent
 import com.sysadmindoc.alarmclock.data.local.entity.ScheduleAuthorityMeta
+import com.sysadmindoc.alarmclock.data.model.Alarm
+import com.sysadmindoc.alarmclock.data.model.AlarmKind
+import com.sysadmindoc.alarmclock.data.preferences.AppSettings
+import com.sysadmindoc.alarmclock.data.preferences.PreferencesManager
+import com.sysadmindoc.alarmclock.data.repository.AlarmIncidentRepository
+import com.sysadmindoc.alarmclock.data.repository.AlarmRepository
+import com.sysadmindoc.alarmclock.data.repository.AlarmSessionRepository
 import com.sysadmindoc.alarmclock.directboot.outputauthority.SharedOutputAuthorityGate
+import com.sysadmindoc.alarmclock.domain.AlarmScheduler
+import com.sysadmindoc.alarmclock.domain.QuickAlarmScheduler
+import com.sysadmindoc.alarmclock.domain.session.AlarmSessionInactiveAdapter
+import com.sysadmindoc.alarmclock.domain.session.AlarmSessionRuntimeBridge
+import com.sysadmindoc.alarmclock.domain.session.AlarmSessionTransitionEngine
+import com.sysadmindoc.alarmclock.domain.session.SessionRuntimeBridgeAuthority
+import com.sysadmindoc.alarmclock.receiver.AlarmReceiver
 import com.sysadmindoc.alarmclock.receiver.outputAuthorityGateSeam
+import com.sysadmindoc.alarmclock.receiver.roomReceiptCheckerSeam
+import com.sysadmindoc.alarmclock.receiver.testAlarmRepository
+import com.sysadmindoc.alarmclock.receiver.testCanonicalBridgeAuthorityOverride
+import com.sysadmindoc.alarmclock.receiver.testIncidentRepository
+import com.sysadmindoc.alarmclock.receiver.testIssuedOccurrenceDao
+import com.sysadmindoc.alarmclock.receiver.testOnIncidentRecordedCompletion
+import com.sysadmindoc.alarmclock.service.AlarmFullScreenFallback
+import com.sysadmindoc.alarmclock.service.AlarmService
+import com.sysadmindoc.alarmclock.service.AlarmServiceCallbackPolicy
+import io.mockk.coEvery
+import io.mockk.every
+import io.mockk.mockk
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLooper
+import java.util.concurrent.atomic.AtomicInteger
 
-/**
- * Packet A curated NDL-R2BC tests (Task 2 legacy DE/CE protection & proven terminal retirement;
- * Task 3 Quick tests deferred to Packet B).
- */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [33], application = Application::class)
 class Kno166NaturalDeliveryLedgerR2BCTest {
@@ -39,8 +71,39 @@ class Kno166NaturalDeliveryLedgerR2BCTest {
     private lateinit var deContext: Context
     private lateinit var database: AlarmDatabase
     private lateinit var gate: SharedOutputAuthorityGate
+    private lateinit var activeAuthority: SessionRuntimeBridgeAuthority
+    private lateinit var alarmRepo: AlarmRepository
+    private lateinit var sessionRepo: AlarmSessionRepository
+    private lateinit var bridge: AlarmSessionRuntimeBridge
+    private lateinit var quickScheduler: QuickAlarmScheduler
     private val baseTime = 1_765_000_000_000L
     private val bootCount = 12L
+
+    private class RecordingEditor(
+        private val delegate: SharedPreferences.Editor,
+        private val commitCount: AtomicInteger,
+        private val recordedPutKeys: MutableList<String>
+    ) : SharedPreferences.Editor by delegate {
+        override fun putString(key: String?, value: String?): SharedPreferences.Editor {
+            if (key != null) recordedPutKeys += key
+            delegate.putString(key, value)
+            return this
+        }
+
+        override fun commit(): Boolean {
+            commitCount.incrementAndGet()
+            return delegate.commit()
+        }
+    }
+
+    private class RecordingSharedPreferences(
+        private val delegate: SharedPreferences,
+        private val commitCount: AtomicInteger,
+        private val recordedPutKeys: MutableList<String>
+    ) : SharedPreferences by delegate {
+        override fun edit(): SharedPreferences.Editor =
+            RecordingEditor(delegate.edit(), commitCount, recordedPutKeys)
+    }
 
     @Before
     fun setUp() {
@@ -70,6 +133,23 @@ class Kno166NaturalDeliveryLedgerR2BCTest {
         gate = SharedOutputAuthorityGate(bootCount = bootCount, processSessionToken = "proc-r2bc")
         gate.isEnabled = false
         outputAuthorityGateSeam = gate
+        activeAuthority = SessionRuntimeBridgeAuthority.createTestActiveAuthority()
+        testCanonicalBridgeAuthorityOverride = activeAuthority
+        testIncidentRepository = mockk<AlarmIncidentRepository>(relaxed = true)
+
+        alarmRepo = AlarmRepository(database, database.alarmDao(), database.alarmGroupDao())
+        sessionRepo = AlarmSessionRepository(database.alarmSessionDao())
+        bridge = AlarmSessionRuntimeBridge(
+            authority = activeAuthority,
+            repository = sessionRepo,
+            transitionEngine = AlarmSessionTransitionEngine(sessionRepo),
+            inactiveAdapter = AlarmSessionInactiveAdapter,
+            database = database
+        )
+        quickScheduler = object : QuickAlarmScheduler(ceContext, alarmRepo) {
+            override fun currentBootCount(): Long = bootCount
+        }
+        testAlarmRepository = alarmRepo
     }
 
     @After
@@ -79,7 +159,18 @@ class Kno166NaturalDeliveryLedgerR2BCTest {
     }
 
     private fun clearAllStorageAndSeams() {
+        AlarmService.activeAlarm.set(null)
+        AlarmService.clearUiGuardsForTesting()
+        AlarmServiceCallbackPolicy.defaultTracker.resetState()
+        AlarmFullScreenFallback.clearForTesting()
+
+        testCanonicalBridgeAuthorityOverride = null
+        testIncidentRepository = null
+        testAlarmRepository = null
+        testIssuedOccurrenceDao = null
         outputAuthorityGateSeam = null
+        roomReceiptCheckerSeam = null
+        testOnIncidentRecordedCompletion = null
 
         DirectBootUnlockReceiver.resetSeamsForTesting()
         DirectBootDeliveryLedger.resetSeamsForTesting()
@@ -96,6 +187,108 @@ class Kno166NaturalDeliveryLedgerR2BCTest {
 
     private fun dePrefs(): SharedPreferences =
         deContext.getSharedPreferences(DirectBootLegacyClaimStore.PREFS_NAME, Context.MODE_PRIVATE)
+
+    private fun captureServiceStartContext(
+        deCtxOverride: Context = deContext
+    ): Pair<Context, MutableList<Intent>> {
+        val startedIntents = mutableListOf<Intent>()
+        val wrapper = object : ContextWrapper(ceContext) {
+            override fun getApplicationContext(): Context = ceContext.applicationContext
+            override fun createDeviceProtectedStorageContext(): Context = deCtxOverride
+            override fun startForegroundService(service: Intent?): ComponentName? {
+                if (service != null) startedIntents += service
+                return ComponentName(ceContext, AlarmService::class.java)
+            }
+        }
+        return wrapper to startedIntents
+    }
+
+    private fun createAlarmService(
+        autoSilenceMinutes: Int = 0
+    ): AlarmService {
+        val prefs = mockk<PreferencesManager>(relaxed = true).apply {
+            every { isSettingsLoaded } returns true
+            val settings = AppSettings(autoSilenceMinutes = autoSilenceMinutes, repeatMissedAlarms = false)
+            every { getCachedSettings() } returns settings
+            coEvery { getCurrentSettings() } returns settings
+            every { enqueueActiveAlarmUpdate(any(), any(), any()) } answers {
+                thirdArg<CompletableDeferred<PreferencesManager.ActiveAlarmUpdateResult>?>()
+                    ?.complete(PreferencesManager.ActiveAlarmUpdateResult.COMMITTED)
+                true
+            }
+        }
+        val scheduler = mockk<AlarmScheduler>(relaxed = true)
+        return Robolectric.buildService(AlarmService::class.java).get().apply {
+            repository = alarmRepo
+            alarmScheduler = scheduler
+            quickAlarmScheduler = this@Kno166NaturalDeliveryLedgerR2BCTest.quickScheduler
+            eventRepository = com.sysadmindoc.alarmclock.data.repository.AlarmEventRepository(database.alarmEventDao())
+            alarmIncidentRepository = AlarmIncidentRepository(database.alarmIncidentEventDao(), ceContext)
+            preferencesManager = prefs
+            webhookService = mockk(relaxed = true)
+            wearNextAlarmBridge = mockk(relaxed = true)
+            dismissActionExecutor = mockk(relaxed = true)
+            weatherRepository = mockk(relaxed = true)
+            calendarRepository = mockk(relaxed = true)
+            outputAuthorityGate = gate
+            roomReceiptCheckerSeam = { _, _ -> false }
+            testCanonicalBridgeProvider = { bridge }
+            testClockAndBootProvider = { Triple(baseTime + 1_000L, 50_000L, bootCount) }
+        }
+    }
+
+    private fun insertQuickAlarm(alarmId: Long, scheduledAt: Long) = runBlocking {
+        database.alarmDao().insert(
+            Alarm(
+                id = alarmId,
+                hour = 7,
+                minute = 15,
+                label = "Quick $alarmId",
+                isEnabled = true,
+                kind = AlarmKind.QUICK.name,
+                nextTriggerTime = scheduledAt,
+                ringtoneUri = "silent",
+                vibrationEnabled = false,
+                volume = 80
+            )
+        )
+    }
+
+    private fun startAndAwaitService(service: AlarmService, intent: Intent, startId: Int = 1) = runBlocking {
+        val latch = CompletableDeferred<Unit>()
+        service.testStartAlarmCompletionLatch = latch
+        service.onStartCommand(intent, 0, startId)
+        withTimeout(5_000L) {
+            while (!latch.isCompleted) {
+                ShadowLooper.idleMainLooper()
+                delay(10L)
+            }
+        }
+        ShadowLooper.idleMainLooper()
+    }
+
+    private fun dismissAndAwaitService(service: AlarmService, startIntent: Intent, startId: Int = 2) = runBlocking {
+        val latch = CompletableDeferred<Unit>()
+        service.testOnDismissActionCompletionLatch = latch
+        service.testOnStopSelfCalled = { latch.complete(Unit) }
+        val alarmId = startIntent.getLongExtra(AlarmScheduler.EXTRA_ALARM_ID, -1L)
+        val scheduledAt = startIntent.getLongExtra(AlarmScheduler.EXTRA_SCHEDULED_AT, 0L)
+        val fireId = startIntent.getStringExtra(AlarmScheduler.EXTRA_ALARM_FIRE_ID)
+            ?: com.sysadmindoc.alarmclock.data.local.entity.AlarmIncidentEvent.fireIdFor(alarmId, scheduledAt)
+        service.onStartCommand(Intent(ceContext, AlarmService::class.java).apply {
+            action = AlarmService.ACTION_DISMISS
+            putExtra(AlarmScheduler.EXTRA_ALARM_ID, alarmId)
+            putExtra(AlarmScheduler.EXTRA_SCHEDULED_AT, scheduledAt)
+            putExtra(AlarmScheduler.EXTRA_ALARM_FIRE_ID, fireId)
+        }, 0, startId)
+        withTimeout(5_000L) {
+            while (!latch.isCompleted) {
+                ShadowLooper.idleMainLooper()
+                delay(10L)
+            }
+        }
+        ShadowLooper.idleMainLooper()
+    }
 
     private fun writeLegacyClaimsToKey(keyName: String, records: List<LegacyClaimRecord>) {
         val payload = DirectBootLegacyClaimStore.serializeRecordsToJson(records)
@@ -417,5 +610,289 @@ class Kno166NaturalDeliveryLedgerR2BCTest {
         val res2 = DirectBootUnlockReceiver.runUnlockedRecovery(ceContext, deContext, ceContext, database)
         assertFalse("Unsupported unlocked claim schema must fail closed", res2 is DirectBootEventConsumerEngine.ConsumerExecutionResult.Success)
         assertEquals(futureJson, dePrefs().getString(DirectBootLegacyClaimStore.KEY_UNLOCKED_LEGACY_CLAIM, null))
+    }
+
+    // =========================================================================
+    // Task 3: Quick-only continuous deliveries, single-commit retirement,
+    //         16 unresolved fail-closed, duplicate Quick, Quick + V2 coexistence
+    // =========================================================================
+
+    @Test
+    fun t3_01_quickOnly17SequentialDeliveries_unlockedCleanDismiss_noCapacityExhaustion() {
+        gate.isEnabled = false
+        val (ctx, startedIntents) = captureServiceStartContext()
+
+        for (i in 1..17) {
+            val alarmId = 9000L + i
+            val trig = baseTime + i * 60_000L
+            insertQuickAlarm(alarmId, trig)
+
+            AlarmReceiver().onReceive(ctx, Intent("com.sysadmindoc.alarmclock.ALARM_FIRED").apply {
+                putExtra(AlarmScheduler.EXTRA_ALARM_ID, alarmId)
+                putExtra(AlarmScheduler.EXTRA_SCHEDULED_AT, trig)
+                putExtra(AlarmScheduler.EXTRA_QUICK_ALARM, true)
+            })
+            assertEquals("Quick delivery #$i must invoke startForegroundService", i, startedIntents.size)
+
+            val svc = createAlarmService()
+            val startIntent = startedIntents.last()
+            startAndAwaitService(svc, startIntent, startId = i)
+            assertTrue("Quick delivery #$i must start audio", svc.testAudioStarted.get())
+            dismissAndAwaitService(svc, startIntent, startId = 100 + i)
+            svc.onDestroy()
+
+            val ledgerAfter = DirectBootDeliveryLedger.readUnacknowledgedRecords(deContext)
+            assertTrue(
+                "Quick ledger slot #$i must retire cleanly on dismiss (got $ledgerAfter)",
+                ledgerAfter is LedgerStorageState.ValidEmpty || ledgerAfter is LedgerStorageState.Absent
+            )
+            val unlockedAfter = DirectBootLegacyClaimStore.inspectUnlockedStorageState(deContext)
+            assertTrue(
+                "Quick unlocked claim #$i must retire cleanly on dismiss (got $unlockedAfter)",
+                unlockedAfter is LegacyClaimStorageState.ValidEmpty || unlockedAfter is LegacyClaimStorageState.Absent
+            )
+        }
+    }
+
+    @Test
+    fun t3_02_quickOnly33SequentialDeliveries_gatedSingleCommitRetirement_noCapacityExhaustion() {
+        gate.isEnabled = true
+        val commitCount = AtomicInteger(0)
+        val recordedPutKeys = mutableListOf<String>()
+        val realPrefs = dePrefs()
+        val wrappedPrefs = RecordingSharedPreferences(realPrefs, commitCount, recordedPutKeys)
+        val wrappedDeCtx = object : ContextWrapper(deContext) {
+            override fun getSharedPreferences(name: String?, mode: Int): SharedPreferences =
+                if (name == DirectBootLegacyClaimStore.PREFS_NAME) wrappedPrefs else super.getSharedPreferences(name, mode)
+        }
+        val (ctx, startedIntents) = captureServiceStartContext(wrappedDeCtx)
+
+        for (i in 1..33) {
+            val alarmId = 9100L + i
+            val trig = baseTime + i * 60_000L
+            insertQuickAlarm(alarmId, trig)
+
+            commitCount.set(0)
+            recordedPutKeys.clear()
+            AlarmReceiver().onReceive(ctx, Intent("com.sysadmindoc.alarmclock.ALARM_FIRED").apply {
+                putExtra(AlarmScheduler.EXTRA_ALARM_ID, alarmId)
+                putExtra(AlarmScheduler.EXTRA_SCHEDULED_AT, trig)
+                putExtra(AlarmScheduler.EXTRA_QUICK_ALARM, true)
+            })
+            assertEquals("Quick delivery #$i (up to 33rd) must start service", i, startedIntents.size)
+            assertEquals("Quick receive #$i must use 1 commit", 1, commitCount.get())
+
+            val svc = createAlarmService()
+            val startIntent = startedIntents.last()
+            startAndAwaitService(svc, startIntent, startId = i)
+            assertTrue("Quick delivery #$i must start audio", svc.testAudioStarted.get())
+
+            // Measure single-commit retirement via RecordingSharedPreferences on a clean key verification
+            val gatedKey = DirectBootLegacyClaimStore.KEY_LEGACY_CLAIM_STORE_PAYLOAD
+            val key = OutputOccurrenceKey(alarmId, trig, 0)
+            if (i % 5 == 0) {
+                // Verify gated abortClaim + retireCompletedLegacyClaim path also retires Quick ledger in 1 commit
+                val activeNonce = svc.currentActiveNonce
+                assertNotNull(activeNonce)
+                val aborted = gate.abortClaim(wrappedDeCtx, key, activeNonce!!, LegacyTerminalOutcome.REJECTED_NO_OUTPUT)
+                assertTrue(aborted)
+                commitCount.set(0)
+                recordedPutKeys.clear()
+                val retired = DirectBootLegacyClaimStore.retireCompletedLegacyClaim(wrappedDeCtx, key, gatedKey)
+                assertTrue("Gated Quick retirement #$i must succeed: $retired", retired is LegacyClaimRetirementResult.Retired)
+                assertEquals("Quick retirement must execute in ONE commit()", 1, commitCount.get())
+                assertTrue(recordedPutKeys.contains(gatedKey))
+                assertTrue(recordedPutKeys.contains(DirectBootDeliveryLedger.KEY_DELIVERY_LEDGER_PAYLOAD))
+                svc.currentActiveNonce = null
+                svc.currentClaimNonce = null
+                svc.onDestroy()
+            } else {
+                dismissAndAwaitService(svc, startIntent, startId = 200 + i)
+                svc.onDestroy()
+            }
+
+            val ledgerAfter = DirectBootDeliveryLedger.readUnacknowledgedRecords(deContext)
+            assertTrue(
+                "Quick ledger slot #$i must be empty after terminal retirement (got $ledgerAfter)",
+                ledgerAfter is LedgerStorageState.ValidEmpty || ledgerAfter is LedgerStorageState.Absent
+            )
+            val gatedAfter = DirectBootLegacyClaimStore.inspectStorageState(deContext)
+            assertTrue(
+                "Quick gated claim #$i must be empty after terminal retirement (got $gatedAfter)",
+                gatedAfter is LegacyClaimStorageState.ValidEmpty || gatedAfter is LegacyClaimStorageState.Absent
+            )
+        }
+    }
+
+    @Test
+    fun t3_03_quick16UnresolvedClaims_failClosedBlocks17th_preservingAll16AndPreservingUnknownOnDestroy() {
+        gate.isEnabled = false
+        val (ctx, startedIntents) = captureServiceStartContext()
+
+        for (i in 1..16) {
+            val alarmId = 9200L + i
+            val trig = baseTime + i * 60_000L
+            AlarmReceiver().onReceive(ctx, Intent("com.sysadmindoc.alarmclock.ALARM_FIRED").apply {
+                putExtra(AlarmScheduler.EXTRA_ALARM_ID, alarmId)
+                putExtra(AlarmScheduler.EXTRA_SCHEDULED_AT, trig)
+                putExtra(AlarmScheduler.EXTRA_QUICK_ALARM, true)
+            })
+        }
+        assertEquals(16, startedIntents.size)
+
+        // 17th unresolved Quick alarm MUST be rejected fail-closed without deleting any of the 16
+        AlarmReceiver().onReceive(ctx, Intent("com.sysadmindoc.alarmclock.ALARM_FIRED").apply {
+            putExtra(AlarmScheduler.EXTRA_ALARM_ID, 9217L)
+            putExtra(AlarmScheduler.EXTRA_SCHEDULED_AT, baseTime + 17 * 60_000L)
+            putExtra(AlarmScheduler.EXTRA_QUICK_ALARM, true)
+        })
+        assertEquals("17th unresolved Quick delivery MUST fail closed", 16, startedIntents.size)
+
+        val ledgerState = DirectBootDeliveryLedger.readUnacknowledgedRecords(deContext) as? LedgerStorageState.ValidWithRecords
+        assertNotNull(ledgerState)
+        assertEquals(16, ledgerState!!.records.size)
+        val unlockedState = DirectBootLegacyClaimStore.inspectUnlockedStorageState(deContext) as? LegacyClaimStorageState.ValidWithRecords
+        assertNotNull(unlockedState)
+        assertEquals(16, unlockedState!!.records.size)
+
+        // Part B: onDestroy while ringing transitions Quick claim -> UNKNOWN and retains Quick ledger record
+        clearAllStorageAndSeams()
+        outputAuthorityGateSeam = gate
+        testCanonicalBridgeAuthorityOverride = activeAuthority
+        testAlarmRepository = alarmRepo
+        val idDestroy = 9250L
+        val trigDestroy = baseTime + 50 * 60_000L
+        insertQuickAlarm(idDestroy, trigDestroy)
+        val (ctx2, intents2) = captureServiceStartContext()
+        AlarmReceiver().onReceive(ctx2, Intent("com.sysadmindoc.alarmclock.ALARM_FIRED").apply {
+            putExtra(AlarmScheduler.EXTRA_ALARM_ID, idDestroy)
+            putExtra(AlarmScheduler.EXTRA_SCHEDULED_AT, trigDestroy)
+            putExtra(AlarmScheduler.EXTRA_QUICK_ALARM, true)
+        })
+        assertEquals(1, intents2.size)
+        val svc = createAlarmService()
+        startAndAwaitService(svc, intents2.last(), startId = 1)
+        assertTrue(svc.testAudioStarted.get())
+        svc.onDestroy()
+
+        val afterDestroyClaim = DirectBootLegacyClaimStore.inspectUnlockedStorageState(deContext) as? LegacyClaimStorageState.ValidWithRecords
+        assertNotNull(afterDestroyClaim)
+        assertEquals(LegacyClaimState.UNKNOWN, afterDestroyClaim!!.records.single().state)
+        val afterDestroyLedger = DirectBootDeliveryLedger.readUnacknowledgedRecords(deContext) as? LedgerStorageState.ValidWithRecords
+        assertNotNull("onDestroy UNKNOWN Quick claim must retain Quick DeliveryLedger record", afterDestroyLedger)
+        assertEquals(1, afterDestroyLedger!!.records.size)
+    }
+
+    @Test
+    fun t3_04_quickDuplicateBroadcasts_preOutput_outputObserved_andPostTerminal_rejectedCleanlyWithoutOrphanLedger() {
+        gate.isEnabled = false
+        val alarmId = 9301L
+        val trig = baseTime + 60_000L
+        insertQuickAlarm(alarmId, trig)
+        val (ctx, startedIntents) = captureServiceStartContext()
+
+        val fireIntent = Intent("com.sysadmindoc.alarmclock.ALARM_FIRED").apply {
+            putExtra(AlarmScheduler.EXTRA_ALARM_ID, alarmId)
+            putExtra(AlarmScheduler.EXTRA_SCHEDULED_AT, trig)
+            putExtra(AlarmScheduler.EXTRA_QUICK_ALARM, true)
+        }
+
+        // 1. Pre-output duplicate (while START_REQUESTED)
+        AlarmReceiver().onReceive(ctx, fireIntent)
+        AlarmReceiver().onReceive(ctx, fireIntent)
+        assertEquals("Pre-output duplicate Quick broadcast must be rejected", 1, startedIntents.size)
+
+        // 2. OUTPUT_OBSERVED duplicate (while ringing)
+        val svc1 = createAlarmService()
+        startAndAwaitService(svc1, startedIntents.last(), startId = 1)
+        assertTrue(svc1.testAudioStarted.get())
+        AlarmReceiver().onReceive(ctx, fireIntent)
+        assertEquals("OUTPUT_OBSERVED duplicate Quick broadcast must be rejected", 1, startedIntents.size)
+
+        // 3. Clean terminal dismiss -> Quick deleted + claim & ledger retired
+        dismissAndAwaitService(svc1, startedIntents.last(), startId = 2)
+        svc1.onDestroy()
+        assertTrue(
+            DirectBootDeliveryLedger.readUnacknowledgedRecords(deContext) is LedgerStorageState.ValidEmpty ||
+                DirectBootDeliveryLedger.readUnacknowledgedRecords(deContext) is LedgerStorageState.Absent
+        )
+
+        // 4. Post-terminal duplicate broadcast: AlarmService rejects ALARM_ROW_MISSING and aborts transient claim+ledger
+        AlarmReceiver().onReceive(ctx, fireIntent)
+        assertEquals(2, startedIntents.size)
+        val svcDup = createAlarmService()
+        startAndAwaitService(svcDup, startedIntents.last(), startId = 3)
+        assertFalse("Post-terminal duplicate Quick broadcast MUST NOT play audio", svcDup.testAudioStarted.get())
+        svcDup.onDestroy()
+
+        val ledgerAfterDup = DirectBootDeliveryLedger.readUnacknowledgedRecords(deContext)
+        assertTrue(
+            "Rejected post-terminal duplicate Quick must NOT leave orphan Quick ledger record (got $ledgerAfterDup)",
+            ledgerAfterDup is LedgerStorageState.ValidEmpty || ledgerAfterDup is LedgerStorageState.Absent
+        )
+        val claimAfterDup = DirectBootLegacyClaimStore.inspectUnlockedStorageState(deContext)
+        assertTrue(
+            "Rejected post-terminal duplicate Quick must NOT leave orphan Quick claim (got $claimAfterDup)",
+            claimAfterDup is LegacyClaimStorageState.ValidEmpty || claimAfterDup is LegacyClaimStorageState.Absent
+        )
+    }
+
+    @Test
+    fun t3_05_quickAndV2BootMixedCoexistence_quickRetirementPreservesV2BootAndNonLegacyQuickWitness() {
+        val v2Boot1 = DirectBootDeliveryRecord.createNormal(
+            alarmId = 9401L,
+            triggerTime = baseTime + 60_000L,
+            deliveredAt = baseTime + 60_010L,
+            generation = 1,
+            instanceToken = "v2_boot_1",
+            provenance = "BOOT",
+            restoreEpoch = 2L
+        )
+        val v2Boot2 = DirectBootDeliveryRecord.createNormal(
+            alarmId = 9402L,
+            triggerTime = baseTime + 120_000L,
+            deliveredAt = baseTime + 120_010L,
+            generation = 1,
+            instanceToken = "v2_boot_2",
+            provenance = "BOOT",
+            restoreEpoch = 2L
+        )
+        val directBootQuickWitness = DirectBootDeliveryRecord.createQuick(
+            alarmId = 9403L,
+            triggerTime = baseTime + 180_000L,
+            deliveredAt = baseTime + 180_010L,
+            provenance = "DIRECT_BOOT"
+        )
+        assertTrue(DirectBootDeliveryLedger.appendRecord(deContext, v2Boot1) is DeliveryAppendResult.Appended)
+        assertTrue(DirectBootDeliveryLedger.appendRecord(deContext, v2Boot2) is DeliveryAppendResult.Appended)
+        assertTrue(DirectBootDeliveryLedger.appendRecord(deContext, directBootQuickWitness) is DeliveryAppendResult.Appended)
+
+        gate.isEnabled = false
+        val (ctx, startedIntents) = captureServiceStartContext()
+
+        // Run 14 Quick alarms (14 + 3 = 17 > 16 if not retired!)
+        for (i in 1..14) {
+            val alarmId = 9500L + i
+            val trig = baseTime + 300_000L + i * 60_000L
+            insertQuickAlarm(alarmId, trig)
+            AlarmReceiver().onReceive(ctx, Intent("com.sysadmindoc.alarmclock.ALARM_FIRED").apply {
+                putExtra(AlarmScheduler.EXTRA_ALARM_ID, alarmId)
+                putExtra(AlarmScheduler.EXTRA_SCHEDULED_AT, trig)
+                putExtra(AlarmScheduler.EXTRA_QUICK_ALARM, true)
+            })
+            assertEquals("Mixed Quick #$i must fire", i, startedIntents.size)
+            val svc = createAlarmService()
+            startAndAwaitService(svc, startedIntents.last(), startId = i)
+            assertTrue(svc.testAudioStarted.get())
+            dismissAndAwaitService(svc, startedIntents.last(), startId = 100 + i)
+            svc.onDestroy()
+        }
+
+        val ledgerAfter = DirectBootDeliveryLedger.readUnacknowledgedRecords(deContext) as? LedgerStorageState.ValidWithRecords
+        assertNotNull(ledgerAfter)
+        assertEquals("Only the 2 V2 BOOT + 1 DirectBoot Quick witness must remain", 3, ledgerAfter!!.records.size)
+        assertTrue(ledgerAfter.records.any { it == v2Boot1 })
+        assertTrue(ledgerAfter.records.any { it == v2Boot2 })
+        assertTrue(ledgerAfter.records.any { it == directBootQuickWitness })
     }
 }

@@ -14,8 +14,10 @@ import com.sysadmindoc.alarmclock.data.repository.AlarmRepository
 import com.sysadmindoc.alarmclock.receiver.AlarmReceiver
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlin.coroutines.CoroutineContext
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -42,7 +44,22 @@ open class QuickAlarmScheduler @Inject constructor(
         const val REQUEST_CODE_QUICK_BASE = 80_000
     }
 
+    internal object CanonicalQuickLifecycleContext : CoroutineContext.Element,
+        CoroutineContext.Key<CanonicalQuickLifecycleContext> {
+        override val key: CoroutineContext.Key<*> = this
+    }
+
+    internal data class AuthorizedQuickExclusionContext(
+        val blockedAlarmIds: Set<Long>
+    ) : CoroutineContext.Element {
+        override val key: CoroutineContext.Key<*> = Key
+        companion object Key : CoroutineContext.Key<AuthorizedQuickExclusionContext>
+    }
+
     private val reconcileMutex = Mutex()
+
+    @androidx.annotation.VisibleForTesting
+    internal var onAfterCleanupOsCancelForTesting: (suspend (alarmId: Long, expectedTriggerEpochMs: Long) -> Unit)? = null
 
     private val alarmManager: AlarmManager? by lazy {
         context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
@@ -65,6 +82,9 @@ open class QuickAlarmScheduler @Inject constructor(
     private suspend fun scheduleQuickAlarmLocked(alarm: Alarm): ScheduleOutcome {
         if (!alarm.isQuickAlarm) {
             return ScheduleOutcome.NoArm(alarm.id, "NOT_QUICK_ALARM")
+        }
+        if (currentCoroutineContext()[CanonicalQuickLifecycleContext] != null && !alarm.isEnabled) {
+            return ScheduleOutcome.NoArm(alarm.id, "DISABLED")
         }
 
         val am = alarmManager ?: return ScheduleOutcome.RegistrationFailed(
@@ -136,8 +156,29 @@ open class QuickAlarmScheduler @Inject constructor(
             val failed = mutableListOf<Alarm>()
 
             val nowBoot = currentBootCount()
+            val ctx = currentCoroutineContext()
+            val canonicalLifecycle = ctx[CanonicalQuickLifecycleContext] != null
+            val blockedIds = ctx[AuthorizedQuickExclusionContext]?.blockedAlarmIds ?: emptySet()
 
-            pendingQuickList.forEach { alarm ->
+            for (alarm in pendingQuickList) {
+                if (canonicalLifecycle && alarm.id in blockedIds) {
+                    continue
+                }
+                if (canonicalLifecycle && !alarm.isEnabled) {
+                    val fresh = repository.getById(alarm.id)?.sanitized()
+                    if (fresh == null ||
+                        !fresh.isQuickAlarm ||
+                        fresh.quickTriggerEpochMs != alarm.quickTriggerEpochMs ||
+                        fresh.isEnabled
+                    ) {
+                        continue
+                    }
+                    val osCancelled = cancelQuickPendingIntentLocked(context, fresh)
+                    if (!osCancelled) {
+                        failed.add(fresh)
+                    }
+                    continue
+                }
                 val isSameBoot = alarm.quickBootCount > 0 && alarm.quickBootCount == nowBoot && alarm.quickRelativeElapsedMs > 0
                 val isFuture = if (isSameBoot) {
                     alarm.quickRelativeElapsedMs > nowElapsedMs
@@ -163,13 +204,33 @@ open class QuickAlarmScheduler @Inject constructor(
                     if (latenessMs <= BOUNDED_LATE_RECOVERY_WINDOW_MS && entrySource == ReconcileEntrySource.SYSTEM_RECOVERY) {
                         boundedLate.add(alarm)
                     } else {
-                        val osCancelled = cancelQuickPendingIntentLocked(context, alarm)
+                        val fresh = repository.getById(alarm.id)?.sanitized()
+                        if (fresh == null ||
+                            !fresh.isQuickAlarm ||
+                            fresh.quickTriggerEpochMs != alarm.quickTriggerEpochMs ||
+                            fresh.quickTriggerEpochMs <= 0L
+                        ) {
+                            continue
+                        }
+                        val osCancelled = cancelQuickPendingIntentLocked(context, fresh)
                         if (osCancelled) {
-                            repository.delete(alarm)
-                            expired.add(alarm)
+                            onAfterCleanupOsCancelForTesting?.invoke(fresh.id, fresh.quickTriggerEpochMs)
+                            val deletedRows = repository.deleteQuickIfIdentityMatches(
+                                fresh.id,
+                                fresh.quickTriggerEpochMs
+                            )
+                            if (deletedRows == 1) {
+                                expired.add(fresh)
+                            } else {
+                                Log.w(
+                                    TAG,
+                                    "Aborted expired Quick deletion for ${fresh.id}: identity changed before DB delete (rows=$deletedRows)"
+                                )
+                                failed.add(fresh)
+                            }
                         } else {
-                            Log.w(TAG, "Preserving expired Quick Alarm ${alarm.id} in DB because OS cancel failed")
-                            failed.add(alarm)
+                            Log.w(TAG, "Preserving expired Quick Alarm ${fresh.id} in DB because OS cancel failed")
+                            failed.add(fresh)
                         }
                     }
                 }
@@ -181,6 +242,84 @@ open class QuickAlarmScheduler @Inject constructor(
                 expiredAlarms = expired,
                 failedAlarms = failed
             )
+        }
+    }
+
+    internal open suspend fun cleanupQuickIfIdentityMatches(
+        alarmId: Long,
+        expectedTriggerEpochMs: Long
+    ): Boolean {
+        if (alarmId <= 0L || expectedTriggerEpochMs <= 0L) return false
+        return reconcileMutex.withLock {
+            val preCheck = repository.getById(alarmId)?.sanitized()
+            if (preCheck == null || !preCheck.isQuickAlarm || preCheck.quickTriggerEpochMs != expectedTriggerEpochMs) {
+                Log.w(
+                    TAG,
+                    "Aborting Quick cleanup for alarm $alarmId: identity mismatch before OS cancel " +
+                        "(expectedTrigger=$expectedTriggerEpochMs, actual=${preCheck?.quickTriggerEpochMs}, kind=${preCheck?.kind})"
+                )
+                return@withLock false
+            }
+            val osCancelled = cancelQuickPendingIntentLocked(context, preCheck)
+            if (!osCancelled) {
+                Log.w(TAG, "Quick OS PendingIntent cancel failed for alarm $alarmId; preserving DB state for cleanup retry")
+                return@withLock false
+            }
+            onAfterCleanupOsCancelForTesting?.invoke(alarmId, expectedTriggerEpochMs)
+            val postCancel = repository.getById(alarmId)?.sanitized()
+            if (postCancel == null || !postCancel.isQuickAlarm || postCancel.quickTriggerEpochMs != expectedTriggerEpochMs) {
+                Log.w(
+                    TAG,
+                    "Aborting Quick DB disable for alarm $alarmId: identity changed after OS cancel " +
+                        "(expectedTrigger=$expectedTriggerEpochMs, actual=${postCancel?.quickTriggerEpochMs})"
+                )
+                return@withLock false
+            }
+            val updatedRows = repository.disableQuickIfIdentityMatches(alarmId, expectedTriggerEpochMs)
+            if (updatedRows != 1) {
+                Log.w(TAG, "Quick identity-checked DB disable updated $updatedRows rows for alarm $alarmId")
+                return@withLock false
+            }
+            true
+        }
+    }
+
+    internal open suspend fun deleteCompletedQuickIfIdentityMatches(
+        alarmId: Long,
+        expectedTriggerEpochMs: Long
+    ): Boolean {
+        if (alarmId <= 0L || expectedTriggerEpochMs <= 0L) return false
+        return reconcileMutex.withLock {
+            val preCheck = repository.getById(alarmId)?.sanitized()
+            if (preCheck == null || !preCheck.isQuickAlarm || preCheck.quickTriggerEpochMs != expectedTriggerEpochMs) {
+                Log.w(
+                    TAG,
+                    "Aborting completed Quick deletion for alarm $alarmId: identity mismatch before OS cancel " +
+                        "(expectedTrigger=$expectedTriggerEpochMs, actual=${preCheck?.quickTriggerEpochMs}, kind=${preCheck?.kind})"
+                )
+                return@withLock false
+            }
+            val osCancelled = cancelQuickPendingIntentLocked(context, preCheck)
+            if (!osCancelled) {
+                Log.w(TAG, "Completed Quick OS PendingIntent cancel failed for alarm $alarmId; preserving DB state for cleanup retry")
+                return@withLock false
+            }
+            onAfterCleanupOsCancelForTesting?.invoke(alarmId, expectedTriggerEpochMs)
+            val postCancel = repository.getById(alarmId)?.sanitized()
+            if (postCancel == null || !postCancel.isQuickAlarm || postCancel.quickTriggerEpochMs != expectedTriggerEpochMs) {
+                Log.w(
+                    TAG,
+                    "Aborting completed Quick DB delete for alarm $alarmId: identity changed after OS cancel " +
+                        "(expectedTrigger=$expectedTriggerEpochMs, actual=${postCancel?.quickTriggerEpochMs})"
+                )
+                return@withLock false
+            }
+            val deletedRows = repository.deleteQuickIfIdentityMatches(alarmId, expectedTriggerEpochMs)
+            if (deletedRows != 1) {
+                Log.w(TAG, "Completed Quick identity-checked DB delete affected $deletedRows rows for alarm $alarmId")
+                return@withLock false
+            }
+            true
         }
     }
 

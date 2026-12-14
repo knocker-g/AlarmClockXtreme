@@ -61,6 +61,12 @@ interface AlarmDao {
     @Query("UPDATE alarms SET isEnabled = :enabled, nextTriggerTime = :nextTrigger WHERE id = :id")
     suspend fun setEnabled(id: Long, enabled: Boolean, nextTrigger: Long)
 
+    @Query("UPDATE alarms SET isEnabled = 0, nextTriggerTime = 0 WHERE id = :id AND kind = 'QUICK' AND quickTriggerEpochMs = :expectedTriggerEpochMs")
+    suspend fun disableQuickIfIdentityMatches(id: Long, expectedTriggerEpochMs: Long): Int
+
+    @Query("DELETE FROM alarms WHERE id = :id AND kind = 'QUICK' AND quickTriggerEpochMs = :expectedTriggerEpochMs")
+    suspend fun deleteQuickIfIdentityMatches(id: Long, expectedTriggerEpochMs: Long): Int
+
     @Query("UPDATE alarms SET nextTriggerTime = :nextTrigger WHERE id = :id")
     suspend fun updateNextTrigger(id: Long, nextTrigger: Long)
 

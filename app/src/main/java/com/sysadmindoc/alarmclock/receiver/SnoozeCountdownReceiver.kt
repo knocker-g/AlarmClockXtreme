@@ -11,11 +11,18 @@ import android.content.Intent
 import android.os.Build
 import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
+import com.sysadmindoc.alarmclock.AlarmClockApp
 import com.sysadmindoc.alarmclock.MainActivity
 import com.sysadmindoc.alarmclock.R
+import com.sysadmindoc.alarmclock.data.local.entity.AlarmSessionEntity
+import com.sysadmindoc.alarmclock.service.AlarmFireDismissContract
 import com.sysadmindoc.alarmclock.service.LiveUpdateCountdown
 import com.sysadmindoc.alarmclock.service.PromotedOngoingNotification
 import com.sysadmindoc.alarmclock.service.SnoozeCountdownTiming
+import com.sysadmindoc.alarmclock.util.AlarmPublicText
+import dagger.hilt.android.EntryPointAccessors
+import kotlinx.coroutines.runBlocking
+import java.util.Objects
 
 /** Owns the persistent countdown surface for the currently snoozed alarm. */
 class SnoozeCountdownReceiver : BroadcastReceiver() {
@@ -25,6 +32,11 @@ class SnoozeCountdownReceiver : BroadcastReceiver() {
             "com.sysadmindoc.alarmclock.SNOOZE_COUNTDOWN_UPDATE"
         const val CHANNEL_SNOOZE_COUNTDOWN = "snooze_countdown_channel"
         const val NOTIFICATION_ID = 3003
+
+        const val EXTRA_SESSION_ID =
+            "com.sysadmindoc.alarmclock.extra.SNOOZE_SESSION_ID"
+        const val EXTRA_SESSION_VERSION =
+            "com.sysadmindoc.alarmclock.extra.SNOOZE_SESSION_VERSION"
 
         private const val REQUEST_CODE = 10001
         private const val ANDROID_16_API = 36
@@ -36,45 +48,233 @@ class SnoozeCountdownReceiver : BroadcastReceiver() {
         private const val EXTRA_END_AT =
             "com.sysadmindoc.alarmclock.extra.SNOOZE_END_AT_MILLIS"
 
-        fun schedule(context: Context, startAtMillis: Long, endAtMillis: Long) {
-            val now = System.currentTimeMillis()
-            val end = endAtMillis.coerceAtLeast(now + 1_000L)
-            val start = startAtMillis.coerceAtMost(now)
+        internal var testCanonicalBridgeProvider: (() -> com.sysadmindoc.alarmclock.domain.session.AlarmSessionRuntimeBridge?)? = null
+        internal var testCanonicalBridgeResolutionOverride: (() -> com.sysadmindoc.alarmclock.domain.session.CanonicalBridgeResolution)? = null
+
+        fun schedule(
+            context: Context,
+            startAtMillis: Long,
+            endAtMillis: Long
+        ) {
+            schedule(context, startAtMillis, endAtMillis, null, 0L, isCanonicalSessionActive(context))
+        }
+
+        fun schedule(
+            context: Context,
+            startAtMillis: Long,
+            endAtMillis: Long,
+            isCanonical: Boolean
+        ) {
+            schedule(context, startAtMillis, endAtMillis, null, 0L, isCanonical)
+        }
+
+        fun schedule(
+            context: Context,
+            startAtMillis: Long,
+            endAtMillis: Long,
+            sessionId: String?,
+            sessionVersion: Long,
+            isCanonical: Boolean = isCanonicalSessionActive(context)
+        ) {
             val appContext = context.applicationContext
+            val now = testClockProvider?.invoke()?.first ?: System.currentTimeMillis()
+            when (val resolution = resolveBridge(appContext)) {
+                is com.sysadmindoc.alarmclock.domain.session.CanonicalBridgeResolution.DependencyFailure -> {
+                    // DependencyFailure: notify/cancel/prefs変更を禁止。
+                    return
+                }
+                is com.sysadmindoc.alarmclock.domain.session.CanonicalBridgeResolution.Active -> {
+                    val activeBridge = resolution.bridge
+                    when (val election = getCanonicalFgElection(appContext, activeBridge)) {
+                        is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.BlockedByUnknownOrQuarantine,
+                        is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.NoForegroundOwner,
+                        is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.InactiveBridge -> {
+                            // Quarantine/Unknown/NoOwner: notify/cancel/prefs変更を禁止。
+                            return
+                        }
+                        is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.ForegroundOwner -> {
+                            val fgSession = election.session
+                            // L91-96: null ID + version 0の許容を廃止。正当Callerは完全Identityを渡す。
+                            if (sessionId.isNullOrBlank() || sessionVersion <= 0L) {
+                                return
+                            }
+                            if (fgSession.sessionId != sessionId || fgSession.sessionVersion != sessionVersion) {
+                                return
+                            }
+                            if (fgSession.sessionState != "SNOOZED" || fgSession.refireEpochMs <= now) {
+                                return
+                            }
 
-            createChannel(appContext)
-            appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .putLong(PREF_START_AT, start)
-                .putLong(PREF_END_AT, end)
-                .apply()
+                            val effectiveStart = fgSession.updatedAtEpochMs
+                            val effectiveEnd = fgSession.refireEpochMs
 
-            val notificationManager =
-                appContext.getSystemService(NotificationManager::class.java)
-            notificationManager?.notify(
-                NOTIFICATION_ID,
-                buildNotification(appContext, start, end, now)
-            )
-            scheduleNextUpdate(appContext, start, end, now)
+                            createChannel(appContext)
+                            appContext.getSystemService(NotificationManager::class.java)?.notify(
+                                NOTIFICATION_ID,
+                                buildNotification(appContext, effectiveStart, effectiveEnd, now, isCanonical = true, session = fgSession)
+                            )
+                        }
+                    }
+                }
+                is com.sysadmindoc.alarmclock.domain.session.CanonicalBridgeResolution.Inactive -> {
+                    val end = endAtMillis.coerceAtLeast(now + 1_000L)
+                    val start = startAtMillis.coerceAtMost(now)
+
+                    createChannel(appContext)
+                    appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                        .edit()
+                        .putLong(PREF_START_AT, start)
+                        .putLong(PREF_END_AT, end)
+                        .apply()
+
+                    appContext.getSystemService(NotificationManager::class.java)?.notify(
+                        NOTIFICATION_ID,
+                        buildNotification(appContext, start, end, now, isCanonical = false)
+                    )
+                    scheduleNextUpdate(appContext, start, end, now, sessionId, sessionVersion)
+                }
+            }
         }
 
         fun cancel(context: Context) {
+            cancel(context, null, 0L)
+        }
+
+        fun cancel(
+            context: Context,
+            targetSessionId: String? = null,
+            targetSessionVersion: Long = 0L
+        ) {
             val appContext = context.applicationContext
+            val now = testClockProvider?.invoke()?.first ?: System.currentTimeMillis()
+            when (val resolution = resolveBridge(appContext)) {
+                is com.sysadmindoc.alarmclock.domain.session.CanonicalBridgeResolution.DependencyFailure -> {
+                    // DependencyFailure: notify/cancel/prefs変更を禁止。
+                    return
+                }
+                is com.sysadmindoc.alarmclock.domain.session.CanonicalBridgeResolution.Active -> {
+                    val activeBridge = resolution.bridge
+                    when (val election = getCanonicalFgElection(appContext, activeBridge)) {
+                        is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.BlockedByUnknownOrQuarantine -> {
+                            // Unknown/Quarantine: notify/cancel/prefs変更を禁止。
+                            return
+                        }
+                        is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.NoForegroundOwner -> {
+                            if (!targetSessionId.isNullOrBlank() && targetSessionVersion > 0L) {
+                                performCleanup(appContext, targetSessionId, targetSessionVersion)
+                            }
+                            return
+                        }
+                        is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.InactiveBridge -> return
+                        is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.ForegroundOwner -> {
+                            val currentFg = election.session
+                            if (!targetSessionId.isNullOrBlank() && currentFg.sessionId != targetSessionId) {
+                                if (currentFg.sessionState == "SNOOZED" && currentFg.refireEpochMs > now) {
+                                    createChannel(appContext)
+                                    appContext.getSystemService(NotificationManager::class.java)?.notify(
+                                        NOTIFICATION_ID,
+                                        buildNotification(appContext, currentFg.updatedAtEpochMs, currentFg.refireEpochMs, now, isCanonical = true, session = currentFg)
+                                    )
+                                    return
+                                }
+                            }
+
+                            if (!targetSessionId.isNullOrBlank() && currentFg.sessionId == targetSessionId) {
+                                if (targetSessionVersion <= 0L || targetSessionVersion != currentFg.sessionVersion) {
+                                    return
+                                }
+                            }
+
+                            if (targetSessionId.isNullOrBlank() || targetSessionVersion <= 0L) {
+                                return
+                            }
+
+                            performCleanup(appContext, targetSessionId, targetSessionVersion)
+                        }
+                    }
+                }
+                is com.sysadmindoc.alarmclock.domain.session.CanonicalBridgeResolution.Inactive -> {
+                    performCleanup(appContext, targetSessionId, targetSessionVersion)
+                }
+            }
+        }
+
+        private fun performCleanup(
+            appContext: Context,
+            targetSessionId: String? = null,
+            targetSessionVersion: Long = 0L
+        ) {
             appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .clear()
                 .apply()
             val alarmManager = appContext.getSystemService(AlarmManager::class.java)
-            alarmManager?.cancel(pendingIntent(appContext, 0L, 0L))
+            alarmManager?.cancel(pendingIntent(appContext, 0L, 0L, targetSessionId, targetSessionVersion))
+            if (!targetSessionId.isNullOrEmpty()) {
+                alarmManager?.cancel(pendingIntent(appContext, 0L, 0L))
+            }
             appContext.getSystemService(NotificationManager::class.java)
                 ?.cancel(NOTIFICATION_ID)
+        }
+
+        private fun resolveBridge(context: Context): com.sysadmindoc.alarmclock.domain.session.CanonicalBridgeResolution {
+            val appContext = context.applicationContext
+            return runCatching {
+                testCanonicalBridgeResolutionOverride?.let { return it() }
+                testCanonicalBridgeProvider?.let { provider ->
+                    val b = provider()
+                    return if (b != null && b.isBridgeActive()) {
+                        com.sysadmindoc.alarmclock.domain.session.CanonicalBridgeResolution.Active(b)
+                    } else {
+                        com.sysadmindoc.alarmclock.domain.session.CanonicalBridgeResolution.Inactive
+                    }
+                }
+                val app = appContext as? AlarmClockApp
+                app?.testCanonicalBridgeAuthorityOverride?.let { auth ->
+                    if (!auth.isBridgeActive()) {
+                        return com.sysadmindoc.alarmclock.domain.session.CanonicalBridgeResolution.Inactive
+                    }
+                }
+                com.sysadmindoc.alarmclock.domain.session.resolveCanonicalBridge(
+                    context = appContext,
+                    testBridgeProvider = testCanonicalBridgeProvider,
+                    testResolutionOverride = testCanonicalBridgeResolutionOverride
+                )
+            }.getOrDefault(com.sysadmindoc.alarmclock.domain.session.CanonicalBridgeResolution.DependencyFailure("RESOLVE_BRIDGE_EXCEPTION"))
+        }
+
+        @androidx.annotation.VisibleForTesting
+        internal var testClockProvider: (() -> Triple<Long, Long, Long>)? = null
+
+        private fun getCanonicalFgElection(
+            context: Context,
+            bridge: com.sysadmindoc.alarmclock.domain.session.AlarmSessionRuntimeBridge
+        ): com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult {
+            val (now, elapsed, bootCount) = testClockProvider?.invoke() ?: run {
+                val wall = System.currentTimeMillis()
+                val el = android.os.SystemClock.elapsedRealtime()
+                val rawBoot = runCatching {
+                    android.provider.Settings.Global.getLong(context.contentResolver, android.provider.Settings.Global.BOOT_COUNT, 0L)
+                }.getOrDefault(0L)
+                Triple(wall, el, rawBoot)
+            }
+            return runBlocking {
+                bridge.projectForegroundOwnerReadOnly(now, elapsed, bootCount)
+            }
+        }
+
+        private fun isCanonicalSessionActive(context: Context): Boolean {
+            val appContext = context.applicationContext
+            return resolveBridge(appContext) is com.sysadmindoc.alarmclock.domain.session.CanonicalBridgeResolution.Active
         }
 
         private fun scheduleNextUpdate(
             context: Context,
             startAtMillis: Long,
             endAtMillis: Long,
-            now: Long
+            now: Long,
+            sessionId: String? = null,
+            sessionVersion: Long = 0L
         ) {
             val delay = if (Build.VERSION.SDK_INT >= ANDROID_16_API) {
                 SnoozeCountdownTiming.millisUntilNextRefresh(now, endAtMillis)
@@ -85,7 +285,7 @@ class SnoozeCountdownReceiver : BroadcastReceiver() {
 
             val alarmManager = context.getSystemService(AlarmManager::class.java) ?: return
             val triggerAtMillis = now + delay
-            val updateIntent = pendingIntent(context, startAtMillis, endAtMillis)
+            val updateIntent = pendingIntent(context, startAtMillis, endAtMillis, sessionId, sessionVersion)
             try {
                 if (canScheduleExactAlarms(alarmManager)) {
                     alarmManager.setExactAndAllowWhileIdle(
@@ -117,16 +317,28 @@ class SnoozeCountdownReceiver : BroadcastReceiver() {
         private fun pendingIntent(
             context: Context,
             startAtMillis: Long,
-            endAtMillis: Long
+            endAtMillis: Long,
+            sessionId: String? = null,
+            sessionVersion: Long = 0L
         ): PendingIntent {
             val intent = Intent(ACTION_SNOOZE_COUNTDOWN_UPDATE).apply {
                 setPackage(context.packageName)
                 putExtra(EXTRA_START_AT, startAtMillis)
                 putExtra(EXTRA_END_AT, endAtMillis)
+                if (!sessionId.isNullOrEmpty()) {
+                    putExtra(EXTRA_SESSION_ID, sessionId)
+                    putExtra(EXTRA_SESSION_VERSION, sessionVersion)
+                    data = android.net.Uri.parse("acx://snooze_countdown/$sessionId?v=$sessionVersion")
+                }
+            }
+            val requestCode = if (!sessionId.isNullOrEmpty()) {
+                (Objects.hash(sessionId, sessionVersion) and 0x7FFFFFFF)
+            } else {
+                REQUEST_CODE
             }
             return PendingIntent.getBroadcast(
                 context,
-                REQUEST_CODE,
+                requestCode,
                 intent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
@@ -152,10 +364,21 @@ class SnoozeCountdownReceiver : BroadcastReceiver() {
             context: Context,
             startAtMillis: Long,
             endAtMillis: Long,
-            now: Long
+            now: Long,
+            isCanonical: Boolean = false,
+            session: AlarmSessionEntity? = null
         ): Notification = if (Build.VERSION.SDK_INT >= ANDROID_16_API) {
-            buildAndroid16Notification(context, startAtMillis, endAtMillis, now)
+            buildAndroid16Notification(context, startAtMillis, endAtMillis, now, isCanonical, session)
         } else {
+            val publicNotification = NotificationCompat.Builder(context, CHANNEL_SNOOZE_COUNTDOWN)
+                .setSmallIcon(R.drawable.ic_alarm)
+                .setContentTitle(AlarmPublicText.GENERIC_ALARM_LABEL)
+                .setContentText(AlarmPublicText.GENERIC_ALARM_LABEL)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .build()
+
             NotificationCompat.Builder(context, CHANNEL_SNOOZE_COUNTDOWN)
                 .setSmallIcon(R.drawable.ic_alarm)
                 .setContentTitle(context.getString(R.string.notif_snooze_countdown_title))
@@ -174,8 +397,9 @@ class SnoozeCountdownReceiver : BroadcastReceiver() {
                 .setUsesChronometer(true)
                 .setChronometerCountDown(true)
                 .setCategory(NotificationCompat.CATEGORY_PROGRESS)
-                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-                .setContentIntent(openAppPendingIntent(context))
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .setPublicVersion(publicNotification)
+                .setContentIntent(openAppPendingIntent(context, session, isCanonical))
                 .setSilent(true)
                 .build()
         }
@@ -185,8 +409,18 @@ class SnoozeCountdownReceiver : BroadcastReceiver() {
             context: Context,
             startAtMillis: Long,
             endAtMillis: Long,
-            now: Long
+            now: Long,
+            isCanonical: Boolean = false,
+            session: AlarmSessionEntity? = null
         ): Notification {
+            val publicNotification = Notification.Builder(context, CHANNEL_SNOOZE_COUNTDOWN)
+                .setSmallIcon(R.drawable.ic_alarm)
+                .setContentTitle(AlarmPublicText.GENERIC_ALARM_LABEL)
+                .setContentText(AlarmPublicText.GENERIC_ALARM_LABEL)
+                .setCategory(Notification.CATEGORY_PROGRESS)
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .build()
+
             val builder = Notification.Builder(context, CHANNEL_SNOOZE_COUNTDOWN)
                 .setSmallIcon(R.drawable.ic_alarm)
                 .setContentTitle(context.getString(R.string.notif_snooze_countdown_title))
@@ -205,8 +439,9 @@ class SnoozeCountdownReceiver : BroadcastReceiver() {
                 .setUsesChronometer(true)
                 .setChronometerCountDown(true)
                 .setCategory(Notification.CATEGORY_PROGRESS)
-                .setVisibility(Notification.VISIBILITY_PUBLIC)
-                .setContentIntent(openAppPendingIntent(context))
+                .setVisibility(Notification.VISIBILITY_PRIVATE)
+                .setPublicVersion(publicNotification)
+                .setContentIntent(openAppPendingIntent(context, session, isCanonical))
                 .setStyle(
                     LiveUpdateCountdown.progressStyle(
                         context = context,
@@ -214,11 +449,42 @@ class SnoozeCountdownReceiver : BroadcastReceiver() {
                         trackerIcon = R.drawable.ic_alarm
                     )
                 )
-            PromotedOngoingNotification.request(builder)
+            if (!isCanonical) {
+                PromotedOngoingNotification.request(builder)
+            }
             return builder.build()
         }
 
-        private fun openAppPendingIntent(context: Context): PendingIntent {
+        private fun openAppPendingIntent(
+            context: Context,
+            session: AlarmSessionEntity? = null,
+            isCanonical: Boolean = false
+        ): PendingIntent {
+            if (isCanonical) {
+                val target = session ?: when (val res = resolveBridge(context)) {
+                    is com.sysadmindoc.alarmclock.domain.session.CanonicalBridgeResolution.Active -> {
+                        when (val election = getCanonicalFgElection(context, res.bridge)) {
+                            is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.ForegroundOwner -> election.session
+                            else -> null
+                        }
+                    }
+                    else -> null
+                }
+                if (target != null) {
+                    val envelope = AlarmFireDismissContract.CanonicalEnvelope.fromSession(target)
+                    return AlarmFireDismissContract.firingFullScreenPendingIntent(
+                        context = context,
+                        alarmId = target.alarmId,
+                        scheduledAt = target.scheduledTargetEpochMs,
+                        fireId = target.fireId,
+                        firedAt = target.createdAtEpochMs,
+                        kind = "snooze_countdown",
+                        canonicalEnvelope = envelope,
+                        alarmState = target.sessionState,
+                        refireAt = target.refireEpochMs
+                    )
+                }
+            }
             val intent = Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP
             }
@@ -244,24 +510,71 @@ class SnoozeCountdownReceiver : BroadcastReceiver() {
         if (intent?.action != ACTION_SNOOZE_COUNTDOWN_UPDATE) return
 
         val appContext = context.applicationContext
-        val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val storedEnd = prefs.getLong(PREF_END_AT, 0L)
-        val endAtMillis = intent.getLongExtra(EXTRA_END_AT, storedEnd)
-        val storedStart = prefs.getLong(PREF_START_AT, 0L)
-        val startAtMillis = intent.getLongExtra(EXTRA_START_AT, storedStart)
-        if (endAtMillis <= 0L || storedEnd != endAtMillis) return
+        val now = testClockProvider?.invoke()?.first ?: System.currentTimeMillis()
 
-        val now = System.currentTimeMillis()
-        if (endAtMillis <= now) {
-            cancel(appContext)
-            return
+        val incomingSessionId = intent.getStringExtra(EXTRA_SESSION_ID)
+        val incomingSessionVersion = intent.getLongExtra(EXTRA_SESSION_VERSION, 0L)
+
+        when (val resolution = resolveBridge(appContext)) {
+            is com.sysadmindoc.alarmclock.domain.session.CanonicalBridgeResolution.DependencyFailure -> {
+                // DependencyFailure: notify/cancel/prefs変更を禁止。
+                return
+            }
+            is com.sysadmindoc.alarmclock.domain.session.CanonicalBridgeResolution.Active -> {
+                val activeBridge = resolution.bridge
+                if (incomingSessionId.isNullOrBlank() || incomingSessionVersion <= 0L) {
+                    // Reject update if incoming identity is missing/invalid
+                    return
+                }
+                when (val election = getCanonicalFgElection(appContext, activeBridge)) {
+                    is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.BlockedByUnknownOrQuarantine,
+                    is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.InactiveBridge -> {
+                        // Unknown/Quarantine: notify/cancel/prefs変更を禁止。
+                        return
+                    }
+                    is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.NoForegroundOwner -> {
+                        cancel(appContext, incomingSessionId, incomingSessionVersion)
+                        return
+                    }
+                    is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.ForegroundOwner -> {
+                        val canonicalSession = election.session
+                        if (canonicalSession.sessionId != incomingSessionId || canonicalSession.sessionVersion != incomingSessionVersion) {
+                            return
+                        }
+                        if (canonicalSession.sessionState != "SNOOZED" || canonicalSession.refireEpochMs <= now) {
+                            cancel(appContext, canonicalSession.sessionId, canonicalSession.sessionVersion)
+                            return
+                        }
+                        val startAtMillis = canonicalSession.updatedAtEpochMs
+                        val endAtMillis = canonicalSession.refireEpochMs
+                        createChannel(appContext)
+                        appContext.getSystemService(NotificationManager::class.java)?.notify(
+                            NOTIFICATION_ID,
+                            buildNotification(appContext, startAtMillis, endAtMillis, now, isCanonical = true, session = canonicalSession)
+                        )
+                    }
+                }
+            }
+            is com.sysadmindoc.alarmclock.domain.session.CanonicalBridgeResolution.Inactive -> {
+                val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                val storedEnd = prefs.getLong(PREF_END_AT, 0L)
+                val endAtMillis = intent.getLongExtra(EXTRA_END_AT, storedEnd)
+                val storedStart = prefs.getLong(PREF_START_AT, 0L)
+                val startAtMillis = intent.getLongExtra(EXTRA_START_AT, storedStart)
+                if (endAtMillis <= 0L || storedEnd != endAtMillis) return
+
+                if (endAtMillis <= now) {
+                    cancel(appContext)
+                    return
+                }
+
+                createChannel(appContext)
+                appContext.getSystemService(NotificationManager::class.java)?.notify(
+                    NOTIFICATION_ID,
+                    buildNotification(appContext, startAtMillis, endAtMillis, now, isCanonical = false)
+                )
+                scheduleNextUpdate(appContext, startAtMillis, endAtMillis, now)
+            }
         }
-
-        createChannel(appContext)
-        appContext.getSystemService(NotificationManager::class.java)?.notify(
-            NOTIFICATION_ID,
-            buildNotification(appContext, startAtMillis, endAtMillis, now)
-        )
-        scheduleNextUpdate(appContext, startAtMillis, endAtMillis, now)
     }
 }

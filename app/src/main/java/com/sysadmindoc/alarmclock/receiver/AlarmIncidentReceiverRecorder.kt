@@ -52,6 +52,31 @@ internal var testOnIncidentRecordedCompletion: ((List<ReceiverAlarmIncident>) ->
 @org.jetbrains.annotations.VisibleForTesting
 internal var testIncidentRepository: com.sysadmindoc.alarmclock.data.repository.AlarmIncidentRepository? = null
 
+internal suspend fun recordAlarmIncidentsDirect(
+    context: Context,
+    events: List<ReceiverAlarmIncident>
+) {
+    val repository = testIncidentRepository ?: EntryPointAccessors.fromApplication(
+        context.applicationContext,
+        AlarmClockApp.AppEntryPoint::class.java
+    ).alarmIncidentRepository()
+
+    events.forEach { event ->
+        repository.record(
+            alarmId = event.alarmId,
+            fireId = event.fireId.ifBlank {
+                AlarmIncidentEvent.fireIdFor(event.alarmId, event.scheduledAt)
+            },
+            scheduledAt = event.scheduledAt,
+            type = event.type,
+            status = event.status,
+            reasonCode = event.reasonCode,
+            source = event.source
+        )
+    }
+    runCatching { testOnIncidentRecordedCompletion?.invoke(events) }
+}
+
 internal fun BroadcastReceiver.recordAlarmIncidentsAsync(
     context: Context,
     events: List<ReceiverAlarmIncident>
@@ -59,25 +84,7 @@ internal fun BroadcastReceiver.recordAlarmIncidentsAsync(
     val pending = try { goAsync() } catch (_: Exception) { null }
     CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
         try {
-            val repository = testIncidentRepository ?: EntryPointAccessors.fromApplication(
-                context.applicationContext,
-                AlarmClockApp.AppEntryPoint::class.java
-            ).alarmIncidentRepository()
-
-            events.forEach { event ->
-                repository.record(
-                    alarmId = event.alarmId,
-                    fireId = event.fireId.ifBlank {
-                        AlarmIncidentEvent.fireIdFor(event.alarmId, event.scheduledAt)
-                    },
-                    scheduledAt = event.scheduledAt,
-                    type = event.type,
-                    status = event.status,
-                    reasonCode = event.reasonCode,
-                    source = event.source
-                )
-            }
-            runCatching { testOnIncidentRecordedCompletion?.invoke(events) }
+            recordAlarmIncidentsDirect(context, events)
         } finally {
             pending?.finish()
         }

@@ -6,6 +6,7 @@ import android.content.Intent
 import android.util.Log
 import androidx.annotation.VisibleForTesting
 import androidx.core.os.UserManagerCompat
+import androidx.room.withTransaction
 import com.sysadmindoc.alarmclock.data.local.AlarmDatabase
 import com.sysadmindoc.alarmclock.worker.AlarmHealthWorker
 import kotlinx.coroutines.CoroutineScope
@@ -81,6 +82,15 @@ class DirectBootUnlockReceiver : BroadcastReceiver() {
                 }
             }
         }
+    }
+
+    internal sealed class QuickDeWitnessSettlementResult {
+        data object NoMatchingWitness : QuickDeWitnessSettlementResult()
+        data class Settled(
+            val receipt: com.sysadmindoc.alarmclock.data.local.entity.DirectBootOccurrenceReceipt,
+            val deRecordRetired: Boolean
+        ) : QuickDeWitnessSettlementResult()
+        data class BlockedFailClosed(val reason: String) : QuickDeWitnessSettlementResult()
     }
 
     companion object {
@@ -941,11 +951,251 @@ class DirectBootUnlockReceiver : BroadcastReceiver() {
         }
 
         @VisibleForTesting
+        internal var quickPreDeRetireHookSeam: (() -> Unit)? = null
+
+        internal suspend fun settleQuickDeliveryWitnessWithRoomReceipt(
+            deContext: Context,
+            database: AlarmDatabase,
+            alarmId: Long,
+            triggerTime: Long,
+            nowWallClockMs: Long
+        ): QuickDeWitnessSettlementResult {
+            if (alarmId <= 0L || triggerTime <= 0L) {
+                return QuickDeWitnessSettlementResult.NoMatchingWitness
+            }
+            return recoveryMutex.withLock {
+                val currentRestoreEpoch = runCatching {
+                    database.scheduleAuthorityDao().getMetaById(1)?.restoreEpoch
+                }.getOrNull()
+
+                val matchingDeRecord = when (val ledgerState = DirectBootDeliveryLedger.readUnacknowledgedRecords(deContext)) {
+                    is LedgerStorageState.Absent,
+                    is LedgerStorageState.ValidEmpty -> return@withLock QuickDeWitnessSettlementResult.NoMatchingWitness
+                    is LedgerStorageState.ValidWithRecords -> {
+                        val candidates = ledgerState.records.filter {
+                            it.kind == DirectBootDeliveryRecord.KIND_QUICK &&
+                                it.alarmId == alarmId &&
+                                it.triggerTime == triggerTime &&
+                                it.generation == 0 &&
+                                it.instanceToken.isEmpty() &&
+                                it.provenance != DirectBootDeliveryRecord.PROVENANCE_LEGACY_DELIVERY &&
+                                DirectBootDeliveryRecord.isValidQuickRecordId(
+                                    recordId = it.recordId,
+                                    alarmId = alarmId,
+                                    triggerTime = triggerTime,
+                                    restoreEpoch = it.restoreEpoch,
+                                    schemaVersion = it.schemaVersion,
+                                    allowLegacyRead = true
+                                )
+                        }
+                        when {
+                            candidates.isEmpty() ->
+                                return@withLock QuickDeWitnessSettlementResult.NoMatchingWitness
+                            candidates.size == 1 -> candidates.single()
+                            else -> {
+                                val epochFiltered = candidates.filter {
+                                    com.sysadmindoc.alarmclock.data.local.entity.DirectBootOccurrenceReceipt
+                                        .isQuickEpochCompatible(it.restoreEpoch, currentRestoreEpoch)
+                                }
+                                if (epochFiltered.size != 1) {
+                                    return@withLock QuickDeWitnessSettlementResult.BlockedFailClosed(
+                                        "Ambiguous multiple Quick DE records (${candidates.size}) for alarmId=$alarmId triggerTime=$triggerTime"
+                                    )
+                                }
+                                epochFiltered.single()
+                            }
+                        }
+                    }
+                    is LedgerStorageState.Corrupt -> {
+                        return@withLock QuickDeWitnessSettlementResult.BlockedFailClosed(
+                            "DE DeliveryLedger is corrupt: ${ledgerState.reason}"
+                        )
+                    }
+                    is LedgerStorageState.UnsupportedSchema -> {
+                        return@withLock QuickDeWitnessSettlementResult.BlockedFailClosed(
+                            "DE DeliveryLedger unsupported schema version ${ledgerState.foundVersion}"
+                        )
+                    }
+                }
+
+                val legacyOccurrenceKey = "quick_${alarmId}_trig_${triggerTime}"
+                val epochOccurrenceKey = com.sysadmindoc.alarmclock.data.local.entity.DirectBootOccurrenceReceipt
+                    .quickOccurrenceKey(alarmId, triggerTime, matchingDeRecord.restoreEpoch)
+                val payloadHash = com.sysadmindoc.alarmclock.data.local.entity.DirectBootOccurrenceReceipt.calculateCanonicalPayloadHash(
+                    sourceRecordId = matchingDeRecord.recordId,
+                    recordType = "QUICK_DELIVERED",
+                    alarmId = alarmId,
+                    triggerTime = triggerTime,
+                    generation = 0,
+                    instanceToken = "",
+                    restoreEpoch = matchingDeRecord.restoreEpoch
+                )
+
+                fun isSameQuickReceiptIdentity(
+                    existing: com.sysadmindoc.alarmclock.data.local.entity.DirectBootOccurrenceReceipt
+                ): Boolean {
+                    return existing.sourceRecordId == matchingDeRecord.recordId &&
+                        existing.recordType == "QUICK_DELIVERED" &&
+                        existing.alarmId == alarmId &&
+                        existing.triggerTime == triggerTime &&
+                        existing.generation == 0 &&
+                        existing.instanceToken.isEmpty() &&
+                        existing.restoreEpoch == matchingDeRecord.restoreEpoch &&
+                        existing.sourcePayloadHash == payloadHash &&
+                        existing.consumerOutcome == "CONSUMED_DELIVERED_QUICK"
+                }
+
+                // Sub-option C3-A conflict-free PK resolution:
+                // - Use legacyOccurrenceKey ("quick_<id>_trig_<t>") when unoccupied or occupied by the same restoreEpoch.
+                // - Fall back to epochOccurrenceKey ("quick_<id>_epoch<e>_trig_<t>") when a different restoreEpoch occupies legacyOccurrenceKey.
+                val receiptDao = database.directBootOccurrenceReceiptDao()
+                val committedReceipt = try {
+                    database.withTransaction {
+                        val existingLegacy = receiptDao.findByOccurrenceKey(legacyOccurrenceKey)
+                        val targetKey = when {
+                            existingLegacy == null -> legacyOccurrenceKey
+                            existingLegacy.restoreEpoch == matchingDeRecord.restoreEpoch -> legacyOccurrenceKey
+                            epochOccurrenceKey != legacyOccurrenceKey -> epochOccurrenceKey
+                            else -> return@withTransaction null
+                        }
+                        val existingAtTarget = if (targetKey == legacyOccurrenceKey) {
+                            existingLegacy
+                        } else {
+                            receiptDao.findByOccurrenceKey(targetKey)
+                        }
+                        if (existingAtTarget != null) {
+                            if (!isSameQuickReceiptIdentity(existingAtTarget)) {
+                                return@withTransaction null
+                            }
+                            existingAtTarget
+                        } else {
+                            val newReceipt = com.sysadmindoc.alarmclock.data.local.entity.DirectBootOccurrenceReceipt(
+                                occurrenceKey = targetKey,
+                                sourceRecordId = matchingDeRecord.recordId,
+                                recordType = "QUICK_DELIVERED",
+                                alarmId = alarmId,
+                                triggerTime = triggerTime,
+                                generation = 0,
+                                instanceToken = "",
+                                restoreEpoch = matchingDeRecord.restoreEpoch,
+                                sourcePayloadHash = payloadHash,
+                                consumerOutcome = "CONSUMED_DELIVERED_QUICK",
+                                completionSequence = 0L,
+                                completedAt = nowWallClockMs
+                            )
+                            receiptDao.insert(newReceipt)
+                            newReceipt
+                        }
+                    }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    return@withLock QuickDeWitnessSettlementResult.BlockedFailClosed(
+                        "Room Quick receipt commit failed: ${e.message}"
+                    )
+                } ?: return@withLock QuickDeWitnessSettlementResult.BlockedFailClosed(
+                    "Room Quick receipt payload conflict for $legacyOccurrenceKey"
+                )
+
+                val readback = try {
+                    receiptDao.findByOccurrenceKey(committedReceipt.occurrenceKey)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    return@withLock QuickDeWitnessSettlementResult.BlockedFailClosed(
+                        "Room Quick receipt readback threw: ${e.message}"
+                    )
+                }
+                if (readback == null || readback != committedReceipt) {
+                    return@withLock QuickDeWitnessSettlementResult.BlockedFailClosed(
+                        "Room Quick receipt readback mismatch for ${committedReceipt.occurrenceKey}"
+                    )
+                }
+
+                try {
+                    quickPreDeRetireHookSeam?.invoke()
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    return@withLock QuickDeWitnessSettlementResult.BlockedFailClosed(
+                        "Quick DE retirement interrupted after Room receipt: ${t.message}"
+                    )
+                }
+
+                var payloadMismatchReason: String? = null
+                val deRetired = synchronized(DirectBootDeliveryLedger.storageLock) {
+                    when (val currentState = DirectBootDeliveryLedger.inspectStorageState(deContext)) {
+                        is LedgerStorageState.Absent,
+                        is LedgerStorageState.ValidEmpty -> true
+                        is LedgerStorageState.Corrupt -> return@synchronized false
+                        is LedgerStorageState.UnsupportedSchema -> return@synchronized false
+                        is LedgerStorageState.ValidWithRecords -> {
+                            val liveRecord = currentState.records.firstOrNull { it.recordId == matchingDeRecord.recordId }
+                            if (liveRecord == null) {
+                                true
+                            } else {
+                                val recomputedHash = com.sysadmindoc.alarmclock.data.local.entity.DirectBootOccurrenceReceipt.calculateCanonicalPayloadHash(
+                                    sourceRecordId = liveRecord.recordId,
+                                    recordType = "QUICK_DELIVERED",
+                                    alarmId = liveRecord.alarmId,
+                                    triggerTime = liveRecord.triggerTime,
+                                    generation = liveRecord.generation,
+                                    instanceToken = liveRecord.instanceToken,
+                                    restoreEpoch = liveRecord.restoreEpoch
+                                )
+                                val matchesCommittedReceipt =
+                                    liveRecord.kind == DirectBootDeliveryRecord.KIND_QUICK &&
+                                        liveRecord.alarmId == readback.alarmId &&
+                                        liveRecord.triggerTime == readback.triggerTime &&
+                                        liveRecord.generation == readback.generation &&
+                                        liveRecord.instanceToken == readback.instanceToken &&
+                                        liveRecord.restoreEpoch == readback.restoreEpoch &&
+                                        liveRecord.deliveredAt == matchingDeRecord.deliveredAt &&
+                                        liveRecord.provenance == matchingDeRecord.provenance &&
+                                        liveRecord.provenance != DirectBootDeliveryRecord.PROVENANCE_LEGACY_DELIVERY &&
+                                        recomputedHash == readback.sourcePayloadHash
+                                if (!matchesCommittedReceipt) {
+                                    payloadMismatchReason =
+                                        "Live DE Quick record ${liveRecord.recordId} payload changed before retirement"
+                                    return@synchronized false
+                                }
+                                val remaining = currentState.records.filterNot { it.recordId == matchingDeRecord.recordId }
+                                val newPayload = DirectBootDeliveryLedger.serializeRecordsToJson(remaining)
+                                val committed = try {
+                                    DirectBootDeliveryLedger.commitSeam(
+                                        DirectBootDeliveryLedger.getDePrefs(deContext),
+                                        newPayload
+                                    )
+                                } catch (_: Exception) {
+                                    false
+                                }
+                                committed && DirectBootDeliveryLedger.getRawPayload(deContext) == newPayload
+                            }
+                        }
+                    }
+                }
+
+                if (!deRetired) {
+                    return@withLock QuickDeWitnessSettlementResult.BlockedFailClosed(
+                        payloadMismatchReason
+                            ?: "Quick DE record retirement failed after Room receipt commit for ${matchingDeRecord.recordId}"
+                    )
+                }
+
+                QuickDeWitnessSettlementResult.Settled(
+                    receipt = readback,
+                    deRecordRetired = true
+                )
+            }
+        }
+
+        @VisibleForTesting
         internal fun resetSeamsForTesting() {
             timeoutMsSeam = DEFAULT_UNLOCK_TIMEOUT_MS
             preConsumerHookSeam = {}
             onConsumerFinishedSeam = {}
             onExecutionTerminatedSeam = {}
+            quickPreDeRetireHookSeam = null
         }
     }
 }

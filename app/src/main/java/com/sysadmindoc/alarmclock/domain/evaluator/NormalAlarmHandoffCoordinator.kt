@@ -378,7 +378,7 @@ class NormalAlarmHandoffCoordinator(
             )
         }
 
-        if (request.effectiveNormalAutoSilenceMinutes <= 0) {
+        if (request.effectiveNormalAutoSilenceMinutes < 0) {
             return NormalAlarmHandoffResult(
                 outcome = NormalAlarmHandoffOutcome.REJECTED_UNSUPPORTED_STATUS,
                 diagnosticDetail = "Invalid effective normal auto-silence duration: ${request.effectiveNormalAutoSilenceMinutes}",

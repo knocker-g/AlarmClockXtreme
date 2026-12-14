@@ -22,10 +22,12 @@ import com.sysadmindoc.alarmclock.directboot.outputauthority.SharedOutputAuthori
 import com.sysadmindoc.alarmclock.domain.AlarmScheduler
 import com.sysadmindoc.alarmclock.domain.ScheduleAuthorityBootstrapAdapter
 import com.sysadmindoc.alarmclock.domain.ScheduleOutcome
+import com.sysadmindoc.alarmclock.domain.session.SessionRuntimeBridgeAuthority
 import com.sysadmindoc.alarmclock.receiver.AlarmReceiver
 import com.sysadmindoc.alarmclock.receiver.outputAuthorityGateSeam
 import com.sysadmindoc.alarmclock.receiver.roomReceiptCheckerSeam
 import com.sysadmindoc.alarmclock.receiver.testAlarmRepository
+import com.sysadmindoc.alarmclock.receiver.testCanonicalBridgeAuthorityOverride
 import com.sysadmindoc.alarmclock.receiver.testIncidentRepository
 import com.sysadmindoc.alarmclock.receiver.testIssuedOccurrenceDao
 import com.sysadmindoc.alarmclock.receiver.testOnIncidentRecordedCompletion
@@ -36,6 +38,7 @@ import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.spyk
+import io.mockk.verify
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
@@ -92,6 +95,9 @@ class Kno166NaturalDeliveryLedgerR2BTest {
         gate = SharedOutputAuthorityGate(bootCount = 12L, processSessionToken = "proc-r2b")
         gate.isEnabled = false
         outputAuthorityGateSeam = gate
+        testCanonicalBridgeAuthorityOverride = mockk<SessionRuntimeBridgeAuthority> {
+            every { isBridgeActive() } returns false
+        }
         testIncidentRepository = mockk<AlarmIncidentRepository>(relaxed = true)
     }
 
@@ -107,6 +113,7 @@ class Kno166NaturalDeliveryLedgerR2BTest {
         AlarmServiceCallbackPolicy.defaultTracker.resetState()
         AlarmFullScreenFallback.clearForTesting()
 
+        testCanonicalBridgeAuthorityOverride = null
         testIncidentRepository = null
         testAlarmRepository = null
         testIssuedOccurrenceDao = null
@@ -676,14 +683,113 @@ class Kno166NaturalDeliveryLedgerR2BTest {
                 legacyWon.get() + v2Won.get() <= 1
             )
         }
+
+        // 4. KIND_QUICK single-commit atomicity check (must execute AT MOST 1 commit() for ledger+claim)
+        clearAllStorageAndSeams()
+        gate = SharedOutputAuthorityGate(bootCount = 12L, processSessionToken = "proc-r2b-quick")
+        gate.isEnabled = true
+        outputAuthorityGateSeam = gate
+        testCanonicalBridgeAuthorityOverride = SessionRuntimeBridgeAuthority.createTestActiveAuthority()
+
+        val commitCount = AtomicInteger(0)
+        val recordedPutKeys = mutableListOf<String>()
+        val realPrefs = dePrefs()
+        val failNextCommitForPartialKey = AtomicInteger(0)
+        val wrappedPrefs = object : android.content.SharedPreferences by realPrefs {
+            override fun edit(): android.content.SharedPreferences.Editor {
+                val realEditor = realPrefs.edit()
+                return object : android.content.SharedPreferences.Editor by realEditor {
+                    override fun putString(key: String?, value: String?): android.content.SharedPreferences.Editor {
+                        if (key != null) recordedPutKeys += key
+                        if (failNextCommitForPartialKey.get() == 1 &&
+                            key == DirectBootLegacyClaimStore.KEY_LEGACY_CLAIM_STORE_PAYLOAD
+                        ) {
+                            // Drop second key write to simulate partial single-key write failure
+                            return this
+                        }
+                        realEditor.putString(key, value)
+                        return this
+                    }
+
+                    override fun commit(): Boolean {
+                        commitCount.incrementAndGet()
+                        return realEditor.commit()
+                    }
+                }
+            }
+        }
+        val wrappedDeCtx = object : android.content.ContextWrapper(deContext) {
+            override fun getSharedPreferences(name: String?, mode: Int): android.content.SharedPreferences =
+                if (name == DirectBootLegacyClaimStore.PREFS_NAME) wrappedPrefs else super.getSharedPreferences(name, mode)
+        }
+        val quickSpyCtx = object : android.content.ContextWrapper(ceContext) {
+            override fun getApplicationContext(): Context = ceContext.applicationContext
+            override fun createDeviceProtectedStorageContext(): Context = wrappedDeCtx
+            override fun startForegroundService(service: Intent?): ComponentName? {
+                startedIntents += service!!
+                return ComponentName(ceContext, AlarmService::class.java)
+            }
+        }
+        val quickStartCountBefore = startedIntents.size
+        val quickTrigger4901 = baseTime + 9_000_000L
+        AlarmReceiver().onReceive(quickSpyCtx, Intent("com.sysadmindoc.alarmclock.ALARM_FIRED").apply {
+            putExtra(AlarmScheduler.EXTRA_ALARM_ID, 4901L)
+            putExtra(AlarmScheduler.EXTRA_SCHEDULED_AT, quickTrigger4901)
+            putExtra(AlarmScheduler.EXTRA_QUICK_ALARM, true)
+        })
+        assertEquals(
+            "KIND_QUICK cross-lane claim (Ledger + ClaimStore) MUST persist in ONE single SharedPreferences.Editor.commit()",
+            1,
+            commitCount.get()
+        )
+        assertEquals(
+            "KIND_QUICK atomic commit must start AlarmService",
+            quickStartCountBefore + 1,
+            startedIntents.size
+        )
+        assertTrue(
+            "Single commit must write DeliveryLedger key",
+            recordedPutKeys.contains(DirectBootDeliveryLedger.KEY_DELIVERY_LEDGER_PAYLOAD)
+        )
+        assertTrue(
+            "Single commit must write LegacyClaimStore key",
+            recordedPutKeys.contains(DirectBootLegacyClaimStore.KEY_LEGACY_CLAIM_STORE_PAYLOAD)
+        )
+        val ledgerAfterQuick = DirectBootDeliveryLedger.readUnacknowledgedRecords(deContext) as? LedgerStorageState.ValidWithRecords
+        assertNotNull("DeliveryLedger readback must contain Quick record", ledgerAfterQuick)
+        assertTrue(ledgerAfterQuick!!.records.any { it.alarmId == 4901L && it.kind == DirectBootDeliveryRecord.KIND_QUICK })
+        val claimAfterQuick = DirectBootLegacyClaimStore.inspectStorageState(deContext) as? LegacyClaimStorageState.ValidWithRecords
+        assertNotNull("LegacyClaimStore readback must contain Quick claim", claimAfterQuick)
+        assertTrue(claimAfterQuick!!.records.any { it.alarmId == 4901L && it.scheduledAt == quickTrigger4901 })
+
+        // Duplicate Quick occurrence rejection (must reject before commit)
+        val commitsBeforeDup = commitCount.get()
+        AlarmReceiver().onReceive(quickSpyCtx, Intent("com.sysadmindoc.alarmclock.ALARM_FIRED").apply {
+            putExtra(AlarmScheduler.EXTRA_ALARM_ID, 4901L)
+            putExtra(AlarmScheduler.EXTRA_SCHEDULED_AT, quickTrigger4901)
+            putExtra(AlarmScheduler.EXTRA_QUICK_ALARM, true)
+        })
+        assertEquals("Duplicate Quick occurrence MUST NOT start AlarmService", quickStartCountBefore + 1, startedIntents.size)
+        assertEquals("Duplicate Quick occurrence MUST NOT commit", commitsBeforeDup, commitCount.get())
+
+        // Partial single-key failure rejection (readback mismatch fails closed without starting service)
+        failNextCommitForPartialKey.set(1)
+        AlarmReceiver().onReceive(quickSpyCtx, Intent("com.sysadmindoc.alarmclock.ALARM_FIRED").apply {
+            putExtra(AlarmScheduler.EXTRA_ALARM_ID, 4902L)
+            putExtra(AlarmScheduler.EXTRA_SCHEDULED_AT, baseTime + 9_060_000L)
+            putExtra(AlarmScheduler.EXTRA_QUICK_ALARM, true)
+        })
+        failNextCommitForPartialKey.set(0)
+        assertEquals("Partial single-key failure MUST fail closed without starting AlarmService", quickStartCountBefore + 1, startedIntents.size)
     }
 
     // =========================================================================
     // r2b05: 14 Legacy + 2 V2 BOOT does not starve 3rd V2; mixed > 16 succeeds
     // =========================================================================
     @Test
-    fun r2b05_14LegacyPlus2V2Boot_allows3rdV2Delivery_andMixedNormalOccurrencesExceed16() {
+    fun r2b05_14LegacyPlus2V2Boot_allows3rdV2Delivery_andMixedNormalQuickRepeatingSnoozeExceeds16() {
         gate.isEnabled = false
+        testCanonicalBridgeAuthorityOverride = SessionRuntimeBridgeAuthority.createTestActiveAuthority()
         val (spyCtx, startedIntents) = spyServiceStartContext()
 
         for (i in 1..14) {
@@ -727,7 +833,7 @@ class Kno166NaturalDeliveryLedgerR2BTest {
         )
         assertTrue("3rd V2 transitionNormal must succeed (got $trans3)", trans3 is DeliveryTransitionResult.Confirmed)
 
-        // Mixed Normal + Repeating + Snooze > 16
+        // Mixed Normal + Repeating + Snooze + Quick > 16
         for (c in 1..4) {
             AlarmReceiver().onReceive(spyCtx, Intent("com.sysadmindoc.alarmclock.ALARM_FIRED").apply {
                 putExtra(AlarmScheduler.EXTRA_ALARM_ID, 5200L)
@@ -738,6 +844,7 @@ class Kno166NaturalDeliveryLedgerR2BTest {
             AlarmReceiver().onReceive(spyCtx, Intent("com.sysadmindoc.alarmclock.ALARM_FIRED").apply {
                 putExtra(AlarmScheduler.EXTRA_ALARM_ID, 5300L + q)
                 putExtra(AlarmScheduler.EXTRA_SCHEDULED_AT, baseTime + 5_000_000L + (q * 60_000L))
+                putExtra(AlarmScheduler.EXTRA_QUICK_ALARM, true)
             })
         }
         assertEquals(22, startedIntents.size)
