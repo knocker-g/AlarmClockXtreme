@@ -40,6 +40,9 @@ abstract class DurableOperationIntentDao {
     @Query("SELECT * FROM durable_operation_intent WHERE operationKind = 'CANCEL' AND phase IN ('PENDING', 'IN_FLIGHT') ORDER BY operationEpoch ASC")
     abstract suspend fun getUnresolvedCancellationIntents(): List<DurableOperationIntent>
 
+    @Query("SELECT * FROM durable_operation_intent WHERE operationKind = 'SNOOZE' ORDER BY operationEpoch ASC")
+    abstract suspend fun getSnoozeIntents(): List<DurableOperationIntent>
+
     @Query("UPDATE durable_operation_intent SET phase = :newPhase WHERE operationToken = :operationToken")
     abstract suspend fun updateIntentPhase(operationToken: String, newPhase: String): Int
 

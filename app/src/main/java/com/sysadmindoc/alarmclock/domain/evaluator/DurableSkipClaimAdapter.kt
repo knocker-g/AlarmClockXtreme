@@ -58,6 +58,9 @@ class DurableSkipClaimAdapter(
         expectedScheduledAt: Long,
         nowEpochMs: Long,
         expectedBaseTriggerTimeEpochMs: Long? = null,
+        expectedGeneration: Int? = null,
+        expectedRevision: Int? = null,
+        expectedRestoreEpoch: Long? = null,
         holidaySnapshotProvider: (LocalDate) -> HolidaySnapshot = { HolidaySnapshot() },
         holidayPolicyOverride: HolidayPolicy? = null,
         consumedOccurrenceKeys: Set<String> = emptySet(),
@@ -72,9 +75,11 @@ class DurableSkipClaimAdapter(
             val issuedDao = database.issuedOccurrenceDao()
             val durableDao = database.durableOperationIntentDao()
 
-            // 1. Re-read Alarm definition
+            // 1. Re-read Alarm definition — reject null, disabled, quick, and non-recurring one-time
             val alarm = alarmDao.getById(alarmId)
-            if (alarm == null || !alarm.isEnabled || alarm.isQuickAlarm) {
+            if (alarm == null || !alarm.isEnabled || alarm.isQuickAlarm || !alarm.isRecurringSchedule ||
+                alarm.scheduleKind == Alarm.SCHEDULE_KIND_ONE_TIME || alarm.repeatDays.isEmpty()
+            ) {
                 return@withTransaction DurableSkipClaimAdapterResult(
                     outcome = DurableSkipClaimAdapterOutcome.UNSUPPORTED_SCHEDULE,
                     alarmId = alarmId,
@@ -86,12 +91,96 @@ class DurableSkipClaimAdapter(
                 )
             }
 
+            // Reject if alarm has any active session across all active states (FIRING, SNOOZED, WAKE_CHECK_WAITING, WAKE_CHECK_ACTIVE)
+            val activeSessions = database.alarmSessionDao().getActiveSessionsForAlarm(alarmId)
+            if (activeSessions.isNotEmpty()) {
+                return@withTransaction DurableSkipClaimAdapterResult(
+                    outcome = DurableSkipClaimAdapterOutcome.ACTIVE_SESSION,
+                    alarmId = alarmId,
+                    expectedScheduledAt = expectedScheduledAt,
+                    updatedAlarm = null,
+                    issuedOccurrence = null,
+                    durableIntent = null,
+                    decisionReason = REASON_ACTIVE_SESSION
+                )
+            }
+
+            // Reject already consumed/admitted/activated occurrences
+            val existingOccurrences = issuedDao.getOccurrencesByAlarmAndScheduledAt(alarmId, expectedScheduledAt)
+            if (existingOccurrences.any { it.status == IssuedOccurrence.STATUS_ADMITTED || it.activatedAt != null }) {
+                return@withTransaction DurableSkipClaimAdapterResult(
+                    outcome = DurableSkipClaimAdapterOutcome.STALE_OCCURRENCE,
+                    alarmId = alarmId,
+                    expectedScheduledAt = expectedScheduledAt,
+                    updatedAlarm = null,
+                    issuedOccurrence = null,
+                    durableIntent = null,
+                    decisionReason = "OCCURRENCE_ALREADY_CONSUMED"
+                )
+            }
+
+            // Identity verification: reject generation or revision mismatch
+            if (expectedGeneration != null && expectedGeneration != alarm.generation) {
+                return@withTransaction DurableSkipClaimAdapterResult(
+                    outcome = DurableSkipClaimAdapterOutcome.STALE_OCCURRENCE,
+                    alarmId = alarmId,
+                    expectedScheduledAt = expectedScheduledAt,
+                    updatedAlarm = null,
+                    issuedOccurrence = null,
+                    durableIntent = null,
+                    decisionReason = "GENERATION_MISMATCH"
+                )
+            }
+            if (expectedRevision != null && expectedRevision != alarm.revision) {
+                return@withTransaction DurableSkipClaimAdapterResult(
+                    outcome = DurableSkipClaimAdapterOutcome.STALE_OCCURRENCE,
+                    alarmId = alarmId,
+                    expectedScheduledAt = expectedScheduledAt,
+                    updatedAlarm = null,
+                    issuedOccurrence = null,
+                    durableIntent = null,
+                    decisionReason = "REVISION_MISMATCH"
+                )
+            }
+
             // 2. Pre-check if a TYPE_SKIP ScheduleException is ALREADY committed for this occurrence identity
-            val baseCandidate = expectedBaseTriggerTimeEpochMs
-                ?: exceptionDao.getExceptionForOccurrence(alarmId, expectedScheduledAt, alarm.generation)?.baseTriggerTime
-                ?: exceptionDao.getExceptionsForAlarmGeneration(alarmId, alarm.generation)
-                    .firstOrNull { it.overrideTriggerTime == expectedScheduledAt }?.baseTriggerTime
-                ?: expectedScheduledAt
+            // Forbid guessing base identity: validate base identity against known exceptions or expected target
+            val baseCandidate = if (expectedBaseTriggerTimeEpochMs != null) {
+                val overrideEx = exceptionDao.getExceptionsForAlarmGeneration(alarmId, alarm.generation)
+                    .firstOrNull { it.overrideTriggerTime == expectedScheduledAt }
+                if (overrideEx != null) {
+                    if (expectedBaseTriggerTimeEpochMs != overrideEx.baseTriggerTime) {
+                        return@withTransaction DurableSkipClaimAdapterResult(
+                            outcome = DurableSkipClaimAdapterOutcome.STALE_OCCURRENCE,
+                            alarmId = alarmId,
+                            expectedScheduledAt = expectedScheduledAt,
+                            updatedAlarm = null,
+                            issuedOccurrence = null,
+                            durableIntent = null,
+                            decisionReason = "BASE_IDENTITY_MISMATCH"
+                        )
+                    }
+                    overrideEx.baseTriggerTime
+                } else {
+                    if (expectedBaseTriggerTimeEpochMs != expectedScheduledAt) {
+                        return@withTransaction DurableSkipClaimAdapterResult(
+                            outcome = DurableSkipClaimAdapterOutcome.STALE_OCCURRENCE,
+                            alarmId = alarmId,
+                            expectedScheduledAt = expectedScheduledAt,
+                            updatedAlarm = null,
+                            issuedOccurrence = null,
+                            durableIntent = null,
+                            decisionReason = "BASE_IDENTITY_MISMATCH"
+                        )
+                    }
+                    expectedScheduledAt
+                }
+            } else {
+                exceptionDao.getExceptionForOccurrence(alarmId, expectedScheduledAt, alarm.generation)?.baseTriggerTime
+                    ?: exceptionDao.getExceptionsForAlarmGeneration(alarmId, alarm.generation)
+                        .firstOrNull { it.overrideTriggerTime == expectedScheduledAt }?.baseTriggerTime
+                    ?: expectedScheduledAt
+            }
 
             val existingException = exceptionDao.getExceptionForOccurrence(alarmId, baseCandidate, alarm.generation)
             if (existingException != null && existingException.exceptionType == ScheduleException.TYPE_SKIP) {
@@ -125,6 +214,18 @@ class DurableSkipClaimAdapter(
                 )
             }
 
+            if (expectedRestoreEpoch != null && storedAuthority.restoreEpoch != expectedRestoreEpoch) {
+                return@withTransaction DurableSkipClaimAdapterResult(
+                    outcome = DurableSkipClaimAdapterOutcome.STALE_OCCURRENCE,
+                    alarmId = alarmId,
+                    expectedScheduledAt = expectedScheduledAt,
+                    updatedAlarm = null,
+                    issuedOccurrence = null,
+                    durableIntent = null,
+                    decisionReason = "RESTORE_EPOCH_MISMATCH"
+                )
+            }
+
             val fingerprint = ScheduleAuthorityFingerprint.fromAuthority(storedAuthority)
 
             // 4. Construct CurrentNextActionSnapshot for Skip-Once action
@@ -132,7 +233,7 @@ class DurableSkipClaimAdapter(
                 alarmId = alarmId,
                 expectedScheduledTargetEpochMs = expectedScheduledAt,
                 expectedBaseTriggerTimeEpochMs = baseCandidate,
-                expectedGeneration = alarm.generation,
+                expectedGeneration = expectedGeneration ?: alarm.generation,
                 authorityFingerprint = fingerprint
             )
 

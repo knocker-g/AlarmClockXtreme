@@ -95,6 +95,9 @@ class AlarmClockApp : Application(), Configuration.Provider {
     var databaseIncompatible = false
         private set
 
+    @androidx.annotation.VisibleForTesting
+    internal var testCanonicalBridgeAuthorityOverride: com.sysadmindoc.alarmclock.domain.session.SessionRuntimeBridgeAuthority? = null
+
     private fun initializeUnlockedApp(
         recoveryTrigger: WakeConfirmOccurrenceStore.RecoveryTrigger =
             WakeConfirmOccurrenceStore.RecoveryTrigger.PROCESS_DEATH
@@ -111,7 +114,7 @@ class AlarmClockApp : Application(), Configuration.Provider {
         unlockedStartupComplete = true
 
         val entryPoint = EntryPointAccessors.fromApplication(this, AppEntryPoint::class.java)
-        try {
+        val restoreOutcome = try {
             runBlocking(Dispatchers.IO) {
                 entryPoint.restoreJournalCoordinator().checkAndRecover()
             }
@@ -165,7 +168,14 @@ class AlarmClockApp : Application(), Configuration.Provider {
             CalendarAutoAlarmWorker.enqueueRefresh(this@AlarmClockApp, "app_start")
         }
 
-        if (WakeConfirmOccurrenceStore.getPendingRetryableEnqueues(this).isNotEmpty()) {
+        val sessionEntryPoint = EntryPointAccessors.fromApplication(
+            this,
+            com.sysadmindoc.alarmclock.di.CanonicalSessionEntryPoint::class.java
+        )
+        val bridgeAuthority = testCanonicalBridgeAuthorityOverride ?: sessionEntryPoint.sessionRuntimeBridgeAuthority()
+        if (!bridgeAuthority.isBridgeActive() &&
+            WakeConfirmOccurrenceStore.getPendingRetryableEnqueues(this).isNotEmpty()
+        ) {
             appScope.launch {
                 try {
                     WakeConfirmOccurrenceStore.recoverPendingEnqueues(
@@ -181,6 +191,12 @@ class AlarmClockApp : Application(), Configuration.Provider {
                 }
             }
         }
+
+        dispatchCanonicalStartupRecovery(
+            recoveryTrigger = recoveryTrigger,
+            restoreOutcome = restoreOutcome,
+            bridgeAuthority = bridgeAuthority
+        )
 
         // Start persistent next-alarm notification observer
         entryPoint.nextAlarmNotifier().also { notifier ->
@@ -212,6 +228,27 @@ class AlarmClockApp : Application(), Configuration.Provider {
                 } catch (_: Exception) { /* Will retry next launch */ }
             }
         }
+    }
+
+    @androidx.annotation.VisibleForTesting
+    internal fun dispatchCanonicalStartupRecovery(
+        recoveryTrigger: WakeConfirmOccurrenceStore.RecoveryTrigger,
+        restoreOutcome: com.sysadmindoc.alarmclock.data.backup.RecoveryOutcome,
+        bridgeAuthority: com.sysadmindoc.alarmclock.domain.session.SessionRuntimeBridgeAuthority
+    ) {
+        if (!bridgeAuthority.isBridgeActive()) return
+        if (restoreOutcome != com.sysadmindoc.alarmclock.data.backup.RecoveryOutcome.NONE) return
+        val sourceAction = if (recoveryTrigger == WakeConfirmOccurrenceStore.RecoveryTrigger.UNLOCK) {
+            Intent.ACTION_USER_UNLOCKED
+        } else {
+            com.sysadmindoc.alarmclock.worker.BootRescheduleWorker.ACTION_PROCESS_START
+        }
+        com.sysadmindoc.alarmclock.worker.BootRescheduleWorker.enqueue(
+            context = this,
+            sourceAction = sourceAction,
+            forceRecalculate = false,
+            bridgeAuthority = bridgeAuthority
+        )
     }
 
     /** Robolectric calls this between test sandboxes. Android devices do not,

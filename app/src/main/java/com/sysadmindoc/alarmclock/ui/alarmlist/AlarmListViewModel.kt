@@ -6,10 +6,13 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.sysadmindoc.alarmclock.data.local.entity.AlarmEvent
 import com.sysadmindoc.alarmclock.data.model.Alarm
+import com.sysadmindoc.alarmclock.data.preferences.AppSettings
 import com.sysadmindoc.alarmclock.data.preferences.PreferencesManager
 import com.sysadmindoc.alarmclock.data.preferences.isPaused
+import com.sysadmindoc.alarmclock.data.repository.ActiveSessionMutationBlockedException
 import com.sysadmindoc.alarmclock.data.repository.AlarmEventRepository
 import com.sysadmindoc.alarmclock.data.repository.AlarmRepository
+import com.sysadmindoc.alarmclock.domain.session.SessionRuntimeBridgeAuthority
 import com.sysadmindoc.alarmclock.domain.AlarmScheduler
 import com.sysadmindoc.alarmclock.domain.GroupTabPosition
 import com.sysadmindoc.alarmclock.domain.NextAlarmCalculator
@@ -156,6 +159,7 @@ data class AlarmListUiState(
     val napDefaultMinutes: Int = 20,
     val latestEvents: Map<Long, AlarmEvent> = emptyMap(),
     val activeAlarmId: Long? = null,
+    val activeAlarmIds: Set<Long> = emptySet(),
     val groupTabPosition: GroupTabPosition = GroupTabPosition.TOP,
     val quickDefaultRingtoneUri: String = "",
     val quickDefaultVibrationEnabled: Boolean = true,
@@ -194,7 +198,8 @@ class AlarmListViewModel @Inject constructor(
     private val quickAlarmScheduler: QuickAlarmScheduler? = null,
     private val database: com.sysadmindoc.alarmclock.data.local.AlarmDatabase? = null,
     private val scheduleExceptionRepository: com.sysadmindoc.alarmclock.data.repository.ScheduleExceptionRepository? = null,
-    private val oneTimeOverrideAdapter: com.sysadmindoc.alarmclock.domain.evaluator.DurableOneTimeOverrideAdapter? = null
+    private val oneTimeOverrideAdapter: com.sysadmindoc.alarmclock.domain.evaluator.DurableOneTimeOverrideAdapter? = null,
+    private val sessionBridgeAuthority: SessionRuntimeBridgeAuthority? = null
 ) : ViewModel() {
 
     /** One-shot events for polished list action feedback. */
@@ -211,7 +216,13 @@ class AlarmListViewModel @Inject constructor(
     internal var nowEpochMsProvider: () -> Long = { System.currentTimeMillis() }
 
     private val effectiveOneTimeOverrideAdapter by lazy {
-        oneTimeOverrideAdapter ?: database?.let { DurableOneTimeOverrideAdapter(it, alarmScheduler = scheduler) }
+        oneTimeOverrideAdapter ?: database?.let {
+            DurableOneTimeOverrideAdapter(
+                it,
+                alarmScheduler = scheduler,
+                sessionBridgeAuthority = sessionBridgeAuthority
+            )
+        }
     }
 
     private val _overrideTarget = MutableStateFlow<OneTimeOverrideTarget?>(null)
@@ -226,12 +237,35 @@ class AlarmListViewModel @Inject constructor(
         flowOf(emptyMap())
     }
 
+    private val activeAlarmIdsFlow: Flow<Set<Long>> = if (sessionBridgeAuthority?.isBridgeActive() == true) {
+        val sessionDao = (database ?: runCatching { repository.database }.getOrNull())?.alarmSessionDao()
+        if (sessionDao != null) {
+            sessionDao.observeActiveAlarmIds()
+                .map { ids -> if (sessionBridgeAuthority.isBridgeActive()) ids.toSet() else emptySet() }
+                .onStart {
+                    emit(
+                        runCatching {
+                            sessionDao.getActiveSessions().map { it.alarmId }.toSet()
+                        }.getOrDefault(emptySet())
+                    )
+                }
+        } else {
+            flowOf(emptySet())
+        }
+    } else {
+        flowOf(emptySet())
+    }
+
     private val overrideStateFlow = combine(_overrideTarget, _isOverrideSubmitting) { target, isSubmitting ->
         target?.copy(isSubmitting = isSubmitting)
     }
 
-    private val exceptionAndOverrideFlow = combine(activeExceptionsFlow, overrideStateFlow) { exceptions, target ->
-        exceptions to target
+    private val exceptionAndOverrideFlow = combine(
+        activeExceptionsFlow,
+        overrideStateFlow,
+        activeAlarmIdsFlow
+    ) { exceptions, target, activeIds ->
+        Triple(exceptions, target, activeIds)
     }
 
     private val alarmsWithLatestEvents = combine(
@@ -259,10 +293,11 @@ class AlarmListViewModel @Inject constructor(
                 SelectionSnapshot(sel, mode, undo, gp.first, gp.second)
             },
             exceptionAndOverrideFlow
-        ) { snap, (exceptions, target) ->
-            Triple(snap, exceptions, target)
+        ) { snap, (exceptions, target, activeIds) ->
+            Triple(snap, exceptions, target to activeIds)
         }
-    ) { (alarms, latestEventsMap), enabledAlarms, settings, sort, (snap, exceptionsMap, target) ->
+    ) { (alarms, latestEventsMap), enabledAlarms, settings, sort, (snap, exceptionsMap, targetAndActive) ->
+        val (target, activeIds) = targetAndActive
         val now = System.currentTimeMillis()
 
         // Future-valid next alarm selection: earliest nextTriggerTime > now among enabled alarms
@@ -317,6 +352,7 @@ class AlarmListViewModel @Inject constructor(
             napDefaultMinutes = settings.napDefaultMinutes,
             latestEvents = latestEventsMap,
             activeAlarmId = settings.activeAlarmId,
+            activeAlarmIds = activeIds,
             vacationStartMillis = if (VacationAlarmPolicy.hasConfiguredWindow(settings)) {
                 settings.vacationStartMillis
             } else 0L,
@@ -381,6 +417,33 @@ class AlarmListViewModel @Inject constructor(
 
     private val mutationMutex = Mutex()
 
+    private fun isAlarmActiveCached(alarmId: Long, settings: AppSettings): Boolean {
+        if (sessionBridgeAuthority?.isBridgeActive() == true) {
+            return alarmId in uiState.value.activeAlarmIds
+        }
+        return settings.activeAlarmId == alarmId
+    }
+
+    private suspend fun isAlarmActiveInDb(alarmId: Long, settings: AppSettings): Boolean {
+        if (sessionBridgeAuthority?.isBridgeActive() == true) {
+            val sessionDao = (database ?: runCatching { repository.database }.getOrNull())?.alarmSessionDao()
+            if (sessionDao != null) {
+                return sessionDao.getActiveSessionsForAlarm(alarmId).isNotEmpty()
+            }
+            return alarmId in uiState.value.activeAlarmIds
+        }
+        return settings.activeAlarmId == alarmId
+    }
+
+    private fun activeSessionBlockedMessage(): String {
+        val resId = if (sessionBridgeAuthority?.isBridgeActive() == true) {
+            R.string.active_session_mutation_blocked
+        } else {
+            R.string.alarmlist_cannot_modify_active_alarm
+        }
+        return context.getString(resId)
+    }
+
     suspend fun setGroupEnabled(groupName: String, targetEnabled: Boolean): GroupBulkToggleResult = mutationMutex.withLock {
         if (groupName.isBlank()) {
             return@withLock GroupBulkToggleResult(groupName, targetEnabled, 0, 0)
@@ -397,6 +460,7 @@ class AlarmListViewModel @Inject constructor(
         // 2. Identify active session owner at the mutation boundary
         val currentSettings = preferencesManager.getCurrentSettings()
         val activeId = currentSettings.activeAlarmId
+        val isBridgeActive = sessionBridgeAuthority?.isBridgeActive() == true
 
         var changedCount = 0
         var skippedCount = 0
@@ -406,8 +470,13 @@ class AlarmListViewModel @Inject constructor(
         var scheduleFailedCount = 0
 
         for (alarm in groupMembers) {
-            // Guard against disabling active FIRING/SNOOZED session
-            if (activeId != null && activeId > 0L && alarm.id == activeId && !targetEnabled) {
+            // Guard against modifying active session (legacy: activeAlarmId; canonical: F57 all 4 active states)
+            val isActive = if (isBridgeActive) {
+                isAlarmActiveInDb(alarm.id, currentSettings)
+            } else {
+                activeId != null && activeId > 0L && alarm.id == activeId && !targetEnabled
+            }
+            if (isActive) {
                 skippedCount++
                 continue
             }
@@ -435,7 +504,23 @@ class AlarmListViewModel @Inject constructor(
 
         if (preparedAlarms.isNotEmpty()) {
             // 3. Transactional DB update for eligible member definitions
-            repository.updateAlarmsEnabledTransaction(preparedAlarms)
+            try {
+                repository.updateAlarmsEnabledTransaction(preparedAlarms)
+            } catch (_: ActiveSessionMutationBlockedException) {
+                preparedAlarms.forEach { prepared ->
+                    val current = repository.getById(prepared.id)
+                    if (current != null && current.isEnabled && current.nextTriggerTime > System.currentTimeMillis()) {
+                        scheduler.schedule(current)
+                    }
+                }
+                emitFeedback(activeSessionBlockedMessage())
+                return@withLock GroupBulkToggleResult(
+                    groupName = groupName,
+                    targetEnabled = targetEnabled,
+                    changedCount = 0,
+                    skippedCount = groupMembers.size
+                )
+            }
 
             // 4. Reconcile OS schedules after DB commit against current DB truth
             alarmsToSchedule.forEach { alarm ->
@@ -570,15 +655,24 @@ class AlarmListViewModel @Inject constructor(
     fun deleteSelected() {
         viewModelScope.launch {
             mutationMutex.withLock {
-                val activeId = preferencesManager.getCurrentSettings().activeAlarmId
-                val ids = _selectedIds.value.toList().filter { it != activeId }
+                val currentSettings = preferencesManager.getCurrentSettings()
+                val ids = _selectedIds.value.toList().filterNot { isAlarmActiveInDb(it, currentSettings) }
                 var deletedCount = 0
                 var failedCount = 0
                 ids.forEach { id ->
                     if (scheduler.cancelSuspending(id)) {
-                        repository.getById(id)?.let {
-                            repository.delete(it)
-                            deletedCount++
+                        try {
+                            repository.getById(id)?.let {
+                                repository.delete(it)
+                                deletedCount++
+                            }
+                        } catch (_: ActiveSessionMutationBlockedException) {
+                            repository.getById(id)?.let { stillActive ->
+                                if (stillActive.isEnabled && stillActive.nextTriggerTime > System.currentTimeMillis()) {
+                                    scheduler.schedule(stillActive)
+                                }
+                            }
+                            failedCount++
                         }
                     } else {
                         failedCount++
@@ -602,21 +696,25 @@ class AlarmListViewModel @Inject constructor(
     fun enableSelected() {
         viewModelScope.launch {
             mutationMutex.withLock {
-                val activeId = preferencesManager.getCurrentSettings().activeAlarmId
+                val currentSettings = preferencesManager.getCurrentSettings()
                 var enabledCount = 0
                 var blockedCount = 0
                 var failedCount = 0
                 _selectedIds.value.forEach { id ->
-                    if (id == activeId) return@forEach
+                    if (isAlarmActiveInDb(id, currentSettings)) return@forEach
                     val alarm = repository.getById(id) ?: return@forEach
                     if (!alarm.isEnabled) {
                         val nextTrigger = calculator.calculate(alarm)
-                        repository.setEnabled(id, enabled = true, nextTrigger = nextTrigger)
-                        val outcome = scheduler.schedule(alarm.copy(isEnabled = true, nextTriggerTime = nextTrigger))
-                        when (outcome) {
-                            is com.sysadmindoc.alarmclock.domain.ScheduleOutcome.PermissionBlocked -> blockedCount++
-                            is com.sysadmindoc.alarmclock.domain.ScheduleOutcome.RegistrationFailed -> failedCount++
-                            else -> enabledCount++
+                        try {
+                            repository.setEnabled(id, enabled = true, nextTrigger = nextTrigger)
+                            val outcome = scheduler.schedule(alarm.copy(isEnabled = true, nextTriggerTime = nextTrigger))
+                            when (outcome) {
+                                is com.sysadmindoc.alarmclock.domain.ScheduleOutcome.PermissionBlocked -> blockedCount++
+                                is com.sysadmindoc.alarmclock.domain.ScheduleOutcome.RegistrationFailed -> failedCount++
+                                else -> enabledCount++
+                            }
+                        } catch (_: ActiveSessionMutationBlockedException) {
+                            blockedCount++
                         }
                     }
                 }
@@ -637,14 +735,23 @@ class AlarmListViewModel @Inject constructor(
     fun disableSelected() {
         viewModelScope.launch {
             mutationMutex.withLock {
-                val activeId = preferencesManager.getCurrentSettings().activeAlarmId
-                val ids = _selectedIds.value.toList().filter { it != activeId }
+                val currentSettings = preferencesManager.getCurrentSettings()
+                val ids = _selectedIds.value.toList().filterNot { isAlarmActiveInDb(it, currentSettings) }
                 var disabledCount = 0
                 var failedCount = 0
                 ids.forEach { id ->
                     if (scheduler.cancelSuspending(id)) {
-                        repository.setEnabled(id, enabled = false, nextTrigger = 0)
-                        disabledCount++
+                        try {
+                            repository.setEnabled(id, enabled = false, nextTrigger = 0)
+                            disabledCount++
+                        } catch (_: ActiveSessionMutationBlockedException) {
+                            repository.getById(id)?.let { stillActive ->
+                                if (stillActive.isEnabled && stillActive.nextTriggerTime > System.currentTimeMillis()) {
+                                    scheduler.schedule(stillActive)
+                                }
+                            }
+                            failedCount++
+                        }
                     } else {
                         failedCount++
                     }
@@ -675,22 +782,27 @@ class AlarmListViewModel @Inject constructor(
     }
 
     fun toggleAlarm(alarm: Alarm) {
-        if (preferencesManager.getCachedSettings().activeAlarmId == alarm.id) {
-            emitFeedback(context.getString(R.string.alarmlist_cannot_modify_active_alarm))
+        if (isAlarmActiveCached(alarm.id, preferencesManager.getCachedSettings())) {
+            emitFeedback(activeSessionBlockedMessage())
             return
         }
         viewModelScope.launch {
             mutationMutex.withLock {
-                val activeId = preferencesManager.getCurrentSettings().activeAlarmId
-                if (activeId == alarm.id) {
-                    emitFeedback(context.getString(R.string.alarmlist_cannot_modify_active_alarm))
+                val currentSettings = preferencesManager.getCurrentSettings()
+                if (isAlarmActiveInDb(alarm.id, currentSettings)) {
+                    emitFeedback(activeSessionBlockedMessage())
                     return@withLock
                 }
                 val current = repository.getById(alarm.id) ?: return@withLock
                 val newEnabled = !current.isEnabled
                 if (newEnabled) {
                     val nextTrigger = calculator.calculate(current)
-                    repository.setEnabled(current.id, enabled = true, nextTrigger = nextTrigger)
+                    try {
+                        repository.setEnabled(current.id, enabled = true, nextTrigger = nextTrigger)
+                    } catch (_: ActiveSessionMutationBlockedException) {
+                        emitFeedback(activeSessionBlockedMessage())
+                        return@withLock
+                    }
                     val outcome = scheduler.schedule(current.copy(isEnabled = true, nextTriggerTime = nextTrigger))
                     val message = when (outcome) {
                         is com.sysadmindoc.alarmclock.domain.ScheduleOutcome.PermissionBlocked ->
@@ -719,9 +831,9 @@ class AlarmListViewModel @Inject constructor(
     fun forceDisableAlarm(alarm: Alarm) {
         viewModelScope.launch {
             mutationMutex.withLock {
-                val activeId = preferencesManager.getCurrentSettings().activeAlarmId
-                if (activeId == alarm.id) {
-                    emitFeedback(context.getString(R.string.alarmlist_cannot_modify_active_alarm))
+                val currentSettings = preferencesManager.getCurrentSettings()
+                if (isAlarmActiveInDb(alarm.id, currentSettings)) {
+                    emitFeedback(activeSessionBlockedMessage())
                     return@withLock
                 }
                 val current = repository.getById(alarm.id) ?: return@withLock
@@ -737,22 +849,32 @@ class AlarmListViewModel @Inject constructor(
             emitFeedback(context.getString(R.string.alarm_edit_save_error_generic))
             return false
         }
-        repository.setEnabled(alarm.id, enabled = false, nextTrigger = 0)
+        try {
+            repository.setEnabled(alarm.id, enabled = false, nextTrigger = 0)
+        } catch (_: ActiveSessionMutationBlockedException) {
+            repository.getById(alarm.id)?.let { stillActive ->
+                if (stillActive.isEnabled && stillActive.nextTriggerTime > System.currentTimeMillis()) {
+                    scheduler.schedule(stillActive)
+                }
+            }
+            emitFeedback(activeSessionBlockedMessage())
+            return false
+        }
         scheduler.syncBedtimeDndRule()
         emitFeedback(context.getString(R.string.feedback_alarm_paused))
         return true
     }
 
     fun deleteAlarm(alarm: Alarm) {
-        if (preferencesManager.getCachedSettings().activeAlarmId == alarm.id) {
-            emitFeedback(context.getString(R.string.alarmlist_cannot_modify_active_alarm))
+        if (isAlarmActiveCached(alarm.id, preferencesManager.getCachedSettings())) {
+            emitFeedback(activeSessionBlockedMessage())
             return
         }
         viewModelScope.launch {
             mutationMutex.withLock {
-                val currentActiveId = preferencesManager.getCurrentSettings().activeAlarmId
-                if (currentActiveId == alarm.id) {
-                    emitFeedback(context.getString(R.string.alarmlist_cannot_modify_active_alarm))
+                val currentSettings = preferencesManager.getCurrentSettings()
+                if (isAlarmActiveInDb(alarm.id, currentSettings)) {
+                    emitFeedback(activeSessionBlockedMessage())
                     return@withLock
                 }
                 val current = repository.getById(alarm.id) ?: return@withLock
@@ -760,7 +882,17 @@ class AlarmListViewModel @Inject constructor(
                     emitFeedback(context.getString(R.string.alarm_edit_save_error_generic))
                     return@withLock
                 }
-                repository.delete(current)
+                try {
+                    repository.delete(current)
+                } catch (_: ActiveSessionMutationBlockedException) {
+                    repository.getById(current.id)?.let { stillActive ->
+                        if (stillActive.isEnabled && stillActive.nextTriggerTime > System.currentTimeMillis()) {
+                            scheduler.schedule(stillActive)
+                        }
+                    }
+                    emitFeedback(activeSessionBlockedMessage())
+                    return@withLock
+                }
                 scheduler.syncBedtimeDndRule()
                 _undoAlarm.value = current
             }
@@ -1124,8 +1256,17 @@ class AlarmListViewModel @Inject constructor(
      */
     fun openOneTimeOverride(alarm: Alarm) {
         val cachedSettings = preferencesManager.getCachedSettings()
-        val isActiveSession = alarm.id == cachedSettings.activeAlarmId &&
+        val isActiveSession = if (sessionBridgeAuthority?.isBridgeActive() == true) {
+            alarm.id in uiState.value.activeAlarmIds
+        } else {
+            alarm.id == cachedSettings.activeAlarmId &&
                 (cachedSettings.activeAlarmState == "FIRING" || cachedSettings.activeAlarmState == "SNOOZED")
+        }
+
+        if (isActiveSession) {
+            emitFeedback(activeSessionBlockedMessage())
+            return
+        }
 
         if (!alarm.isEligibleForOneTimeOverride(isActiveSession)) {
             emitFeedback(context.getString(R.string.one_time_override_ineligible))
@@ -1204,9 +1345,14 @@ class AlarmListViewModel @Inject constructor(
                 }
 
                 val currentSettings = preferencesManager.getCurrentSettings()
-                if (target.alarmId == currentSettings.activeAlarmId &&
-                    (currentSettings.activeAlarmState == "FIRING" || currentSettings.activeAlarmState == "SNOOZED")) {
-                    emitFeedback(context.getString(R.string.alarmlist_cannot_modify_active_alarm))
+                val isBlocked = if (sessionBridgeAuthority?.isBridgeActive() == true) {
+                    isAlarmActiveInDb(target.alarmId, currentSettings)
+                } else {
+                    target.alarmId == currentSettings.activeAlarmId &&
+                        (currentSettings.activeAlarmState == "FIRING" || currentSettings.activeAlarmState == "SNOOZED")
+                }
+                if (isBlocked) {
+                    emitFeedback(activeSessionBlockedMessage())
                     closeOneTimeOverride()
                     return@launch
                 }
@@ -1276,9 +1422,14 @@ class AlarmListViewModel @Inject constructor(
         return viewModelScope.launch {
             try {
                 val currentSettings = preferencesManager.getCurrentSettings()
-                if (effectiveTarget.alarmId == currentSettings.activeAlarmId &&
-                    (currentSettings.activeAlarmState == "FIRING" || currentSettings.activeAlarmState == "SNOOZED")) {
-                    emitFeedback(context.getString(R.string.alarmlist_cannot_modify_active_alarm))
+                val isBlocked = if (sessionBridgeAuthority?.isBridgeActive() == true) {
+                    isAlarmActiveInDb(effectiveTarget.alarmId, currentSettings)
+                } else {
+                    effectiveTarget.alarmId == currentSettings.activeAlarmId &&
+                        (currentSettings.activeAlarmState == "FIRING" || currentSettings.activeAlarmState == "SNOOZED")
+                }
+                if (isBlocked) {
+                    emitFeedback(activeSessionBlockedMessage())
                     closeOneTimeOverride()
                     return@launch
                 }
@@ -1345,6 +1496,14 @@ class AlarmListViewModel @Inject constructor(
 
         return viewModelScope.launch {
             try {
+                val currentSettings = preferencesManager.getCurrentSettings()
+                if (sessionBridgeAuthority?.isBridgeActive() == true &&
+                    isAlarmActiveInDb(effectiveTarget.alarmId, currentSettings)
+                ) {
+                    emitFeedback(activeSessionBlockedMessage())
+                    closeOneTimeOverride()
+                    return@launch
+                }
                 val adapter = effectiveOneTimeOverrideAdapter ?: run {
                     android.util.Log.w("AlarmListViewModel", "OneTimeOverrideAdapter unavailable")
                     emitFeedback(context.getString(R.string.one_time_override_failed))
@@ -1489,7 +1648,7 @@ class AlarmListViewModel @Inject constructor(
                 emitFeedback(context.getString(R.string.one_time_override_error_past_time))
             }
             OneTimeOverrideOutcome.ACTIVE_SESSION -> {
-                emitFeedback(context.getString(R.string.alarmlist_cannot_modify_active_alarm))
+                emitFeedback(activeSessionBlockedMessage())
                 closeOneTimeOverride()
             }
             OneTimeOverrideOutcome.UNSUPPORTED_SCHEDULE -> {

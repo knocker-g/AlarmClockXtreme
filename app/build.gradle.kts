@@ -225,6 +225,14 @@ val verifyLocalizedPrimaryScreens by tasks.registering {
         val nonUiBranchLiteralsByFileSuffix = mapOf(
             "directboot/DirectBootDeliveryRecord.kt" to setOf(
                 "delivery_QUICK_\${alarmId}_trig\${triggerTime}"
+            ),
+            "directboot/DirectBootUnlockReceiver.kt" to setOf(
+                "Quick DE record retirement failed after Room receipt commit for \${matchingDeRecord.recordId}"
+            )
+        )
+        val nonUiDirectLiteralsByFileSuffix = mapOf(
+            "data/repository/AlarmRepository.kt" to setOf(
+                "Cannot \$operation alarm \$alarmId while canonical session \${active.first().sessionId} is active (\${active.first().sessionState})"
             )
         )
         val animationLabelPattern = Regex("""\blabel\s*=\s*"([^"\r\n]*)"""")
@@ -243,10 +251,19 @@ val verifyLocalizedPrimaryScreens by tasks.registering {
                 .firstOrNull { (suffix, _) -> relativePath.endsWith(suffix) }
                 ?.value
                 .orEmpty()
+            val ignoredDirectLiterals = nonUiDirectLiteralsByFileSuffix.entries
+                .firstOrNull { (suffix, _) -> relativePath.endsWith(suffix) }
+                ?.value
+                .orEmpty()
             val report = { match: MatchResult, requireCopyShape: Boolean ->
                 val literal = match.groupValues[1]
                 val bare = interpolation.replace(literal, " ").trim()
-                val isProse = !(requireCopyShape && literal in ignoredBranchLiterals) &&
+                val ignored = if (requireCopyShape) {
+                    literal in ignoredBranchLiterals
+                } else {
+                    literal in ignoredDirectLiterals
+                }
+                val isProse = !ignored &&
                     translatableRun.containsMatchIn(bare) &&
                     !wireConstant.matches(bare) &&
                     !urlLiteral.containsMatchIn(bare) &&

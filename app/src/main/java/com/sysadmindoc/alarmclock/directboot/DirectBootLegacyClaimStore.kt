@@ -109,7 +109,9 @@ data class LegacyClaimRecord(
     val state: LegacyClaimState,
     val terminalOutcome: LegacyTerminalOutcome? = null,
     val wakeConfirm: WakeConfirmLineage? = null,
-    val migratedFromLedgerRecordId: String? = null
+    val migratedFromLedgerRecordId: String? = null,
+    val restoreEpoch: Long? = null,
+    val expectedGeneration: Int? = null
 ) {
     val key: OutputOccurrenceKey get() = OutputOccurrenceKey(alarmId, scheduledAt, refireCount)
 
@@ -120,6 +122,8 @@ data class LegacyClaimRecord(
         claimNonce.isBlank() -> "claimNonce must not be blank"
         processSessionToken.isBlank() -> "processSessionToken must not be blank"
         bootCount < 0L -> "bootCount must be >= 0: $bootCount"
+        restoreEpoch != null && restoreEpoch <= 0L -> "restoreEpoch must be positive when present: $restoreEpoch"
+        expectedGeneration != null && expectedGeneration < 0 -> "expectedGeneration must be >= 0 when present: $expectedGeneration"
         state == LegacyClaimState.TERMINAL && terminalOutcome == null -> "TERMINAL requires terminalOutcome"
         state != LegacyClaimState.TERMINAL && terminalOutcome != null -> "Non-TERMINAL must not have terminalOutcome"
         else -> null
@@ -137,6 +141,8 @@ data class LegacyClaimRecord(
         put("terminalOutcome", terminalOutcome?.name ?: JSONObject.NULL)
         put("wakeConfirm", wakeConfirm?.toJson() ?: JSONObject.NULL)
         put("migratedFromLedgerRecordId", migratedFromLedgerRecordId ?: JSONObject.NULL)
+        if (restoreEpoch != null) put("restoreEpoch", restoreEpoch)
+        if (expectedGeneration != null) put("expectedGeneration", expectedGeneration)
     }
 
     companion object {
@@ -152,6 +158,12 @@ data class LegacyClaimRecord(
             val wakeConfirmLineage = if (json.has("wakeConfirm") && !json.isNull("wakeConfirm")) {
                 WakeConfirmLineage.fromJson(json.getJSONObject("wakeConfirm"))
             } else null
+            val restoreEpochVal = if (json.has("restoreEpoch") && !json.isNull("restoreEpoch")) {
+                json.getLong("restoreEpoch")
+            } else null
+            val expectedGenerationVal = if (json.has("expectedGeneration") && !json.isNull("expectedGeneration")) {
+                json.getInt("expectedGeneration")
+            } else null
 
             return LegacyClaimRecord(
                 alarmId = json.getLong("alarmId"),
@@ -164,7 +176,9 @@ data class LegacyClaimRecord(
                 state = LegacyClaimState.valueOf(stateStr),
                 terminalOutcome = terminalOutcomeStr?.let { LegacyTerminalOutcome.valueOf(it) },
                 wakeConfirm = wakeConfirmLineage,
-                migratedFromLedgerRecordId = migratedFromLedgerRecordIdStr
+                migratedFromLedgerRecordId = migratedFromLedgerRecordIdStr,
+                restoreEpoch = restoreEpochVal,
+                expectedGeneration = expectedGenerationVal
             )
         }
     }
@@ -261,6 +275,9 @@ object DirectBootLegacyClaimStore {
     }
 
     @VisibleForTesting
+    internal var testBeforeRecoveredRetirementLockHook: (() -> Unit)? = null
+
+    @VisibleForTesting
     internal fun resetSeamsForTesting() {
         commitSeam = { prefs, payload ->
             prefs.edit().putString(KEY_LEGACY_CLAIM_STORE_PAYLOAD, payload).commit()
@@ -268,6 +285,7 @@ object DirectBootLegacyClaimStore {
         readbackSeam = { prefs ->
             prefs.getString(KEY_LEGACY_CLAIM_STORE_PAYLOAD, null)
         }
+        testBeforeRecoveredRetirementLockHook = null
     }
 
     @VisibleForTesting
@@ -826,7 +844,8 @@ object DirectBootLegacyClaimStore {
         context: Context,
         alarmId: Long,
         triggerTime: Long,
-        deliveryKind: String = DirectBootDeliveryRecord.KIND_NORMAL
+        deliveryKind: String = DirectBootDeliveryRecord.KIND_NORMAL,
+        expectedRestoreEpoch: Long = 0L
     ): String? {
         synchronized(storageLock) {
             when (val queueState = DirectBootAlarmCache.inspectQueueStorageState(context)) {
@@ -871,7 +890,12 @@ object DirectBootLegacyClaimStore {
                         ledgerState.records.any {
                             it.kind == DirectBootDeliveryRecord.KIND_QUICK &&
                                 it.alarmId == alarmId &&
-                                it.triggerTime == triggerTime
+                                it.triggerTime == triggerTime &&
+                                (
+                                    it.provenance != DirectBootDeliveryRecord.PROVENANCE_LEGACY_DELIVERY ||
+                                        expectedRestoreEpoch <= 0L ||
+                                        it.restoreEpoch == expectedRestoreEpoch
+                                    )
                         }
                     } else {
                         ledgerState.records.any {
@@ -925,10 +949,18 @@ object DirectBootLegacyClaimStore {
         source: LegacyClaimSource,
         claimNonce: String,
         processSessionToken: String,
-        bootCount: Long
+        bootCount: Long,
+        restoreEpoch: Long? = null,
+        expectedGeneration: Int? = null
     ): UnlockedNormalReserveResult {
         if (alarmId <= 0L || scheduledAt <= 0L || claimNonce.isBlank() || processSessionToken.isBlank() || bootCount < 0L) {
             return UnlockedNormalReserveResult.Rejected("Invalid occurrence or provenance")
+        }
+        if (restoreEpoch != null && restoreEpoch <= 0L) {
+            return UnlockedNormalReserveResult.Rejected("Invalid restoreEpoch: $restoreEpoch")
+        }
+        if (expectedGeneration != null && expectedGeneration < 0) {
+            return UnlockedNormalReserveResult.Rejected("Invalid expectedGeneration: $expectedGeneration")
         }
         val key = OutputOccurrenceKey(alarmId, scheduledAt, 0)
         synchronized(storageLock) {
@@ -975,7 +1007,9 @@ object DirectBootLegacyClaimStore {
                 claimNonce = claimNonce,
                 processSessionToken = processSessionToken,
                 bootCount = bootCount,
-                state = LegacyClaimState.START_REQUESTED
+                state = LegacyClaimState.START_REQUESTED,
+                restoreEpoch = restoreEpoch,
+                expectedGeneration = expectedGeneration
             )
             commitAndVerifyKey(context, KEY_UNLOCKED_LEGACY_CLAIM, currentUnlocked + record)?.let { failure ->
                 return UnlockedNormalReserveResult.Rejected("Persistence failed: ${failure.reason}")
@@ -1049,6 +1083,30 @@ object DirectBootLegacyClaimStore {
         }
     }
 
+    internal data class CanonicalUnlockedClaimWitness(
+        val sessionId: String,
+        val admissionKey: String,
+        val fireId: String,
+        val alarmId: Long,
+        val generation: Int,
+        val revision: Int,
+        val canonicalBaseTriggerMs: Long,
+        val provenSnoozeRefireTimestamps: Set<Long> = emptySet(),
+        val isTerminalCompleted: Boolean,
+        val isSnoozedSession: Boolean,
+        val isOccurrenceRearmedPending: Boolean,
+        val hasNoOtherActiveSessionForAlarm: Boolean,
+        val expectedClaimNonce: String? = null,
+        val expectedRestoreEpoch: Long? = null,
+        val expectedClaimGeneration: Int? = null,
+        val liveCeAuthorityFence: (() -> Boolean)? = null
+    ) {
+        fun provesTrigger(scheduledAt: Long): Boolean {
+            if (scheduledAt <= 0L) return false
+            return scheduledAt == canonicalBaseTriggerMs || scheduledAt in provenSnoozeRefireTimestamps
+        }
+    }
+
     internal fun completeAndRetireUnlockedTerminal(
         context: Context,
         key: OutputOccurrenceKey,
@@ -1077,7 +1135,173 @@ object DirectBootLegacyClaimStore {
             )
             if (terminalCandidate.validate() != null) return false
             val remaining = currentRecords.filterNot { it.key == key }
-            return retireClaimWithOptionalQuickLedgerLocked(context, KEY_UNLOCKED_LEGACY_CLAIM, key, remaining) == null
+            return retireClaimWithOptionalQuickLedgerLocked(
+                context = context,
+                keyName = KEY_UNLOCKED_LEGACY_CLAIM,
+                key = key,
+                remainingClaims = remaining,
+                expectedRestoreEpoch = existing.restoreEpoch
+            ) == null
+        }
+    }
+
+    internal fun completeAndRetireRecoveredUnlockedTerminalWithCanonicalWitness(
+        context: Context,
+        key: OutputOccurrenceKey,
+        witness: CanonicalUnlockedClaimWitness,
+        outcome: LegacyTerminalOutcome
+    ): Boolean {
+        if (witness.sessionId.isBlank() ||
+            witness.admissionKey.isBlank() ||
+            witness.fireId.isBlank() ||
+            witness.alarmId <= 0L ||
+            witness.canonicalBaseTriggerMs <= 0L ||
+            key.alarmId != witness.alarmId ||
+            key.scheduledAt <= 0L
+        ) {
+            return false
+        }
+        val expectedClaimNonce = witness.expectedClaimNonce?.takeIf { it.isNotBlank() } ?: return false
+        val expectedRestoreEpoch = witness.expectedRestoreEpoch?.takeIf { it > 0L } ?: return false
+        val expectedClaimGeneration = witness.expectedClaimGeneration?.takeIf { it >= 0 } ?: return false
+        val sessionEligible = when {
+            witness.isTerminalCompleted -> true
+            witness.isSnoozedSession && outcome == LegacyTerminalOutcome.CONSUMED_SNOOZED -> true
+            else -> false
+        }
+        if (!sessionEligible ||
+            witness.isOccurrenceRearmedPending ||
+            !witness.hasNoOtherActiveSessionForAlarm ||
+            !witness.provesTrigger(key.scheduledAt)
+        ) {
+            return false
+        }
+        if (com.sysadmindoc.alarmclock.data.backup.RestoreJournalCoordinator.hasUnresolvedJournalFile(context)) {
+            return false
+        }
+        if (witness.liveCeAuthorityFence != null && !witness.liveCeAuthorityFence.invoke()) {
+            return false
+        }
+        testBeforeRecoveredRetirementLockHook?.invoke()
+        if (com.sysadmindoc.alarmclock.data.backup.RestoreJournalCoordinator.hasUnresolvedJournalFile(context)) {
+            return false
+        }
+        if (witness.liveCeAuthorityFence != null && !witness.liveCeAuthorityFence.invoke()) {
+            return false
+        }
+
+        synchronized(storageLock) {
+            if (com.sysadmindoc.alarmclock.data.backup.RestoreJournalCoordinator.hasUnresolvedJournalFile(context)) {
+                return false
+            }
+            when (val queueState = DirectBootAlarmCache.inspectQueueStorageState(context)) {
+                is QueueStorageState.Absent,
+                is QueueStorageState.ValidEmpty -> Unit
+                is QueueStorageState.ValidWithItems -> {
+                    if (queueState.items.any { it.alarmId == key.alarmId && it.triggerTime == key.scheduledAt }) {
+                        return false
+                    }
+                }
+                is QueueStorageState.Corrupt,
+                is QueueStorageState.UnsupportedSchema -> return false
+            }
+
+            when (val ownerState = DirectBootDurableOwnerStore.read(context)) {
+                is OwnerReadResult.Absent -> Unit
+                is OwnerReadResult.Success -> {
+                    if (DirectBootDurableOwnerStore.isOccurrenceProtectedByOwner(
+                            owner = ownerState.owner,
+                            alarmId = key.alarmId,
+                            triggerTime = key.scheduledAt
+                        )
+                    ) {
+                        return false
+                    }
+                }
+                is OwnerReadResult.Corrupt,
+                is OwnerReadResult.UnsupportedSchema -> return false
+            }
+
+            when (val ledgerState = DirectBootDeliveryLedger.readUnacknowledgedRecords(context)) {
+                is LedgerStorageState.Absent,
+                is LedgerStorageState.ValidEmpty -> Unit
+                is LedgerStorageState.ValidWithRecords -> {
+                    if (ledgerState.records.any {
+                            it.alarmId == key.alarmId &&
+                                it.triggerTime == key.scheduledAt &&
+                                it.provenance != DirectBootDeliveryRecord.PROVENANCE_LEGACY_DELIVERY
+                        }
+                    ) {
+                        return false
+                    }
+                }
+                is LedgerStorageState.Corrupt,
+                is LedgerStorageState.UnsupportedSchema -> return false
+            }
+
+            when (val missedState = DirectBootMissedStore.readUnacknowledgedRecords(context)) {
+                is MissedStoreStorageState.Absent,
+                is MissedStoreStorageState.ValidEmpty -> Unit
+                is MissedStoreStorageState.ValidWithRecords -> {
+                    if (missedState.records.any { it.alarmId == key.alarmId && it.triggerTime == key.scheduledAt }) {
+                        return false
+                    }
+                }
+                is MissedStoreStorageState.Corrupt,
+                is MissedStoreStorageState.UnsupportedSchema,
+                is MissedStoreStorageState.PersistenceUncertain -> return false
+            }
+
+            when (val witnessState = DirectBootFiredWitnessLedger.readWitnesses(context)) {
+                is WitnessLedgerState.Absent,
+                is WitnessLedgerState.ValidEmpty -> Unit
+                is WitnessLedgerState.ValidWithRecords -> {
+                    if (witnessState.records.any { it.alarmId == key.alarmId && it.triggerTime == key.scheduledAt }) {
+                        return false
+                    }
+                }
+                is WitnessLedgerState.Corrupt,
+                is WitnessLedgerState.UnsupportedSchema -> return false
+            }
+
+            val currentRecords = when (val state = inspectStorageStateForKey(context, KEY_UNLOCKED_LEGACY_CLAIM)) {
+                is LegacyClaimStorageState.ValidWithRecords -> state.records
+                is LegacyClaimStorageState.Absent,
+                is LegacyClaimStorageState.ValidEmpty,
+                is LegacyClaimStorageState.Corrupt,
+                is LegacyClaimStorageState.UnsupportedSchema -> return false
+            }
+
+            val matching = currentRecords.filter { it.key == key }
+            if (matching.size != 1) return false
+            val existing = matching.single()
+            if (existing.state == LegacyClaimState.UNKNOWN || existing.state == LegacyClaimState.TERMINAL) {
+                return false
+            }
+            if (existing.claimNonce.isBlank() || existing.claimNonce != expectedClaimNonce) {
+                return false
+            }
+            if (existing.restoreEpoch == null || existing.restoreEpoch != expectedRestoreEpoch) {
+                return false
+            }
+            if (existing.expectedGeneration == null || existing.expectedGeneration != expectedClaimGeneration) {
+                return false
+            }
+
+            val terminalCandidate = existing.copy(
+                state = LegacyClaimState.TERMINAL,
+                terminalOutcome = outcome
+            )
+            if (terminalCandidate.validate() != null) return false
+
+            val remaining = currentRecords.filterNot { it.key == key }
+            return retireClaimWithOptionalQuickLedgerLocked(
+                context = context,
+                keyName = KEY_UNLOCKED_LEGACY_CLAIM,
+                key = key,
+                remainingClaims = remaining,
+                expectedRestoreEpoch = expectedRestoreEpoch
+            ) == null
         }
     }
 
@@ -1110,7 +1334,13 @@ object DirectBootLegacyClaimStore {
                 return LegacyClaimRetirementResult.Rejected("Only TERMINAL claims may retire; found ${existing.state}")
             }
             val remaining = currentRecords.filterNot { it.key == key }
-            retireClaimWithOptionalQuickLedgerLocked(context, keyName, key, remaining)?.let { failure ->
+            retireClaimWithOptionalQuickLedgerLocked(
+                context = context,
+                keyName = keyName,
+                key = key,
+                remainingClaims = remaining,
+                expectedRestoreEpoch = existing.restoreEpoch
+            )?.let { failure ->
                 return LegacyClaimRetirementResult.Rejected("Persistence failed during retirement: $failure")
             }
             return LegacyClaimRetirementResult.Retired(key, remaining.size)
@@ -1121,7 +1351,8 @@ object DirectBootLegacyClaimStore {
         context: Context,
         keyName: String,
         key: OutputOccurrenceKey,
-        remainingClaims: List<LegacyClaimRecord>
+        remainingClaims: List<LegacyClaimRecord>,
+        expectedRestoreEpoch: Long? = null
     ): LegacyClaimWriteResult.RejectedPersistenceFailed? {
         if (key.refireCount == 0) {
             val ledgerRecords = when (val ledgerState = DirectBootDeliveryLedger.inspectStorageState(context)) {
@@ -1140,6 +1371,7 @@ object DirectBootLegacyClaimStore {
                     rec.generation == 0 &&
                     rec.instanceToken.isEmpty() &&
                     rec.provenance == DirectBootDeliveryRecord.PROVENANCE_LEGACY_DELIVERY &&
+                    (expectedRestoreEpoch == null || expectedRestoreEpoch <= 0L || rec.restoreEpoch == expectedRestoreEpoch) &&
                     DirectBootDeliveryRecord.isValidQuickRecordId(
                         recordId = rec.recordId,
                         alarmId = key.alarmId,
@@ -1243,14 +1475,28 @@ object DirectBootLegacyClaimStore {
         processSessionToken: String,
         bootCount: Long,
         gateEnabled: Boolean,
-        restoreEpoch: Long = 0L
+        restoreEpoch: Long = 0L,
+        expectedGeneration: Int? = null,
+        claimRestoreEpoch: Long? = restoreEpoch.takeIf { it > 0L }
     ): QuickAtomicCommitResult {
         if (alarmId <= 0L || scheduledAt <= 0L || claimNonce.isBlank() || processSessionToken.isBlank() || bootCount < 0L) {
             return QuickAtomicCommitResult.Rejected("Invalid Quick occurrence or provenance")
         }
+        if (claimRestoreEpoch != null && claimRestoreEpoch <= 0L) {
+            return QuickAtomicCommitResult.Rejected("Invalid claimRestoreEpoch: $claimRestoreEpoch")
+        }
+        if (expectedGeneration != null && expectedGeneration < 0) {
+            return QuickAtomicCommitResult.Rejected("Invalid expectedGeneration: $expectedGeneration")
+        }
         val key = OutputOccurrenceKey(alarmId, scheduledAt, 0)
         synchronized(storageLock) {
-            inspectV2CrossLaneBlockingLocked(context, alarmId, scheduledAt, DirectBootDeliveryRecord.KIND_QUICK)?.let {
+            inspectV2CrossLaneBlockingLocked(
+                context = context,
+                alarmId = alarmId,
+                triggerTime = scheduledAt,
+                deliveryKind = DirectBootDeliveryRecord.KIND_QUICK,
+                expectedRestoreEpoch = restoreEpoch
+            )?.let {
                 return QuickAtomicCommitResult.Rejected(it)
             }
 
@@ -1320,7 +1566,9 @@ object DirectBootLegacyClaimStore {
                 claimNonce = claimNonce,
                 processSessionToken = processSessionToken,
                 bootCount = bootCount,
-                state = LegacyClaimState.START_REQUESTED
+                state = LegacyClaimState.START_REQUESTED,
+                restoreEpoch = claimRestoreEpoch,
+                expectedGeneration = expectedGeneration
             )
 
             val ledgerPayload = DirectBootDeliveryLedger.serializeRecordsToJson(ledgerRecords + ledgerRecord)

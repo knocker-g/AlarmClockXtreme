@@ -12,6 +12,7 @@ import androidx.work.OneTimeWorkRequest
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.sysadmindoc.alarmclock.data.local.AlarmDatabase
+import com.sysadmindoc.alarmclock.data.local.entity.AlarmSessionEntity
 import com.sysadmindoc.alarmclock.data.local.entity.ScheduleAuthorityMeta
 import com.sysadmindoc.alarmclock.data.model.Alarm
 import com.sysadmindoc.alarmclock.data.preferences.AppSettings
@@ -21,6 +22,7 @@ import com.sysadmindoc.alarmclock.data.repository.AlarmRepository
 import com.sysadmindoc.alarmclock.data.repository.HolidayRepository
 import com.sysadmindoc.alarmclock.data.repository.WeatherRepository
 import com.sysadmindoc.alarmclock.directboot.DirectBootAlarmCache
+import com.sysadmindoc.alarmclock.domain.session.SessionRuntimeBridgeAuthority
 import com.sysadmindoc.alarmclock.service.BedtimeZenRuleManager
 import com.sysadmindoc.alarmclock.widget.WidgetUpdater
 import com.sysadmindoc.alarmclock.worker.BootRescheduleWorker
@@ -142,6 +144,105 @@ class Kno166OneShotSettlementRedTest {
             alarmScheduler = scheduler,
             routeAuthority = ProductionSchedulingRouteAuthority()
         )
+    }
+
+    @Test
+    fun `F2 RED ActiveSessionMutationBlockedException on setEnabled must preserve DE fired marker and prevent tomorrow rearm on retry`() = runBlocking {
+        val now = System.currentTimeMillis()
+        val firedTriggerT2 = now - 60_000L
+        val tomorrowT3 = firedTriggerT2 + 86_400_000L
+        val alarmId = 8L
+
+        val realRepo = AlarmRepository(
+            database = db,
+            dao = db.alarmDao(),
+            groupDao = db.alarmGroupDao(),
+            sessionBridgeAuthority = SessionRuntimeBridgeAuthority.createTestActiveAuthority()
+        )
+        db.alarmDao().insert(
+            Alarm(
+                id = alarmId,
+                hour = 7,
+                minute = 33,
+                isEnabled = true,
+                repeatDays = emptySet(),
+                nextTriggerTime = firedTriggerT2,
+                generation = 1,
+                revision = 1
+            )
+        )
+        db.alarmSessionDao().insertSession(
+            AlarmSessionEntity(
+                sessionId = "session_8_bfu",
+                admissionKey = "adm_8_bfu",
+                alarmId = alarmId,
+                originKind = "NORMAL",
+                originScheduleKind = "ONE_TIME",
+                generation = 1,
+                revision = 1,
+                fireId = "${alarmId}_$firedTriggerT2",
+                occurrenceKey = "occ_8_$firedTriggerT2",
+                canonicalBaseTriggerMs = firedTriggerT2,
+                scheduledTargetEpochMs = firedTriggerT2,
+                sessionState = "FIRING",
+                createdAtEpochMs = firedTriggerT2 + 50L,
+                createdElapsedRealtimeMs = 1_000L,
+                updatedAtEpochMs = now,
+                absoluteDeadlineEpochMs = firedTriggerT2 + 1_800_000L,
+                configurationSnapshotJson = "{}"
+            )
+        )
+        DirectBootAlarmCache.recordFired(
+            context = context,
+            alarmId = alarmId,
+            triggerTime = firedTriggerT2,
+            firedAt = firedTriggerT2 + 50L
+        )
+        assertTrue(
+            DirectBootAlarmCache.recordFiredOutputOutcome(
+                context = context,
+                alarmId = alarmId,
+                triggerTime = firedTriggerT2,
+                firedAt = firedTriggerT2 + 50L,
+                outputStatus = DirectBootAlarmCache.OUTPUT_START_ACCEPTED
+            )
+        )
+        every { calculator.calculate(any<Alarm>()) } returns tomorrowT3
+        every { calculator.calculate(any<Alarm>(), any()) } returns tomorrowT3
+
+        val spyAm = spyk(context.getSystemService(Context.ALARM_SERVICE) as AlarmManager)
+        val scheduler = AlarmScheduler(
+            context = context,
+            repository = realRepo,
+            calculator = calculator,
+            preferencesManager = preferencesManager,
+            holidayRepository = holidayRepository,
+            alarmIncidentRepository = incidentRepository,
+            weatherRepository = weatherRepository
+        ).apply {
+            testAlarmManager = spyAm
+        }
+
+        // Attempt 1: Active session blocks setEnabled(8, false, 0) -> BootRescheduleWorker retries
+        val attempt1Result = buildBootWorker(scheduler, attempt = 0).doWork()
+        assertEquals(ListenableWorker.Result.retry(), attempt1Result)
+        assertTrue(
+            "Active session protection MUST remain intact",
+            realRepo.getById(alarmId)?.isEnabled == true
+        )
+        val witnessPreservedAfterAttempt1 = DirectBootAlarmCache.hasFiredWitness(context, alarmId, firedTriggerT2)
+
+        // Attempt 2: Retry executes while canonical session is still active (no F1 needed)
+        val attempt2Result = buildBootWorker(scheduler, attempt = 1).doWork()
+        val alarmAfterAttempt2 = realRepo.getById(alarmId)
+
+        assertTrue(
+            "F2 RED: DE fired witness MUST be preserved after failed CE setEnabled (was preserved=$witnessPreservedAfterAttempt1) " +
+                "and Retry MUST NOT re-arm one-shot for tomorrow (attempt2Result=$attempt2Result, nextTriggerTime=${alarmAfterAttempt2?.nextTriggerTime}, tomorrowT3=$tomorrowT3)",
+            witnessPreservedAfterAttempt1 && alarmAfterAttempt2?.nextTriggerTime != tomorrowT3
+        )
+        verify(exactly = 0) { spyAm.setAlarmClock(any(), any()) }
+        verify(exactly = 0) { spyAm.setExactAndAllowWhileIdle(any(), any(), any()) }
     }
 
     @Test

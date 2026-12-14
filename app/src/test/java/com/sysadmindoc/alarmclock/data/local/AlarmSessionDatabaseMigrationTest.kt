@@ -81,15 +81,19 @@ class AlarmSessionDatabaseMigrationTest {
         sqliteDb.version = 36
         sqliteDb.close()
 
-        // Migrate 36 -> 37 -> 38 via Room
+        // Migrate 36 -> 37 -> 38 -> 39 via Room
         val migratedRoomDb = Room.databaseBuilder(context, AlarmDatabase::class.java, dbFile.absolutePath)
             .allowMainThreadQueries()
             .setJournalMode(RoomDatabase.JournalMode.TRUNCATE)
-            .addMigrations(AlarmDatabase.MIGRATION_36_37, AlarmDatabase.MIGRATION_37_38)
+            .addMigrations(
+                AlarmDatabase.MIGRATION_36_37,
+                AlarmDatabase.MIGRATION_37_38,
+                AlarmDatabase.MIGRATION_38_39
+            )
             .build()
 
         val db = migratedRoomDb.openHelper.writableDatabase
-        assertEquals(38, db.version)
+        assertEquals(39, db.version)
 
         // Verify existing alarm row survives
         val cursor = db.query("SELECT id, label FROM alarms WHERE id = 1")
@@ -120,5 +124,245 @@ class AlarmSessionDatabaseMigrationTest {
         seqCursor.close()
 
         migratedRoomDb.close()
+    }
+
+    @Test
+    fun migrate38To39AddsTimerAndWakeCheckColumnsWithFailClosedDefaults() = runBlocking {
+        val v38File = context.getDatabasePath("test_migration_38_39.db")
+        if (v38File.exists()) v38File.delete()
+        try {
+            val sqliteDb = SQLiteDatabase.openOrCreateDatabase(v38File, null)
+            populateFull36Schema(sqliteDb)
+            AlarmDatabase.MIGRATION_36_37.migrate(
+                androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory().create(
+                    androidx.sqlite.db.SupportSQLiteOpenHelper.Configuration.builder(context)
+                        .name(v38File.absolutePath)
+                        .callback(object : androidx.sqlite.db.SupportSQLiteOpenHelper.Callback(36) {
+                            override fun onCreate(db: androidx.sqlite.db.SupportSQLiteDatabase) {}
+                            override fun onUpgrade(db: androidx.sqlite.db.SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) {}
+                        })
+                        .build()
+                ).writableDatabase
+            )
+            sqliteDb.close()
+
+            // Re-open via FrameworkSQLiteOpenHelper to apply 36->37->38 cleanly and seed an active v38 session row
+            val v38Helper = androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory().create(
+                androidx.sqlite.db.SupportSQLiteOpenHelper.Configuration.builder(context)
+                    .name(v38File.absolutePath)
+                    .callback(object : androidx.sqlite.db.SupportSQLiteOpenHelper.Callback(38) {
+                        override fun onCreate(db: androidx.sqlite.db.SupportSQLiteDatabase) {}
+                        override fun onUpgrade(db: androidx.sqlite.db.SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) {}
+                    })
+                    .build()
+            )
+            val rawV38 = v38Helper.writableDatabase
+            AlarmDatabase.MIGRATION_37_38.migrate(rawV38)
+            rawV38.execSQL(
+                """
+                INSERT INTO alarm_sessions (
+                    sessionId, admissionKey, alarmId, originKind, originScheduleKind,
+                    generation, revision, fireId, occurrenceKey, canonicalBaseTriggerMs,
+                    scheduledTargetEpochMs, sessionState, sessionVersion, creationSequence,
+                    snoozeCount, refireEpochMs, challengeUnlocked, createdAtEpochMs,
+                    createdElapsedRealtimeMs, bootCount, updatedAtEpochMs,
+                    absoluteDeadlineEpochMs, configurationSnapshotJson, snapshotVersion,
+                    terminalReason, completedAtEpochMs
+                ) VALUES (
+                    'sess_v38_1', 'adm_v38_1', 1, 'NORMAL', 'ONE_TIME',
+                    1, 1, 'fire_v38_1', 'occ_v38_1', 1000000,
+                    1000000, 'FIRING', 1, 1,
+                    0, 0, 0, 1000000,
+                    5000, 1, 1000000,
+                    19000000, '{}', 1,
+                    NULL, NULL
+                )
+                """.trimIndent()
+            )
+            v38Helper.close()
+
+            val migratedRoomDb = Room.databaseBuilder(context, AlarmDatabase::class.java, v38File.absolutePath)
+                .allowMainThreadQueries()
+                .setJournalMode(RoomDatabase.JournalMode.TRUNCATE)
+                .addMigrations(*AlarmDatabase.ALL_MIGRATIONS)
+                .build()
+
+            val db = migratedRoomDb.openHelper.writableDatabase
+            assertEquals(39, db.version)
+
+            val cursor = db.query(
+                """
+                SELECT fgAccumulatedElapsedMs, fgSegmentStartElapsedMs, fgSegmentBootCount,
+                       fgTimerState, wakeCheckDeadlineElapsedMs, wakeCheckDeadlineEpochMs, wakeCheckBootCount
+                FROM alarm_sessions WHERE sessionId = 'sess_v38_1'
+                """.trimIndent()
+            )
+            assertTrue(cursor.moveToFirst())
+            assertEquals(0L, cursor.getLong(0))
+            assertEquals(-1L, cursor.getLong(1))
+            assertEquals(-1L, cursor.getLong(2))
+            assertEquals("UNINITIALIZED", cursor.getString(3))
+            assertEquals(-1L, cursor.getLong(4))
+            assertEquals(0L, cursor.getLong(5))
+            assertEquals(-1L, cursor.getLong(6))
+            cursor.close()
+            migratedRoomDb.close()
+        } finally {
+            if (v38File.exists()) v38File.delete()
+        }
+    }
+
+    @Test
+    fun migrate38To39F48PreservesCompletedAndFailsClosed() = runBlocking {
+        val v38File = context.getDatabasePath("m38_39_f48.db")
+        if (v38File.exists()) v38File.delete()
+        v38File.parentFile?.mkdirs()
+        try {
+            val sqliteDb = SQLiteDatabase.openOrCreateDatabase(v38File, null)
+            populateFull36Schema(sqliteDb)
+            sqliteDb.version = 36
+            sqliteDb.close()
+
+            val v38Helper = androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory().create(
+                androidx.sqlite.db.SupportSQLiteOpenHelper.Configuration.builder(context)
+                    .name(v38File.absolutePath)
+                    .callback(object : androidx.sqlite.db.SupportSQLiteOpenHelper.Callback(38) {
+                        override fun onCreate(db: androidx.sqlite.db.SupportSQLiteDatabase) {}
+                        override fun onUpgrade(
+                            db: androidx.sqlite.db.SupportSQLiteDatabase,
+                            oldVersion: Int,
+                            newVersion: Int
+                        ) {
+                            AlarmDatabase.MIGRATION_36_37.migrate(db)
+                            AlarmDatabase.MIGRATION_37_38.migrate(db)
+                        }
+                    })
+                    .build()
+            )
+            val rawV38 = v38Helper.writableDatabase
+            val activeSnapshot = """{"snapshotVersion":1,"alarmId":10,"kind":"NORMAL","autoSilenceMinutes":10,"quickAutoSilenceMinutes":0}"""
+            val completedSnapshot = """{"snapshotVersion":1,"alarmId":11,"kind":"NORMAL","autoSilenceMinutes":15,"quickAutoSilenceMinutes":0}"""
+            rawV38.execSQL(
+                """
+                INSERT INTO alarms (id, hour, minute, label, isEnabled, repeatDays, ringtoneUri, vibrationEnabled, vibrationIntensity, volume, overrideSystemVolume, gradualVolumeSeconds, snoozeDurationMinutes, maxSnoozeCount, showOnLockScreen, challengeType, `group`, flashWake, vibrationPattern, createdAt, nextTriggerTime, ttsEnabled, walkStepsRequired, wakeConfirmEnabled, wakeConfirmDelayMinutes, smartAlarmEnabled, smartAlarmWindowMinutes, skipOnHolidays, nfcTagId, barcodeValue, spotifyUri, hueEnabled, huePreWakeMinutes, photoMatchUri, challengeChain, progressiveSnooze, backupSoundEnabled, backupSoundDelaySec, sunriseSimulation, sunriseMinutes, specificDate, profileName, earlyDismissMinutes, guardianEnabled, guardianPhone, guardianDelaySec, locationDismissEnabled, locationDismissLat, locationDismissLng, locationDismissRadius, wifiDismissSsid, internetRadioUrl, flashlightStrobe, morningRoutine, hardwareButtonAction, dismissAtRingtoneEnd, holdToDismissEnabled, ringtonePool, solarOffsetMinutes, solarAnchor, vibrationDelaySeconds, weatherEarlyMinutes, requiredSquats, dismissActionType, dismissActionPayload, firingBackgroundImageEnabled, firingBackgroundImageUri, firingBackgroundBlurEnabled, sortOrder, shiftPattern, shiftPatternStartDate, timezonePolicy, fixedTimezoneId, kind, quickTriggerEpochMs, quickRelativeElapsedMs, quickBootCount, scheduleKind, generation, revision, holidayPolicy)
+                VALUES (10, 7, 0, 'Active V38', 1, '', '', 1, 2, 100, 1, 60, 10, 3, 1, 'NONE', '', 0, 'default', 1000, 2000, 0, 0, 0, 0, 0, 0, 0, '', '', '', 0, 0, '', '', 0, 0, 0, 0, 0, '', '', 0, 0, '', 0, 0, 0.0, 0.0, 0, '', '', 0, '', 'NONE', 0, 0, '', 0, 'NONE', 0, 0, 0, 'DISMISS_CARD', '', 0, '', 0, 0, 'NONE', '', 'FLOATING', '', 'NORMAL', 0, 0, -1, 'ONE_TIME', 1, 1, 'FOLLOW_BASE')
+                """.trimIndent()
+            )
+            rawV38.execSQL(
+                "INSERT INTO schedule_authority_meta (id, restoreEpoch, bootstrapState) VALUES (1, 5, 'INITIALIZED')"
+            )
+            rawV38.execSQL(
+                """
+                INSERT INTO alarm_sessions (
+                    sessionId, admissionKey, alarmId, originKind, originScheduleKind,
+                    generation, revision, fireId, occurrenceKey, canonicalBaseTriggerMs,
+                    scheduledTargetEpochMs, sessionState, sessionVersion, creationSequence,
+                    snoozeCount, refireEpochMs, challengeUnlocked, createdAtEpochMs,
+                    createdElapsedRealtimeMs, bootCount, updatedAtEpochMs,
+                    absoluteDeadlineEpochMs, configurationSnapshotJson, snapshotVersion,
+                    terminalReason, completedAtEpochMs
+                ) VALUES (
+                    'sess_v38_active', 'adm_v38_active', 10, 'NORMAL', 'ONE_TIME',
+                    1, 1, 'fire_v38_active', 'occ_v38_active', 1000000,
+                    1000000, 'FIRING', 1, 2,
+                    0, 0, 0, 1000000,
+                    5000, 1, 1000000,
+                    19000000, '$activeSnapshot', 1,
+                    NULL, NULL
+                )
+                """.trimIndent()
+            )
+            rawV38.execSQL(
+                """
+                INSERT INTO alarm_sessions (
+                    sessionId, admissionKey, alarmId, originKind, originScheduleKind,
+                    generation, revision, fireId, occurrenceKey, canonicalBaseTriggerMs,
+                    scheduledTargetEpochMs, sessionState, sessionVersion, creationSequence,
+                    snoozeCount, refireEpochMs, challengeUnlocked, createdAtEpochMs,
+                    createdElapsedRealtimeMs, bootCount, updatedAtEpochMs,
+                    absoluteDeadlineEpochMs, configurationSnapshotJson, snapshotVersion,
+                    terminalReason, completedAtEpochMs
+                ) VALUES (
+                    'sess_v38_done', 'adm_v38_done', 11, 'NORMAL', 'ONE_TIME',
+                    1, 1, 'fire_v38_done', 'occ_v38_done', 900000,
+                    900000, 'COMPLETED', 2, 1,
+                    0, 0, 0, 900000,
+                    2000, 1, 905000,
+                    18900000, '$completedSnapshot', 1,
+                    'DISMISSED', 905000
+                )
+                """.trimIndent()
+            )
+            rawV38.execSQL("INSERT OR REPLACE INTO session_sequence_generator (id, lastAllocatedSequence) VALUES (1, 2)")
+            v38Helper.close()
+
+            val migratedRoomDb = Room.databaseBuilder(context, AlarmDatabase::class.java, v38File.absolutePath)
+                .allowMainThreadQueries()
+                .setJournalMode(RoomDatabase.JournalMode.TRUNCATE)
+                .addMigrations(*AlarmDatabase.ALL_MIGRATIONS)
+                .build()
+
+            val sessionRepo = com.sysadmindoc.alarmclock.data.repository.AlarmSessionRepository(migratedRoomDb.alarmSessionDao())
+            val doneRow = sessionRepo.getSessionById("sess_v38_done")!!
+            assertEquals("COMPLETED", doneRow.sessionState)
+            assertEquals("DISMISSED", doneRow.terminalReason)
+            assertEquals(905000L, doneRow.completedAtEpochMs)
+            assertEquals(completedSnapshot, doneRow.configurationSnapshotJson)
+
+            val activeBefore = sessionRepo.getSessionById("sess_v38_active")!!
+            assertEquals("UNINITIALIZED", activeBefore.fgTimerState)
+            assertEquals(0L, activeBefore.fgAccumulatedElapsedMs)
+            assertEquals(-1L, activeBefore.fgSegmentStartElapsedMs)
+            assertEquals(activeSnapshot, activeBefore.configurationSnapshotJson)
+
+            // Runtime Bridge election must NOT fabricate elapsed time or coerce UNINITIALIZED -> RUNNING
+            val engine = com.sysadmindoc.alarmclock.domain.session.AlarmSessionTransitionEngine(sessionRepo)
+            val bridge = com.sysadmindoc.alarmclock.domain.session.AlarmSessionRuntimeBridge(
+                authority = com.sysadmindoc.alarmclock.domain.session.SessionRuntimeBridgeAuthority.createTestActiveAuthority(),
+                repository = sessionRepo,
+                transitionEngine = engine,
+                inactiveAdapter = com.sysadmindoc.alarmclock.domain.session.AlarmSessionInactiveAdapter,
+                issuedOccurrenceDao = migratedRoomDb.issuedOccurrenceDao(),
+                durableOperationIntentDao = migratedRoomDb.durableOperationIntentDao(),
+                alarmDao = migratedRoomDb.alarmDao(),
+                scheduleAuthorityDao = migratedRoomDb.scheduleAuthorityDao()
+            )
+            val nowMs = 1_700_000L // 11.6m after createdAt, same boot=1
+            val elapsedMs = 705_000L
+            val election = bridge.electForegroundOwner(
+                nowWallClockMs = nowMs,
+                elapsedRealtimeMs = elapsedMs,
+                bootCount = 1L
+            ) as com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.ForegroundOwner
+            assertEquals("UNINITIALIZED", election.session.fgTimerState)
+            assertEquals(0L, election.session.fgAccumulatedElapsedMs)
+            assertEquals(-1L, election.session.fgSegmentStartElapsedMs)
+
+            // AutoEndTimeout must fail closed on UNINITIALIZED boundary
+            val autoEnd = bridge.onAutoEndTimeout(
+                com.sysadmindoc.alarmclock.domain.session.BridgeTerminalRequest(
+                    sessionId = election.session.sessionId,
+                    expectedVersion = election.session.sessionVersion,
+                    expectedState = election.session.sessionState,
+                    expectedAdmissionKey = election.session.admissionKey,
+                    expectedGeneration = election.session.generation,
+                    expectedRevision = election.session.revision,
+                    nowWallClockMs = nowMs,
+                    elapsedRealtimeMs = elapsedMs,
+                    bootCount = 1L,
+                    expectedOwnerLease = election.ownerLease
+                )
+            ) as com.sysadmindoc.alarmclock.domain.session.SessionBridgeOutcome.CanonicalResult
+            assertEquals(
+                com.sysadmindoc.alarmclock.domain.session.SessionTransitionOutcome.StaleEventRejected(
+                    "sess_v38_active",
+                    "AUTO_END_UNVERIFIED_PERSISTENCE_BOUNDARY"
+                ),
+                autoEnd.outcome
+            )
+            migratedRoomDb.close()
+        } finally {
+            if (v38File.exists()) v38File.delete()
+        }
     }
 }

@@ -13,14 +13,19 @@ import com.sysadmindoc.alarmclock.data.local.entity.AlarmAdmissionTombstoneEntit
 import com.sysadmindoc.alarmclock.data.local.entity.AlarmEvent
 import com.sysadmindoc.alarmclock.data.local.entity.AlarmIncidentEvent
 import com.sysadmindoc.alarmclock.data.local.entity.AlarmSessionEntity
+import com.sysadmindoc.alarmclock.data.local.entity.DirectBootOccurrenceReceipt
 import com.sysadmindoc.alarmclock.data.local.entity.ScheduleAuthorityMeta
 import com.sysadmindoc.alarmclock.data.model.Alarm
 import com.sysadmindoc.alarmclock.data.model.AlarmKind
 import com.sysadmindoc.alarmclock.data.repository.AlarmIncidentRepository
+import com.sysadmindoc.alarmclock.data.repository.AlarmRepository
 import com.sysadmindoc.alarmclock.directboot.outputauthority.SharedOutputAuthorityGate
+import com.sysadmindoc.alarmclock.domain.session.SessionRuntimeBridgeAuthority
+import com.sysadmindoc.alarmclock.receiver.AlarmReceiver
 import com.sysadmindoc.alarmclock.receiver.outputAuthorityGateSeam
 import com.sysadmindoc.alarmclock.receiver.roomReceiptCheckerSeam
 import com.sysadmindoc.alarmclock.receiver.testAlarmRepository
+import com.sysadmindoc.alarmclock.receiver.testCanonicalBridgeAuthorityOverride
 import com.sysadmindoc.alarmclock.receiver.testIncidentRepository
 import com.sysadmindoc.alarmclock.receiver.testIssuedOccurrenceDao
 import com.sysadmindoc.alarmclock.receiver.testOnIncidentRecordedCompletion
@@ -32,9 +37,12 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.spyk
 import kotlinx.coroutines.runBlocking
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -59,6 +67,8 @@ class Kno166H3H4BoundaryN1N10Test {
     private lateinit var deContext: Context
     private lateinit var database: AlarmDatabase
     private lateinit var gate: SharedOutputAuthorityGate
+    private lateinit var activeAuthority: SessionRuntimeBridgeAuthority
+    private lateinit var alarmRepo: AlarmRepository
     private val baseTime = 1_765_100_000_000L
     private val bootCount = 15L
 
@@ -90,7 +100,11 @@ class Kno166H3H4BoundaryN1N10Test {
         gate = SharedOutputAuthorityGate(bootCount = bootCount, processSessionToken = "proc-n1n10")
         gate.isEnabled = false
         outputAuthorityGateSeam = gate
+        activeAuthority = SessionRuntimeBridgeAuthority.createTestActiveAuthority()
+        testCanonicalBridgeAuthorityOverride = activeAuthority
         testIncidentRepository = mockk<AlarmIncidentRepository>(relaxed = true)
+        alarmRepo = AlarmRepository(database, database.alarmDao(), database.alarmGroupDao())
+        testAlarmRepository = alarmRepo
     }
 
     @After
@@ -105,6 +119,7 @@ class Kno166H3H4BoundaryN1N10Test {
         AlarmServiceCallbackPolicy.defaultTracker.resetState()
         AlarmFullScreenFallback.clearForTesting()
 
+        testCanonicalBridgeAuthorityOverride = null
         testIncidentRepository = null
         testAlarmRepository = null
         testIssuedOccurrenceDao = null
@@ -130,6 +145,19 @@ class Kno166H3H4BoundaryN1N10Test {
             .edit().clear().commit()
         deContext.getSharedPreferences(DirectBootFiredWitnessLedger.PREFS_NAME, Context.MODE_PRIVATE)
             .edit().clear().commit()
+    }
+
+    private fun writeRawLedgerPayload(schemaVersion: Int, records: List<DirectBootDeliveryRecord>) {
+        val arr = JSONArray()
+        records.forEach { arr.put(it.toJson()) }
+        val root = JSONObject().apply {
+            put("schemaVersion", schemaVersion)
+            put("records", arr)
+        }
+        val prefs = deContext.getSharedPreferences(DirectBootDeliveryLedger.PREFS_NAME, Context.MODE_PRIVATE)
+        assertTrue(
+            prefs.edit().putString(DirectBootDeliveryLedger.KEY_DELIVERY_LEDGER_PAYLOAD, root.toString()).commit()
+        )
     }
 
     private fun insertSessionWithTombstone(session: AlarmSessionEntity) = runBlocking {
@@ -175,6 +203,267 @@ class Kno166H3H4BoundaryN1N10Test {
     }
 
     // =========================================================================
+    // N1 (H3-02a): Full 6-Row Quick Epoch Truth Table + C3-A PK Collision
+    // =========================================================================
+    @Test
+    fun n1_h3_02a_quickEpochTruthTableAndC3ACollisionSettlement() = runBlocking {
+        // 1. Exact 6-row truth table for isQuickEpochCompatible & matchesQuickReceiptForEpoch
+        assertTrue("(0, null) must suppress", DirectBootOccurrenceReceipt.isQuickEpochCompatible(0L, null))
+        assertTrue("(0, 1) must suppress", DirectBootOccurrenceReceipt.isQuickEpochCompatible(0L, 1L))
+        assertFalse("(0, 2) must allow", DirectBootOccurrenceReceipt.isQuickEpochCompatible(0L, 2L))
+        assertTrue("(1, 1) must suppress", DirectBootOccurrenceReceipt.isQuickEpochCompatible(1L, 1L))
+        assertFalse("(1, 2) must allow", DirectBootOccurrenceReceipt.isQuickEpochCompatible(1L, 2L))
+        assertTrue("(2, 2) must suppress", DirectBootOccurrenceReceipt.isQuickEpochCompatible(2L, 2L))
+
+        val quickId = 9101L
+        val trig = baseTime + 60_000L
+        fun makeReceipt(epoch: Long) = DirectBootOccurrenceReceipt(
+            occurrenceKey = DirectBootOccurrenceReceipt.quickOccurrenceKey(quickId, trig, epoch),
+            sourceRecordId = DirectBootDeliveryRecord.computeRecordId(
+                DirectBootDeliveryRecord.KIND_QUICK, quickId, trig, 0, "", epoch
+            ),
+            recordType = "QUICK_DELIVERED",
+            alarmId = quickId,
+            triggerTime = trig,
+            generation = 0,
+            instanceToken = "",
+            restoreEpoch = epoch,
+            sourcePayloadHash = "hash_$epoch",
+            consumerOutcome = "CONSUMED_DELIVERED",
+            completionSequence = 1L,
+            completedAt = trig + 1_000L
+        )
+
+        val r0 = makeReceipt(0L)
+        val r1 = makeReceipt(1L)
+        val r2 = makeReceipt(2L)
+        assertTrue(DirectBootOccurrenceReceipt.matchesQuickReceiptForEpoch(r0, quickId, trig, null))
+        assertTrue(DirectBootOccurrenceReceipt.matchesQuickReceiptForEpoch(r0, quickId, trig, 1L))
+        assertFalse(DirectBootOccurrenceReceipt.matchesQuickReceiptForEpoch(r0, quickId, trig, 2L))
+        assertTrue(DirectBootOccurrenceReceipt.matchesQuickReceiptForEpoch(r1, quickId, trig, 1L))
+        assertFalse(DirectBootOccurrenceReceipt.matchesQuickReceiptForEpoch(r1, quickId, trig, 2L))
+        assertTrue(DirectBootOccurrenceReceipt.matchesQuickReceiptForEpoch(r2, quickId, trig, 2L))
+
+        // 2. C3-A conflict-free settlement:
+        //    First settle restoreEpoch = 1L -> uses legacy PK "quick_<id>_trig_<t>"
+        database.scheduleAuthorityDao().insertMeta(
+            ScheduleAuthorityMeta(id = 1, restoreEpoch = 1L, bootstrapState = "ENFORCED")
+        )
+        val deEpoch1 = DirectBootDeliveryRecord.createQuick(
+            alarmId = quickId,
+            triggerTime = trig,
+            deliveredAt = trig + 10L,
+            provenance = "BOOT",
+            restoreEpoch = 1L
+        )
+        assertTrue(DirectBootDeliveryLedger.appendRecord(deContext, deEpoch1) is DeliveryAppendResult.Appended)
+
+        val settle1 = DirectBootUnlockReceiver.settleQuickDeliveryWitnessWithRoomReceipt(
+            deContext = deContext,
+            database = database,
+            alarmId = quickId,
+            triggerTime = trig,
+            nowWallClockMs = trig + 500L
+        )
+        assertTrue("Epoch 1 settlement must succeed (got $settle1)", settle1 is DirectBootUnlockReceiver.QuickDeWitnessSettlementResult.Settled)
+        val legacyKey = "quick_${quickId}_trig_$trig"
+        val epoch1Row = database.directBootOccurrenceReceiptDao().findByOccurrenceKey(legacyKey)
+        assertNotNull("Fresh single-epoch settlement MUST preserve legacy PK $legacyKey", epoch1Row)
+        assertEquals(1L, epoch1Row!!.restoreEpoch)
+
+        // Verify AlarmReceiver.isOccurrenceDeliveredByDirectBoot suppresses under epoch=1 and allows under epoch=2
+        assertTrue(
+            "Epoch=1 receipt must suppress when current restoreEpoch=1",
+            AlarmReceiver.isOccurrenceDeliveredByDirectBoot(ceContext, quickId, trig, DirectBootDeliveryRecord.KIND_QUICK)
+        )
+        database.scheduleAuthorityDao().insertMeta(
+            ScheduleAuthorityMeta(id = 1, restoreEpoch = 2L, bootstrapState = "ENFORCED")
+        )
+        assertFalse(
+            "Stale epoch=1 receipt must allow fresh post-restore Quick when current restoreEpoch=2",
+            AlarmReceiver.isOccurrenceDeliveredByDirectBoot(ceContext, quickId, trig, DirectBootDeliveryRecord.KIND_QUICK)
+        )
+
+        // Now settle restoreEpoch = 2L for same (quickId, trig): C3-A must NOT collide with legacy PK
+        val deEpoch2 = DirectBootDeliveryRecord.createQuick(
+            alarmId = quickId,
+            triggerTime = trig,
+            deliveredAt = trig + 20L,
+            provenance = "POST_RESTORE",
+            restoreEpoch = 2L
+        )
+        assertTrue(DirectBootDeliveryLedger.appendRecord(deContext, deEpoch2) is DeliveryAppendResult.Appended)
+
+        val settle2 = DirectBootUnlockReceiver.settleQuickDeliveryWitnessWithRoomReceipt(
+            deContext = deContext,
+            database = database,
+            alarmId = quickId,
+            triggerTime = trig,
+            nowWallClockMs = trig + 900L
+        )
+        assertTrue("Epoch 2 settlement must succeed without PK collision (got $settle2)", settle2 is DirectBootUnlockReceiver.QuickDeWitnessSettlementResult.Settled)
+        val epoch2Key = DirectBootOccurrenceReceipt.quickOccurrenceKey(quickId, trig, 2L)
+        assertEquals("quick_${quickId}_epoch2_trig_$trig", epoch2Key)
+        val epoch2Row = database.directBootOccurrenceReceiptDao().findByOccurrenceKey(epoch2Key)
+        assertNotNull("Post-restore colliding epoch=2 must settle under $epoch2Key", epoch2Row)
+        assertEquals(2L, epoch2Row!!.restoreEpoch)
+        assertNotNull("Existing epoch=1 receipt under $legacyKey must remain intact", database.directBootOccurrenceReceiptDao().findByOccurrenceKey(legacyKey))
+
+        // After epoch=2 settles, AlarmReceiver suppresses under epoch=2
+        assertTrue(
+            "Settled epoch=2 receipt must suppress when current restoreEpoch=2",
+            AlarmReceiver.isOccurrenceDeliveredByDirectBoot(ceContext, quickId, trig, DirectBootDeliveryRecord.KIND_QUICK)
+        )
+    }
+
+    // =========================================================================
+    // N2 (H3-02b): Quick RecordId & D1-R2 Persistence Compatibility Matrix
+    // =========================================================================
+    @Test
+    fun n2_h3_02b_quickRecordIdAndD1R2PersistenceCompatibilityMatrix() = runBlocking {
+        val quickId = 9201L
+        val trig = baseTime + 120_000L
+
+        // 1. Canonical generation
+        val idEpoch0 = DirectBootDeliveryRecord.computeRecordId(DirectBootDeliveryRecord.KIND_QUICK, quickId, trig, 0, "", 0L)
+        val idEpoch1 = DirectBootDeliveryRecord.computeRecordId(DirectBootDeliveryRecord.KIND_QUICK, quickId, trig, 0, "", 1L)
+        val idEpoch2 = DirectBootDeliveryRecord.computeRecordId(DirectBootDeliveryRecord.KIND_QUICK, quickId, trig, 0, "", 2L)
+        assertEquals("delivery_QUICK_${quickId}_trig$trig", idEpoch0)
+        assertEquals("delivery_QUICK_${quickId}_epoch1_trig$trig", idEpoch1)
+        assertEquals("delivery_QUICK_${quickId}_epoch2_trig$trig", idEpoch2)
+        assertNotEquals(idEpoch1, idEpoch2)
+
+        // 2. Persisted pre-D2 (schemaVersion=2, restoreEpoch=7L, legacy recordId) -> ValidWithRecords + settles cleanly
+        val preD2LegacyEpoch7 = DirectBootDeliveryRecord(
+            recordId = "delivery_QUICK_${quickId}_trig$trig",
+            kind = DirectBootDeliveryRecord.KIND_QUICK,
+            alarmId = quickId,
+            triggerTime = trig,
+            deliveredAt = trig + 50L,
+            generation = 0,
+            instanceToken = "",
+            provenance = "BOOT",
+            restoreEpoch = 7L,
+            schemaVersion = 2
+        )
+        writeRawLedgerPayload(2, listOf(preD2LegacyEpoch7))
+        val statePreD2 = DirectBootDeliveryLedger.readUnacknowledgedRecords(deContext)
+        assertTrue("Persisted (schemaVersion=2, restoreEpoch=7, legacy recordId) must parse as ValidWithRecords (got $statePreD2)", statePreD2 is LedgerStorageState.ValidWithRecords)
+
+        database.scheduleAuthorityDao().insertMeta(
+            ScheduleAuthorityMeta(id = 1, restoreEpoch = 7L, bootstrapState = "ENFORCED")
+        )
+        val settleLegacy = DirectBootUnlockReceiver.settleQuickDeliveryWitnessWithRoomReceipt(
+            deContext = deContext,
+            database = database,
+            alarmId = quickId,
+            triggerTime = trig,
+            nowWallClockMs = trig + 100L
+        )
+        assertTrue("Pre-D2 persisted legacy Quick record must settle cleanly (got $settleLegacy)", settleLegacy is DirectBootUnlockReceiver.QuickDeWitnessSettlementResult.Settled)
+        assertTrue(
+            "Settled pre-D2 epoch=7 receipt must suppress under currentEpoch=7",
+            AlarmReceiver.isOccurrenceDeliveredByDirectBoot(ceContext, quickId, trig, DirectBootDeliveryRecord.KIND_QUICK)
+        )
+        database.scheduleAuthorityDao().insertMeta(
+            ScheduleAuthorityMeta(id = 1, restoreEpoch = 8L, bootstrapState = "ENFORCED")
+        )
+        assertFalse(
+            "Settled pre-D2 epoch=7 receipt must allow under currentEpoch=8",
+            AlarmReceiver.isOccurrenceDeliveredByDirectBoot(ceContext, quickId, trig, DirectBootDeliveryRecord.KIND_QUICK)
+        )
+
+        // 3. Persisted schemaVersion=1, restoreEpoch=0L, legacy recordId -> ValidWithRecords
+        val v1Legacy = DirectBootDeliveryRecord(
+            recordId = "delivery_QUICK_${quickId}_trig$trig",
+            kind = DirectBootDeliveryRecord.KIND_QUICK,
+            alarmId = quickId,
+            triggerTime = trig,
+            deliveredAt = trig + 50L,
+            generation = 0,
+            instanceToken = "",
+            provenance = "BOOT",
+            restoreEpoch = 0L,
+            schemaVersion = 1
+        )
+        writeRawLedgerPayload(1, listOf(v1Legacy))
+        assertTrue(DirectBootDeliveryLedger.readUnacknowledgedRecords(deContext) is LedgerStorageState.ValidWithRecords)
+
+        // 4. Strict new-write enforcement: appendRecord rejects (schemaVersion=2, restoreEpoch=7L, legacy recordId)
+        DirectBootServiceTestFixture.clearAllDirectBootPrefs(deContext)
+        val appendReject = DirectBootDeliveryLedger.appendRecord(deContext, preD2LegacyEpoch7)
+        assertTrue("New append of legacy recordId with restoreEpoch>0 must be rejected (got $appendReject)", appendReject is DeliveryAppendResult.RejectedIneligible)
+        assertEquals(
+            DeliveryValidationStatus.RECORD_ID_MISMATCH,
+            (appendReject as DeliveryAppendResult.RejectedIneligible).status
+        )
+
+        // 5. Mismatched _epochX_ rejection (t14 class) & _epoch0_ rejection
+        val mismatchedEpoch = preD2LegacyEpoch7.copy(
+            recordId = "delivery_QUICK_${quickId}_epoch7_trig$trig",
+            restoreEpoch = 99L
+        )
+        writeRawLedgerPayload(2, listOf(mismatchedEpoch))
+        assertTrue("Mismatched _epoch7_ vs restoreEpoch=99 MUST be Corrupt", DirectBootDeliveryLedger.readUnacknowledgedRecords(deContext) is LedgerStorageState.Corrupt)
+
+        val fakeEpoch0 = preD2LegacyEpoch7.copy(
+            recordId = "delivery_QUICK_${quickId}_epoch0_trig$trig",
+            restoreEpoch = 0L
+        )
+        writeRawLedgerPayload(2, listOf(fakeEpoch0))
+        assertTrue("_epoch0_ recordId MUST be Corrupt", DirectBootDeliveryLedger.readUnacknowledgedRecords(deContext) is LedgerStorageState.Corrupt)
+
+        // 6a. Same-epoch duplicate across legacy & epoched formats -> Corrupt
+        val legacyEpoch1 = DirectBootDeliveryRecord(
+            recordId = "delivery_QUICK_${quickId}_trig$trig",
+            kind = DirectBootDeliveryRecord.KIND_QUICK,
+            alarmId = quickId,
+            triggerTime = trig,
+            deliveredAt = trig + 50L,
+            generation = 0,
+            instanceToken = "",
+            provenance = "BOOT",
+            restoreEpoch = 1L,
+            schemaVersion = 2
+        )
+        val canonicalEpoch1 = DirectBootDeliveryRecord.createQuick(
+            alarmId = quickId,
+            triggerTime = trig,
+            deliveredAt = trig + 50L,
+            provenance = "BOOT",
+            restoreEpoch = 1L
+        )
+        val canonicalEpoch2 = DirectBootDeliveryRecord.createQuick(
+            alarmId = quickId,
+            triggerTime = trig,
+            deliveredAt = trig + 60L,
+            provenance = "POST_RESTORE",
+            restoreEpoch = 2L
+        )
+        writeRawLedgerPayload(2, listOf(legacyEpoch1, canonicalEpoch1))
+        assertTrue("Persisted same-epoch duplicate across legacy/epoched formats MUST be Corrupt", DirectBootDeliveryLedger.readUnacknowledgedRecords(deContext) is LedgerStorageState.Corrupt)
+
+        // 6b. Cross-epoch coexistence (legacy epoch=1 + epoched epoch=2) -> ValidWithRecords
+        writeRawLedgerPayload(2, listOf(legacyEpoch1, canonicalEpoch2))
+        val coexist = DirectBootDeliveryLedger.readUnacknowledgedRecords(deContext) as? LedgerStorageState.ValidWithRecords
+        assertNotNull("Cross-epoch coexistence MUST be ValidWithRecords", coexist)
+        assertEquals(2, coexist!!.records.size)
+
+        // 6c. appendRecord of canonical epoch=1 over persisted legacy epoch=1 -> DuplicateIgnored (same) / ContentConflict (different)
+        writeRawLedgerPayload(2, listOf(legacyEpoch1))
+        val dupRes = DirectBootDeliveryLedger.appendRecord(deContext, canonicalEpoch1)
+        assertTrue("Same-payload epoched append over legacy record must be DuplicateIgnored (got $dupRes)", dupRes is DeliveryAppendResult.DuplicateIgnored)
+
+        val conflictRes = DirectBootDeliveryLedger.appendRecord(
+            deContext,
+            canonicalEpoch1.copy(deliveredAt = trig + 999L)
+        )
+        assertTrue("Different-payload epoched append over legacy record must be ContentConflict (got $conflictRes)", conflictRes is DeliveryAppendResult.ContentConflict)
+        val afterConflict = DirectBootDeliveryLedger.readUnacknowledgedRecords(deContext) as? LedgerStorageState.ValidWithRecords
+        assertEquals("Never dual-persist same-epoch Quick record", 1, afterConflict!!.records.size)
+    }
+
+    // =========================================================================
     // N3 (H3-01b): COMPLETED Session with refireEpochMs = 0L Evacuates T3 & Retains T4
     // =========================================================================
     @Test
@@ -209,7 +498,8 @@ class Kno166H3H4BoundaryN1N10Test {
                 absoluteDeadlineEpochMs = t1 + 18_000_000L,
                 configurationSnapshotJson = "{}",
                 terminalReason = "DISMISSED",
-                completedAtEpochMs = t3 + 5_000L
+                completedAtEpochMs = t3 + 5_000L,
+                fgTimerState = "TERMINAL"
             )
         )
         database.alarmEventDao().insert(
@@ -289,7 +579,8 @@ class Kno166H3H4BoundaryN1N10Test {
                 absoluteDeadlineEpochMs = t1 + 18_000_000L,
                 configurationSnapshotJson = "{}",
                 terminalReason = "DISMISSED",
-                completedAtEpochMs = t3 + 5_000L
+                completedAtEpochMs = t3 + 5_000L,
+                fgTimerState = "TERMINAL"
             )
         )
         insertIncident(alarmId, t3, "DISMISSED")
@@ -685,7 +976,7 @@ class Kno166H3H4BoundaryN1N10Test {
                     refireEpochMs = t3, createdAtEpochMs = t1, createdElapsedRealtimeMs = 1L, bootCount = bootCount,
                     updatedAtEpochMs = t3 + 5_000L, absoluteDeadlineEpochMs = t1 + 18_000_000L,
                     configurationSnapshotJson = "{}", terminalReason = "DISMISSED",
-                    completedAtEpochMs = t3 + 5_000L
+                    completedAtEpochMs = t3 + 5_000L, fgTimerState = "TERMINAL"
                 )
             )
             database.alarmEventDao().insert(
@@ -716,7 +1007,7 @@ class Kno166H3H4BoundaryN1N10Test {
                     refireEpochMs = t3, createdAtEpochMs = t1, createdElapsedRealtimeMs = 1L, bootCount = bootCount,
                     updatedAtEpochMs = t3 + 5_000L, absoluteDeadlineEpochMs = t1 + 18_000_000L,
                     configurationSnapshotJson = "{}", terminalReason = "DISMISSED",
-                    completedAtEpochMs = t3 + 5_000L
+                    completedAtEpochMs = t3 + 5_000L, fgTimerState = "TERMINAL"
                 )
             )
             database.alarmEventDao().insert(
@@ -769,7 +1060,7 @@ class Kno166H3H4BoundaryN1N10Test {
                     refireEpochMs = t3, createdAtEpochMs = t1, createdElapsedRealtimeMs = 1L, bootCount = bootCount,
                     updatedAtEpochMs = t3 + 5_000L, absoluteDeadlineEpochMs = t1 + 18_000_000L,
                     configurationSnapshotJson = "{}", terminalReason = "DISMISSED",
-                    completedAtEpochMs = t3 + 5_000L
+                    completedAtEpochMs = t3 + 5_000L, fgTimerState = "TERMINAL"
                 )
             )
             database.alarmEventDao().insert(
@@ -800,7 +1091,7 @@ class Kno166H3H4BoundaryN1N10Test {
                     refireEpochMs = t3, createdAtEpochMs = t1, createdElapsedRealtimeMs = 1L, bootCount = bootCount,
                     updatedAtEpochMs = t3 + 5_000L, absoluteDeadlineEpochMs = t1 + 18_000_000L,
                     configurationSnapshotJson = "{}", terminalReason = "DISMISSED",
-                    completedAtEpochMs = t3 + 5_000L
+                    completedAtEpochMs = t3 + 5_000L, fgTimerState = "TERMINAL"
                 )
             )
             insertSessionWithTombstone(
@@ -813,7 +1104,7 @@ class Kno166H3H4BoundaryN1N10Test {
                     refireEpochMs = 0L, createdAtEpochMs = t3 + 10_000L, createdElapsedRealtimeMs = 2L, bootCount = bootCount,
                     updatedAtEpochMs = t3 + 11_000L, absoluteDeadlineEpochMs = t3 + 18_000_000L,
                     configurationSnapshotJson = "{}", terminalReason = null,
-                    completedAtEpochMs = null
+                    completedAtEpochMs = null, fgTimerState = "RINGING"
                 )
             )
             database.alarmEventDao().insert(
@@ -953,7 +1244,7 @@ class Kno166H3H4BoundaryN1N10Test {
                     refireEpochMs = 0L, createdAtEpochMs = trig, createdElapsedRealtimeMs = 1L, bootCount = bootCount,
                     updatedAtEpochMs = trig + 5_000L, absoluteDeadlineEpochMs = trig + 18_000_000L,
                     configurationSnapshotJson = "{}", terminalReason = "DISMISSED",
-                    completedAtEpochMs = trig + 5_000L
+                    completedAtEpochMs = trig + 5_000L, fgTimerState = "TERMINAL"
                 )
             )
             insertSessionWithTombstone(
@@ -966,7 +1257,7 @@ class Kno166H3H4BoundaryN1N10Test {
                     refireEpochMs = 0L, createdAtEpochMs = trig, createdElapsedRealtimeMs = 2L, bootCount = bootCount,
                     updatedAtEpochMs = trig + 6_000L, absoluteDeadlineEpochMs = trig + 18_000_000L,
                     configurationSnapshotJson = "{}", terminalReason = "AUTO_END",
-                    completedAtEpochMs = trig + 6_000L
+                    completedAtEpochMs = trig + 6_000L, fgTimerState = "TERMINAL"
                 )
             )
             val rec = DirectBootDeliveryRecord.createNormal(
@@ -1009,7 +1300,7 @@ class Kno166H3H4BoundaryN1N10Test {
                     refireEpochMs = 0L, createdAtEpochMs = trig, createdElapsedRealtimeMs = 1L, bootCount = bootCount,
                     updatedAtEpochMs = trig + 5_000L, absoluteDeadlineEpochMs = trig + 18_000_000L,
                     configurationSnapshotJson = "{}", terminalReason = "DISMISSED",
-                    completedAtEpochMs = trig + 5_000L
+                    completedAtEpochMs = trig + 5_000L, fgTimerState = "TERMINAL"
                 )
             )
             insertSessionWithTombstone(
@@ -1022,7 +1313,7 @@ class Kno166H3H4BoundaryN1N10Test {
                     refireEpochMs = 0L, createdAtEpochMs = trig, createdElapsedRealtimeMs = 2L, bootCount = bootCount,
                     updatedAtEpochMs = trig + 6_000L, absoluteDeadlineEpochMs = trig + 18_000_000L,
                     configurationSnapshotJson = "{}", terminalReason = "DISMISSED",
-                    completedAtEpochMs = trig + 6_000L
+                    completedAtEpochMs = trig + 6_000L, fgTimerState = "TERMINAL"
                 )
             )
             val rec = DirectBootDeliveryRecord.createNormal(
@@ -1065,7 +1356,7 @@ class Kno166H3H4BoundaryN1N10Test {
                     refireEpochMs = 0L, createdAtEpochMs = trig, createdElapsedRealtimeMs = 1L, bootCount = bootCount,
                     updatedAtEpochMs = trig + 5_000L, absoluteDeadlineEpochMs = trig + 18_000_000L,
                     configurationSnapshotJson = "{}", terminalReason = "DISMISSED",
-                    completedAtEpochMs = trig + 5_000L
+                    completedAtEpochMs = trig + 5_000L, fgTimerState = "TERMINAL"
                 )
             )
             insertSessionWithTombstone(
@@ -1078,7 +1369,7 @@ class Kno166H3H4BoundaryN1N10Test {
                     refireEpochMs = 0L, createdAtEpochMs = trig, createdElapsedRealtimeMs = 2L, bootCount = bootCount,
                     updatedAtEpochMs = trig + 6_000L, absoluteDeadlineEpochMs = trig + 18_000_000L,
                     configurationSnapshotJson = "{}", terminalReason = "UNKNOWN_CUSTOM_REASON",
-                    completedAtEpochMs = trig + 6_000L
+                    completedAtEpochMs = trig + 6_000L, fgTimerState = "TERMINAL"
                 )
             )
             val rec = DirectBootDeliveryRecord.createNormal(
@@ -1135,7 +1426,7 @@ class Kno166H3H4BoundaryN1N10Test {
                     refireEpochMs = 0L, createdAtEpochMs = trigConsistent, createdElapsedRealtimeMs = 1L, bootCount = bootCount,
                     updatedAtEpochMs = trigConsistent + 5_000L, absoluteDeadlineEpochMs = trigConsistent + 18_000_000L,
                     configurationSnapshotJson = "{}", terminalReason = "DISMISSED",
-                    completedAtEpochMs = trigConsistent + 5_000L
+                    completedAtEpochMs = trigConsistent + 5_000L, fgTimerState = "TERMINAL"
                 )
             )
             insertSessionWithTombstone(
@@ -1148,7 +1439,7 @@ class Kno166H3H4BoundaryN1N10Test {
                     refireEpochMs = 0L, createdAtEpochMs = trigConsistent, createdElapsedRealtimeMs = 2L, bootCount = bootCount,
                     updatedAtEpochMs = trigConsistent + 6_000L, absoluteDeadlineEpochMs = trigConsistent + 18_000_000L,
                     configurationSnapshotJson = "{}", terminalReason = "EMERGENCY_DISMISSED",
-                    completedAtEpochMs = trigConsistent + 6_000L
+                    completedAtEpochMs = trigConsistent + 6_000L, fgTimerState = "TERMINAL"
                 )
             )
             val recConsistent = DirectBootDeliveryRecord.createNormal(
