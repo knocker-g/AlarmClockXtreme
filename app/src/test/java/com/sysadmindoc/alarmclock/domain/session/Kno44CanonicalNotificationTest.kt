@@ -130,6 +130,12 @@ class Kno44CanonicalNotificationTest {
             scheduleAuthorityDao = db.scheduleAuthorityDao()
         )
 
+        (app as? AlarmClockApp)?.onTerminate()
+        context.getSharedPreferences("app_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("default_alarm_seeded", true)
+            .commit()
+
         clearAllCanonicalTables()
         db.openHelper.writableDatabase.execSQL("DELETE FROM alarms")
         db.openHelper.writableDatabase.execSQL("DELETE FROM alarm_events")
@@ -140,14 +146,17 @@ class Kno44CanonicalNotificationTest {
             )
         }
         (app as AlarmClockApp).testCanonicalBridgeAuthorityOverride = activeAuthority
+        SnoozeCountdownReceiver.testCanonicalBridgeResolutionOverride = null
         SnoozeCountdownReceiver.testCanonicalBridgeProvider = { activeBridge }
         SnoozeCountdownReceiver.testClockProvider = { Triple(baseWallMs, baseElapsedMs, baseBootCount) }
+        shadowOf(context.getSystemService(AlarmManager::class.java)).scheduledAlarms.clear()
     }
 
     @After
     fun tearDown() {
         SnoozeCountdownReceiver.testClockProvider = null
         SnoozeCountdownReceiver.testCanonicalBridgeProvider = null
+        SnoozeCountdownReceiver.testCanonicalBridgeResolutionOverride = null
         (app as AlarmClockApp).testCanonicalBridgeAuthorityOverride = null
         createdAlarmIds.forEach { alarmId ->
             AlarmRuntimeState.clear(context, alarmId)
@@ -939,6 +948,9 @@ class Kno44CanonicalNotificationTest {
                 horizonEpochMs = baseWallMs + 86_400_000L
             )
         )
+
+        val shadowAmBefore = shadowOf(context.getSystemService(AlarmManager::class.java))
+        assertNull("Precondition: AlarmManager must have no pending alarms before canonical schedule", shadowAmBefore.nextScheduledAlarm)
 
         SnoozeCountdownReceiver.schedule(
             context = context,

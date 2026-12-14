@@ -252,10 +252,21 @@ class NormalAlarmAdmissionFactoryTest {
     }
 
     @Test(expected = IllegalArgumentException::class)
-    fun F10_malformedInputFailureBehavior_nonPositiveAutoSilenceThrows() {
+    fun F10_malformedInputFailureBehavior_negativeAutoSilenceThrows() {
+        val factory = NormalAlarmAdmissionFactory()
+        val event = createAdmitEvent(effectiveAutoSilenceMinutes = -1)
+        factory.prepareAdmission(event)
+    }
+
+    @Test
+    fun F10_zeroAutoSilenceAllowedAsNeverAutoEnd() {
         val factory = NormalAlarmAdmissionFactory()
         val event = createAdmitEvent(effectiveAutoSilenceMinutes = 0)
-        factory.prepareAdmission(event)
+        val prepared = factory.prepareAdmission(event)
+        val parsed = com.squareup.moshi.Moshi.Builder().build()
+            .adapter(com.sysadmindoc.alarmclock.data.local.entity.AlarmConfigurationSnapshot::class.java)
+            .fromJson(prepared.session.configurationSnapshotJson)
+        assertEquals(0, parsed?.autoSilenceMinutes)
     }
 
     // F11: existing Engine output unchanged
