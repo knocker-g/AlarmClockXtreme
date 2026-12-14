@@ -308,6 +308,37 @@ object DirectBootDeliveryTransitionEngine {
                 }
             }
 
+            // Step 7b: Symmetric Cross-Lane Legacy Claim Fence under DirectBootStorageLock.lock
+            when (val legacyStatus = DirectBootLegacyClaimStore.inspectCrossLaneLegacyClaimStatusLocked(
+                context,
+                firingIdentity.alarmId,
+                firingIdentity.triggerTime
+            )) {
+                is CrossLaneLegacyClaimStatus.Clear -> Unit
+                is CrossLaneLegacyClaimStatus.BlockedByClaim -> {
+                    val msg = "Legacy claim already owns occurrence (${legacyStatus.keyName}, state=${legacyStatus.record.state}) for alarmId=${firingIdentity.alarmId}, triggerTime=${firingIdentity.triggerTime}"
+                    Log.w(TAG, "transitionNormal rejected: $msg")
+                    return DeliveryTransitionResult.Rejected.PreCommitFailure(
+                        details = msg,
+                        cause = IllegalStateException(msg)
+                    )
+                }
+                is CrossLaneLegacyClaimStatus.StorageUnverifiable -> {
+                    Log.w(TAG, "transitionNormal rejected: ${legacyStatus.storeDomain} unverifiable (${legacyStatus.reason})")
+                    return if (legacyStatus.isUnsupportedSchema) {
+                        DeliveryTransitionResult.Rejected.UnsupportedSchema(
+                            domain = legacyStatus.storeDomain,
+                            found = legacyStatus.foundVersion,
+                            expected = legacyStatus.expectedVersion
+                        )
+                    } else {
+                        DeliveryTransitionResult.Rejected.LedgerStorageCorrupt(
+                            "${legacyStatus.storeDomain} storage unverifiable: ${legacyStatus.reason}"
+                        )
+                    }
+                }
+            }
+
             // Step 8: Validate Authoritative Queue Head Qualification & Identity Matching
             val queueHead = currentQueueItems.first()
             val headQualifiedV2 = queueHead.schemaVersion >= DirectBootQueueItem.CURRENT_SCHEMA_VERSION &&

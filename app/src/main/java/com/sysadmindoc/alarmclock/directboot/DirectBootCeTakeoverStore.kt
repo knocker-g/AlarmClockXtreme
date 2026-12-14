@@ -654,8 +654,19 @@ object DirectBootCeTakeoverStore {
         return releaseSlotWithResult(ceContext, occurrenceKey, unlockGate) is CeSlotReleaseResult.Released
     }
 
-    fun releaseSlotWithResult(ceContext: Context, occurrenceKey: String): CeSlotReleaseResult {
-        return releaseSlotWithResult(ceContext, occurrenceKey, unlockGateSeam)
+    fun releaseSlotWithResult(
+        ceContext: Context,
+        occurrenceKey: String
+    ): CeSlotReleaseResult {
+        return releaseSlotWithResultInternal(ceContext, occurrenceKey, unlockGateSeam, preCommitGuard = null)
+    }
+
+    internal fun releaseSlotWithResultWithLiveGuard(
+        ceContext: Context,
+        occurrenceKey: String,
+        preCommitGuard: () -> Boolean
+    ): CeSlotReleaseResult {
+        return releaseSlotWithResultInternal(ceContext, occurrenceKey, unlockGateSeam, preCommitGuard)
     }
 
     @VisibleForTesting
@@ -663,6 +674,15 @@ object DirectBootCeTakeoverStore {
         ceContext: Context,
         occurrenceKey: String,
         unlockGate: (Context) -> Boolean
+    ): CeSlotReleaseResult {
+        return releaseSlotWithResultInternal(ceContext, occurrenceKey, unlockGate, preCommitGuard = null)
+    }
+
+    private fun releaseSlotWithResultInternal(
+        ceContext: Context,
+        occurrenceKey: String,
+        unlockGate: (Context) -> Boolean,
+        preCommitGuard: (() -> Boolean)?
     ): CeSlotReleaseResult {
         if (occurrenceKey.isBlank()) {
             return CeSlotReleaseResult.InvalidOccurrenceKey("occurrenceKey must not be blank")
@@ -707,6 +727,28 @@ object DirectBootCeTakeoverStore {
             val remaining = currentRecords.filter { it.occurrenceKey != occurrenceKey }
             if (remaining.size == currentRecords.size) {
                 return CeSlotReleaseResult.AlreadyAbsent(occurrenceKey, remainingCount = currentRecords.size)
+            }
+
+            // Live fail-closed guard evaluated inside ceStorageLock immediately prior to commitSeam.
+            // Callers inspecting DE stores MUST already hold DirectBootStorageLock.lock before invoking
+            // releaseSlotWithResult so canonical lock order (DirectBootStorageLock.lock -> ceStorageLock) is preserved.
+            if (preCommitGuard != null) {
+                val guardAllowed = try {
+                    preCommitGuard()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    return CeSlotReleaseResult.PreCommitGuardRejected(
+                        occurrenceKey = occurrenceKey,
+                        reason = "preCommitGuard threw ${t.javaClass.simpleName}: ${t.message}"
+                    )
+                }
+                if (!guardAllowed) {
+                    return CeSlotReleaseResult.PreCommitGuardRejected(
+                        occurrenceKey = occurrenceKey,
+                        reason = "Live preCommitGuard rejected CE slot release for $occurrenceKey"
+                    )
+                }
             }
 
             val newPayload = serializePayload(remaining)
@@ -1093,4 +1135,5 @@ sealed class CeSlotReleaseResult {
     data class CommitFailed(val occurrenceKey: String, val details: String) : CeSlotReleaseResult()
     data class CommitException(val occurrenceKey: String, val cause: Throwable) : CeSlotReleaseResult()
     data class ReadbackMismatch(val occurrenceKey: String, val details: String) : CeSlotReleaseResult()
+    data class PreCommitGuardRejected(val occurrenceKey: String, val reason: String) : CeSlotReleaseResult()
 }

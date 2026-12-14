@@ -94,6 +94,14 @@ interface AlarmEventDao {
     )
     suspend fun findRecentDismissedScheduledTimes(alarmId: Long): List<Long>
 
+    @Query(
+        "SELECT * FROM alarm_events " +
+            "WHERE alarmId = :alarmId " +
+            "AND action IN ('DISMISSED', 'MISSED', 'SKIPPED') " +
+            "ORDER BY firedAt DESC, id DESC"
+    )
+    suspend fun findFinalTerminalEventsForAlarm(alarmId: Long): List<AlarmEvent>
+
     @Query("DELETE FROM alarm_events")
     suspend fun deleteAll()
 }
