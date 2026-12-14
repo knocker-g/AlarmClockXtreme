@@ -226,6 +226,13 @@ object DirectBootFiredWitnessLedger {
         }
     }
 
+    internal const val OWNER_ACTIVE_REASON_PREFIX = "OWNER_ACTIVE("
+
+    internal fun isOwnerActiveAckRejection(result: WitnessAckResult): Boolean {
+        return result is WitnessAckResult.PersistenceFailed &&
+            result.reason.startsWith(OWNER_ACTIVE_REASON_PREFIX)
+    }
+
     fun acknowledgeWitness(context: Context, recordId: String): WitnessAckResult {
         if (recordId.isBlank()) return WitnessAckResult.NotFound(recordId)
         val deContext = if (context.isDeviceProtectedStorage) context else context.createDeviceProtectedStorageContext()
@@ -235,6 +242,34 @@ object DirectBootFiredWitnessLedger {
             if (state is WitnessLedgerState.Corrupt) return WitnessAckResult.StorageCorrupt(state.reason)
             if (state is WitnessLedgerState.UnsupportedSchema) return WitnessAckResult.UnsupportedSchema(state.foundVersion, state.expectedVersion)
             if (state !is WitnessLedgerState.ValidWithRecords) return WitnessAckResult.NotFound(recordId)
+
+            val targetRecord = state.records.firstOrNull { it.recordId == recordId }
+                ?: return WitnessAckResult.NotFound(recordId)
+
+            // G3 / C1 fail-closed live Owner Retirement Gate inside DirectBootStorageLock.lock
+            when (
+                val gate = DirectBootDurableOwnerStore.checkOccurrenceRetirementAllowed(
+                    deContext,
+                    targetRecord.alarmId,
+                    targetRecord.triggerTime
+                )
+            ) {
+                is DirectBootDurableOwnerStore.OwnerRetirementGate.Allowed -> Unit
+                is DirectBootDurableOwnerStore.OwnerRetirementGate.BlockedByActiveOwner -> {
+                    return WitnessAckResult.PersistenceFailed(
+                        recordId = recordId,
+                        reason = "${OWNER_ACTIVE_REASON_PREFIX}${gate.state}, seq=${gate.ownerSeq}): ${gate.reason}"
+                    )
+                }
+                is DirectBootDurableOwnerStore.OwnerRetirementGate.FailClosedCorrupt -> {
+                    return WitnessAckResult.StorageCorrupt(
+                        "DurableOwnerStore corrupt during witness ACK: ${gate.reason}"
+                    )
+                }
+                is DirectBootDurableOwnerStore.OwnerRetirementGate.FailClosedUnsupportedSchema -> {
+                    return WitnessAckResult.UnsupportedSchema(gate.foundVersion, gate.expectedVersion)
+                }
+            }
 
             val currentRecords = state.records.toMutableList()
             val removed = currentRecords.removeAll { it.recordId == recordId }

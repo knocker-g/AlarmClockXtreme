@@ -416,8 +416,39 @@ class DirectBootNormalProjector(
                             }
                         }
 
+                    val legacyClaimedRecords = mutableListOf<LegacyClaimRecord>()
+                    for ((keyName, domain) in listOf(
+                        DirectBootLegacyClaimStore.KEY_LEGACY_CLAIM_STORE_PAYLOAD to "LegacyClaimStore",
+                        DirectBootLegacyClaimStore.KEY_UNLOCKED_LEGACY_CLAIM to "UnlockedLegacyClaimStore"
+                    )) {
+                        when (val claimState = DirectBootLegacyClaimStore.inspectStorageStateForKey(context, keyName)) {
+                            is LegacyClaimStorageState.Absent,
+                            is LegacyClaimStorageState.ValidEmpty -> Unit
+                            is LegacyClaimStorageState.ValidWithRecords -> legacyClaimedRecords.addAll(claimState.records)
+                            is LegacyClaimStorageState.Corrupt -> {
+                                return@withTransaction DirectBootNormalProjectionResult.DeWriteRejected(
+                                    DeRejectionReason.StorageCorrupt("$domain corrupt: ${claimState.reason}")
+                                )
+                            }
+                            is LegacyClaimStorageState.UnsupportedSchema -> {
+                                return@withTransaction DirectBootNormalProjectionResult.DeWriteRejected(
+                                    DeRejectionReason.UnsupportedSchema(
+                                        foundVersion = claimState.foundVersion,
+                                        expectedVersion = claimState.expectedVersion
+                                    )
+                                )
+                            }
+                        }
+                    }
+
                     val filteredCandidates = canonicalCandidates.filter { candidate ->
                         if (candidate in receiptExcludedCandidates) return@filter false
+                        val inLegacyClaims = legacyClaimedRecords.any { rec ->
+                            rec.alarmId == candidate.alarmId &&
+                                rec.scheduledAt == candidate.triggerTime &&
+                                rec.state != LegacyClaimState.TERMINAL
+                        }
+                        if (inLegacyClaims) return@filter false
                         val inDeliveryLedger = ledgerRecords.any { rec ->
                             rec.kind == candidate.kind &&
                                 rec.alarmId == candidate.alarmId &&

@@ -115,6 +115,9 @@ object DirectBootEventConsumerEngine {
         }
     }
 
+    @androidx.annotation.VisibleForTesting
+    internal var preStep2HookSeam: () -> Unit = {}
+
     private suspend fun consumePendingTakeoverRecordsInternal(
         ceContext: Context,
         database: AlarmDatabase,
@@ -145,6 +148,38 @@ object DirectBootEventConsumerEngine {
         val failures = mutableListOf<RecordRetirementFailure>()
 
         for (record in pendingRecords) {
+            // Step 0 (G3 / C1): Pre-Step-1 live Owner Retirement Gate (strictly outside Room transaction).
+            when (
+                val preGate = DirectBootDurableOwnerStore.checkOccurrenceRetirementAllowed(
+                    deContext,
+                    record.alarmId,
+                    record.triggerTime
+                )
+            ) {
+                is DirectBootDurableOwnerStore.OwnerRetirementGate.Allowed -> Unit
+                is DirectBootDurableOwnerStore.OwnerRetirementGate.BlockedByActiveOwner -> {
+                    failures.add(
+                        RecordRetirementFailure(
+                            occurrenceKey = record.occurrenceKey,
+                            stage = "OWNER_ACTIVE",
+                            details = preGate.reason
+                        )
+                    )
+                    processedCount++
+                    continue
+                }
+                is DirectBootDurableOwnerStore.OwnerRetirementGate.FailClosedCorrupt -> {
+                    return ConsumerExecutionResult.Rejected(
+                        "DurableOwnerStore corrupt before consumer execution: ${preGate.reason}"
+                    )
+                }
+                is DirectBootDurableOwnerStore.OwnerRetirementGate.FailClosedUnsupportedSchema -> {
+                    return ConsumerExecutionResult.Rejected(
+                        "DurableOwnerStore unsupported schema version ${preGate.foundVersion} before consumer execution"
+                    )
+                }
+            }
+
             val outcome = processSingleRecord(ceContext, database, record)
             when (outcome) {
                 is RecordConsumptionOutcome.ConsumedDelivered,
@@ -164,102 +199,158 @@ object DirectBootEventConsumerEngine {
                     }
 
                     receiptsCommitted++
+                    preStep2HookSeam()
 
-                    // Step 2: Qualified DE ACK (Room receipt verified -> authorized to use CeHandoffResult.Confirmed carrier)
-                    val confirmedProofForDeAck = CeHandoffResult.Confirmed(
-                        ceRecord = proof.ceRecord,
-                        totalCeRecords = pendingRecords.size,
-                        alreadyRecordedInCe = true,
-                        writePerformed = false
-                    )
-                    val deAckResult = when (record) {
-                        is CeTakeoverRecord.Delivered -> {
-                            val candidate = DirectBootDeliveryRecord(
-                                recordId = record.sourceRecordId,
-                                kind = record.kind,
-                                alarmId = record.alarmId,
-                                triggerTime = record.triggerTime,
-                                deliveredAt = record.deliveredAt,
-                                generation = record.generation,
-                                instanceToken = record.instanceToken,
-                                provenance = record.provenance,
-                                restoreEpoch = record.restoreEpoch,
-                                schemaVersion = record.schemaVersion
+                    // Combined Step 2 + Step 3 Critical Section (KNO-166 C1):
+                    // Hold DirectBootStorageLock.lock continuously across live Owner re-check,
+                    // Qualified DE ACK (Step 2), and Witness ACK (Step 3) so an in-process Owner
+                    // transition (IDLE -> HANDOVER_PENDING / V2_ACTIVE) CANNOT interleave between
+                    // DE DeliveryLedger retirement and FiredWitnessLedger retirement.
+                    // Canonical lock order preserved: DirectBootStorageLock.lock -> ceStorageLock (inside Step 2 only);
+                    // zero Room DAO calls occur inside this block.
+                    var abortPassReason: String? = null
+                    var step2And3Failure: RecordRetirementFailure? = null
+
+                    synchronized(DirectBootStorageLock.lock) {
+                        when (
+                            val liveGate = DirectBootDurableOwnerStore.checkOccurrenceRetirementAllowed(
+                                deContext,
+                                record.alarmId,
+                                record.triggerTime
                             )
-                            DirectBootCeHandoffCoordinator.acknowledgeDeliveredWithCeProof(
-                                deContext = deContext,
-                                ceContext = ceContext,
-                                candidateRecord = candidate,
-                                confirmedReceipt = confirmedProofForDeAck,
-                                allowServiceStartFailedCoRetirement = (proof.receipt.consumerOutcome == "CONSUMED_MISSED")
-                            )
+                        ) {
+                            is DirectBootDurableOwnerStore.OwnerRetirementGate.Allowed -> Unit
+                            is DirectBootDurableOwnerStore.OwnerRetirementGate.BlockedByActiveOwner -> {
+                                step2And3Failure = RecordRetirementFailure(
+                                    occurrenceKey = record.occurrenceKey,
+                                    stage = "OWNER_ACTIVE",
+                                    details = liveGate.reason
+                                )
+                            }
+                            is DirectBootDurableOwnerStore.OwnerRetirementGate.FailClosedCorrupt -> {
+                                abortPassReason =
+                                    "DurableOwnerStore corrupt before Step 2+3 retirement: ${liveGate.reason}"
+                            }
+                            is DirectBootDurableOwnerStore.OwnerRetirementGate.FailClosedUnsupportedSchema -> {
+                                abortPassReason =
+                                    "DurableOwnerStore unsupported schema version ${liveGate.foundVersion} before Step 2+3 retirement"
+                            }
                         }
-                        is CeTakeoverRecord.Missed -> {
-                            val candidate = DirectBootMissedRecord(
-                                recordId = record.sourceRecordId,
-                                kind = record.kind,
-                                alarmId = record.alarmId,
-                                triggerTime = record.triggerTime,
-                                missedAt = record.missedAt,
-                                generation = record.generation,
-                                instanceToken = record.instanceToken,
-                                classification = record.classification,
-                                restoreEpoch = record.restoreEpoch,
-                                schemaVersion = record.schemaVersion
+
+                        if (abortPassReason == null && step2And3Failure == null) {
+                            // Step 2: Qualified DE ACK (Room receipt verified -> authorized to use CeHandoffResult.Confirmed carrier)
+                            val confirmedProofForDeAck = CeHandoffResult.Confirmed(
+                                ceRecord = proof.ceRecord,
+                                totalCeRecords = pendingRecords.size,
+                                alreadyRecordedInCe = true,
+                                writePerformed = false
                             )
-                            DirectBootCeHandoffCoordinator.acknowledgeMissedWithCeProof(
-                                deContext = deContext,
-                                ceContext = ceContext,
-                                candidateRecord = candidate,
-                                confirmedReceipt = confirmedProofForDeAck
-                            )
+                            val deAckResult = when (record) {
+                                is CeTakeoverRecord.Delivered -> {
+                                    val candidate = DirectBootDeliveryRecord(
+                                        recordId = record.sourceRecordId,
+                                        kind = record.kind,
+                                        alarmId = record.alarmId,
+                                        triggerTime = record.triggerTime,
+                                        deliveredAt = record.deliveredAt,
+                                        generation = record.generation,
+                                        instanceToken = record.instanceToken,
+                                        provenance = record.provenance,
+                                        restoreEpoch = record.restoreEpoch,
+                                        schemaVersion = record.schemaVersion
+                                    )
+                                    DirectBootCeHandoffCoordinator.acknowledgeDeliveredWithCeProof(
+                                        deContext = deContext,
+                                        ceContext = ceContext,
+                                        candidateRecord = candidate,
+                                        confirmedReceipt = confirmedProofForDeAck,
+                                        allowServiceStartFailedCoRetirement = (proof.receipt.consumerOutcome == "CONSUMED_MISSED")
+                                    )
+                                }
+                                is CeTakeoverRecord.Missed -> {
+                                    val candidate = DirectBootMissedRecord(
+                                        recordId = record.sourceRecordId,
+                                        kind = record.kind,
+                                        alarmId = record.alarmId,
+                                        triggerTime = record.triggerTime,
+                                        missedAt = record.missedAt,
+                                        generation = record.generation,
+                                        instanceToken = record.instanceToken,
+                                        classification = record.classification,
+                                        restoreEpoch = record.restoreEpoch,
+                                        schemaVersion = record.schemaVersion
+                                    )
+                                    DirectBootCeHandoffCoordinator.acknowledgeMissedWithCeProof(
+                                        deContext = deContext,
+                                        ceContext = ceContext,
+                                        candidateRecord = candidate,
+                                        confirmedReceipt = confirmedProofForDeAck
+                                    )
+                                }
+                            }
+
+                            if (!deAckResult.deRecordRetired) {
+                                val stage = if (deAckResult is CeQualifiedAckResult.Rejected.OwnerActive) {
+                                    "OWNER_ACTIVE"
+                                } else {
+                                    "DE_ACK"
+                                }
+                                step2And3Failure = RecordRetirementFailure(
+                                    occurrenceKey = record.occurrenceKey,
+                                    stage = stage,
+                                    details = "Qualified DE ACK rejected/uncertain: $deAckResult"
+                                )
+                            } else {
+                                deAcknowledgedCount++
+
+                                // Step 3: Witness ACK (still inside the same continuous DirectBootStorageLock.lock span)
+                                val witnessRecordId = DirectBootFiredWitnessRecord.computeRecordId(
+                                    kind = record.kind,
+                                    alarmId = record.alarmId,
+                                    triggerTime = record.triggerTime,
+                                    generation = record.generation,
+                                    instanceToken = record.instanceToken,
+                                    restoreEpoch = record.restoreEpoch
+                                )
+                                val witnessAckResult = DirectBootFiredWitnessLedger.acknowledgeWitness(
+                                    deContext,
+                                    witnessRecordId
+                                )
+                                when (witnessAckResult) {
+                                    is WitnessAckResult.Acknowledged -> {
+                                        witnessAcknowledgedCount++
+                                    }
+                                    is WitnessAckResult.NotFound -> {
+                                        // Valid when record is Missed / CONSUMED_MISSED / post-Witness crash retry and Witness store parsed cleanly
+                                    }
+                                    is WitnessAckResult.PersistenceFailed,
+                                    is WitnessAckResult.ReadbackFailed,
+                                    is WitnessAckResult.StorageCorrupt,
+                                    is WitnessAckResult.UnsupportedSchema -> {
+                                        val stage = if (DirectBootFiredWitnessLedger.isOwnerActiveAckRejection(witnessAckResult)) {
+                                            "OWNER_ACTIVE"
+                                        } else {
+                                            "WITNESS_ACK"
+                                        }
+                                        step2And3Failure = RecordRetirementFailure(
+                                            occurrenceKey = record.occurrenceKey,
+                                            stage = stage,
+                                            details = "Witness ACK failed: $witnessAckResult"
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
 
-                    if (!deAckResult.deRecordRetired) {
-                        failures.add(
-                            RecordRetirementFailure(
-                                occurrenceKey = record.occurrenceKey,
-                                stage = "DE_ACK",
-                                details = "Qualified DE ACK rejected/uncertain: $deAckResult"
-                            )
-                        )
+                    if (abortPassReason != null) {
+                        return ConsumerExecutionResult.Rejected(abortPassReason!!)
+                    }
+                    if (step2And3Failure != null) {
+                        // Fail-closed: strictly skip Step 4 (CE Slot Release) whenever Owner is active or Step 2/3 failed
+                        failures.add(step2And3Failure!!)
                         processedCount++
                         continue
-                    }
-                    deAcknowledgedCount++
-
-                    // Step 3: Witness ACK
-                    val witnessRecordId = DirectBootFiredWitnessRecord.computeRecordId(
-                        kind = record.kind,
-                        alarmId = record.alarmId,
-                        triggerTime = record.triggerTime,
-                        generation = record.generation,
-                        instanceToken = record.instanceToken,
-                        restoreEpoch = record.restoreEpoch
-                    )
-                    val witnessAckResult = DirectBootFiredWitnessLedger.acknowledgeWitness(deContext, witnessRecordId)
-                    when (witnessAckResult) {
-                        is WitnessAckResult.Acknowledged -> {
-                            witnessAcknowledgedCount++
-                        }
-                        is WitnessAckResult.NotFound -> {
-                            // Valid when record is Missed / CONSUMED_MISSED / post-Witness crash retry and Witness store parsed cleanly
-                        }
-                        is WitnessAckResult.PersistenceFailed,
-                        is WitnessAckResult.ReadbackFailed,
-                        is WitnessAckResult.StorageCorrupt,
-                        is WitnessAckResult.UnsupportedSchema -> {
-                            failures.add(
-                                RecordRetirementFailure(
-                                    occurrenceKey = record.occurrenceKey,
-                                    stage = "WITNESS_ACK",
-                                    details = "Witness ACK failed: $witnessAckResult"
-                                )
-                            )
-                            processedCount++
-                            continue
-                        }
                     }
 
                     // Step 4: CE Slot Release

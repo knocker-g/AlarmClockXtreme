@@ -107,28 +107,18 @@ class DirectBootAlarmReceiver : BroadcastReceiver() {
                 return
             }
 
-            // Symmetric Cross-Lane Fence: block V2 if LegacyClaimStore owns or cannot verify same occurrence
-            if (gate.isEnabled || d4Admissible) {
-                val legacyBlocked = synchronized(DirectBootStorageLock.lock) {
-                    when (val claimState = DirectBootLegacyClaimStore.inspectStorageState(deContext)) {
-                        is LegacyClaimStorageState.Corrupt,
-                        is LegacyClaimStorageState.UnsupportedSchema -> true
-                        is LegacyClaimStorageState.ValidWithRecords -> claimState.records.any {
-                            it.alarmId == v2AlarmId &&
-                                it.scheduledAt == v2TriggerTime &&
-                                it.state != LegacyClaimState.TERMINAL
-                        }
-                        is LegacyClaimStorageState.Absent,
-                        is LegacyClaimStorageState.ValidEmpty -> false
-                    }
-                }
-                if (legacyBlocked) {
-                    Log.w(
-                        TAG,
-                        "V2 DirectBoot delivery rejected: symmetric cross-lane LegacyClaim fence (alarmId=$v2AlarmId, triggerTime=$v2TriggerTime)"
-                    )
-                    return
-                }
+            // Symmetric Cross-Lane Fence: block V2 if gated or unlocked LegacyClaimStore owns or cannot verify same occurrence
+            val crossLaneStatus = DirectBootLegacyClaimStore.inspectCrossLaneLegacyClaimStatusLocked(
+                deContext,
+                v2AlarmId,
+                v2TriggerTime
+            )
+            if (crossLaneStatus !is CrossLaneLegacyClaimStatus.Clear) {
+                Log.w(
+                    TAG,
+                    "V2 DirectBoot delivery rejected: symmetric cross-lane LegacyClaim fence ($crossLaneStatus) for alarmId=$v2AlarmId, triggerTime=$v2TriggerTime"
+                )
+                return
             }
 
             val ticketIdForAdapt: String
