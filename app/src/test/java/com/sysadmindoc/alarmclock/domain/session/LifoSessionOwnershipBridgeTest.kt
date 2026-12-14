@@ -2202,4 +2202,3 @@ class LifoSessionOwnershipBridgeTest {
         assertEquals(AlarmSessionState.FIRING.name, repository.getSessionById(sD.sessionId)?.sessionState)
     }
 }
-
