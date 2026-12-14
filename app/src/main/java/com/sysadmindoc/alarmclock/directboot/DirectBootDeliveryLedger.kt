@@ -100,7 +100,7 @@ object DirectBootDeliveryLedger {
      * - Serialized via in-process [storageLock] and persists synchronously via [SharedPreferences.Editor.commit].
      */
     fun appendRecord(context: Context, record: DirectBootDeliveryRecord): DeliveryAppendResult {
-        val validation = record.evaluateValidation()
+        val validation = record.evaluateValidation(allowLegacyQuickRecordId = false)
         if (validation != DeliveryValidationStatus.VALID) {
             return DeliveryAppendResult.RejectedIneligible(validation)
         }
@@ -121,8 +121,15 @@ object DirectBootDeliveryLedger {
                 }
             }
 
-            // Idempotency: duplicate recordId with same payload is ignored without modifying storage
-            val existing = currentRecords.find { it.recordId == record.recordId }
+            // Idempotency: duplicate recordId (or same-epoch Quick semantic identity) is ignored or flagged as conflict
+            val existing = currentRecords.find {
+                it.recordId == record.recordId ||
+                    (record.kind == DirectBootDeliveryRecord.KIND_QUICK &&
+                        it.kind == DirectBootDeliveryRecord.KIND_QUICK &&
+                        it.alarmId == record.alarmId &&
+                        it.triggerTime == record.triggerTime &&
+                        it.restoreEpoch == record.restoreEpoch)
+            }
             if (existing != null) {
                 if (existing.restoreEpoch == record.restoreEpoch &&
                     existing.deliveredAt == record.deliveredAt &&
@@ -293,6 +300,7 @@ object DirectBootDeliveryLedger {
 
             val list = ArrayList<DirectBootDeliveryRecord>(recordsArray.length())
             val seenRecordIds = HashSet<String>(recordsArray.length())
+            val seenQuickEpochKeys = HashSet<Triple<Long, Long, Long>>(recordsArray.length())
 
             for (i in 0 until recordsArray.length()) {
                 val recordObj = recordsArray.optJSONObject(i)
@@ -302,7 +310,7 @@ object DirectBootDeliveryLedger {
                 } catch (e: Exception) {
                     return LedgerStorageState.Corrupt("Failed to parse record at index $i: ${e.message}")
                 }
-                val validation = record.evaluateValidation()
+                val validation = record.evaluateValidation(allowLegacyQuickRecordId = true)
                 if (validation != DeliveryValidationStatus.VALID) {
                     return LedgerStorageState.Corrupt("Invalid record at index $i: $validation")
                 }
@@ -310,6 +318,14 @@ object DirectBootDeliveryLedger {
                 if (!seenRecordIds.add(record.recordId)) {
                     return LedgerStorageState.Corrupt(
                         "Duplicate recordId encountered in storage: ${record.recordId}"
+                    )
+                }
+                // Hardening (D1-R2): Persisted same-epoch duplicate Quick records across legacy/epoched formats is CORRUPT
+                if (record.kind == DirectBootDeliveryRecord.KIND_QUICK &&
+                    !seenQuickEpochKeys.add(Triple(record.alarmId, record.triggerTime, record.restoreEpoch))
+                ) {
+                    return LedgerStorageState.Corrupt(
+                        "Duplicate Quick (alarmId=${record.alarmId}, triggerTime=${record.triggerTime}, restoreEpoch=${record.restoreEpoch}) encountered in storage"
                     )
                 }
                 list.add(record)

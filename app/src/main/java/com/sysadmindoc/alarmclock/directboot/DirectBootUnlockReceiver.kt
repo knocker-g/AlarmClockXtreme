@@ -176,18 +176,32 @@ class DirectBootUnlockReceiver : BroadcastReceiver() {
         }
 
         val isOccurrenceBlockedByActiveOwner: (Long, Long) -> Boolean = { alarmId, triggerTime ->
-            if (activeOwner == null || activeOwner.state == OwnerState.IDLE) {
-                false
-            } else {
-                val claim = activeOwner.handoverClaim
-                val session = activeOwner.activeSession
-                (claim != null && claim.alarmId == alarmId && claim.triggerTime == triggerTime) ||
-                    (session != null && session.alarmId == alarmId && session.triggerTime == triggerTime)
-            }
+            activeOwner != null &&
+                DirectBootDurableOwnerStore.isOccurrenceProtectedByOwner(activeOwner, alarmId, triggerTime)
         }
 
-        val normalDelivered = deliveredRecords.filter { it.kind == DirectBootDeliveryRecord.KIND_NORMAL }
+        val normalDelivered = deliveredRecords.filter {
+            it.kind == DirectBootDeliveryRecord.KIND_NORMAL &&
+                it.provenance != DirectBootDeliveryRecord.PROVENANCE_LEGACY_DELIVERY
+        }
         for (delRecord in normalDelivered) {
+            when (
+                val gate = DirectBootDurableOwnerStore.checkOccurrenceRetirementAllowed(
+                    deContext,
+                    delRecord.alarmId,
+                    delRecord.triggerTime
+                )
+            ) {
+                is DirectBootDurableOwnerStore.OwnerRetirementGate.Allowed -> Unit
+                is DirectBootDurableOwnerStore.OwnerRetirementGate.BlockedByActiveOwner -> {
+                    Log.i(TAG, "Deferring DE->CE handoff for active/handover-pending alarmId=${delRecord.alarmId}: ${gate.reason}")
+                    continue
+                }
+                is DirectBootDurableOwnerStore.OwnerRetirementGate.FailClosedCorrupt ->
+                    return handoffBlockedReason("DE DurableOwnerStore is corrupt: ${gate.reason}")
+                is DirectBootDurableOwnerStore.OwnerRetirementGate.FailClosedUnsupportedSchema ->
+                    return handoffBlockedReason("DE DurableOwnerStore unsupported schema version ${gate.foundVersion}")
+            }
             if (isOccurrenceBlockedByActiveOwner(delRecord.alarmId, delRecord.triggerTime)) {
                 Log.i(TAG, "Deferring DE->CE handoff for active/handover-pending alarmId=${delRecord.alarmId}")
                 continue
@@ -206,6 +220,9 @@ class DirectBootUnlockReceiver : BroadcastReceiver() {
 
             when (val handoffRes = DirectBootCeHandoffCoordinator.handoffDelivered(deContext, ceContext, delRecord)) {
                 is CeHandoffResult.Confirmed -> Unit
+                is CeHandoffResult.Rejected.OwnerActive -> {
+                    Log.i(TAG, "Deferring DE->CE delivered handoff (live owner active) for ${delRecord.recordId}: ${handoffRes.details}")
+                }
                 is CeHandoffResult.Rejected.CeLocked -> return handoffBlockedReason("CE Storage is locked")
                 is CeHandoffResult.Rejected.CeContextInvalid -> return handoffRes.details
                 is CeHandoffResult.Rejected.DeStorageCorrupt ->
@@ -229,6 +246,23 @@ class DirectBootUnlockReceiver : BroadcastReceiver() {
 
         val normalMissed = missedRecords.filter { it.kind == DirectBootMissedRecord.KIND_NORMAL }
         for (missedRecord in normalMissed) {
+            when (
+                val gate = DirectBootDurableOwnerStore.checkOccurrenceRetirementAllowed(
+                    deContext,
+                    missedRecord.alarmId,
+                    missedRecord.triggerTime
+                )
+            ) {
+                is DirectBootDurableOwnerStore.OwnerRetirementGate.Allowed -> Unit
+                is DirectBootDurableOwnerStore.OwnerRetirementGate.BlockedByActiveOwner -> {
+                    Log.i(TAG, "Deferring DE->CE missed handoff for active/handover-pending alarmId=${missedRecord.alarmId}: ${gate.reason}")
+                    continue
+                }
+                is DirectBootDurableOwnerStore.OwnerRetirementGate.FailClosedCorrupt ->
+                    return handoffBlockedReason("DE DurableOwnerStore is corrupt: ${gate.reason}")
+                is DirectBootDurableOwnerStore.OwnerRetirementGate.FailClosedUnsupportedSchema ->
+                    return handoffBlockedReason("DE DurableOwnerStore unsupported schema version ${gate.foundVersion}")
+            }
             if (isOccurrenceBlockedByActiveOwner(missedRecord.alarmId, missedRecord.triggerTime)) {
                 Log.i(TAG, "Deferring DE->CE missed handoff for active/handover-pending alarmId=${missedRecord.alarmId}")
                 continue
@@ -250,6 +284,9 @@ class DirectBootUnlockReceiver : BroadcastReceiver() {
 
             when (val handoffRes = DirectBootCeHandoffCoordinator.handoffMissed(deContext, ceContext, missedRecord)) {
                 is CeHandoffResult.Confirmed -> Unit
+                is CeHandoffResult.Rejected.OwnerActive -> {
+                    Log.i(TAG, "Deferring DE->CE missed handoff (live owner active) for ${missedRecord.recordId}: ${handoffRes.details}")
+                }
                 is CeHandoffResult.Rejected.CeLocked -> return handoffBlockedReason("CE Storage is locked")
                 is CeHandoffResult.Rejected.CeContextInvalid -> return handoffRes.details
                 is CeHandoffResult.Rejected.DeStorageCorrupt ->
@@ -276,7 +313,10 @@ class DirectBootUnlockReceiver : BroadcastReceiver() {
 
         fun hasUnretiredDeRecords(deContext: Context): Boolean {
             val hasDel = when (val s = DirectBootDeliveryLedger.readUnacknowledgedRecords(deContext)) {
-                is LedgerStorageState.ValidWithRecords -> s.records.any { it.kind == DirectBootDeliveryRecord.KIND_NORMAL }
+                is LedgerStorageState.ValidWithRecords -> s.records.any {
+                    it.kind == DirectBootDeliveryRecord.KIND_NORMAL &&
+                        it.provenance != DirectBootDeliveryRecord.PROVENANCE_LEGACY_DELIVERY
+                }
                 else -> false
             }
             val hasMissed = when (val s = DirectBootMissedStore.readUnacknowledgedRecords(deContext)) {
@@ -316,6 +356,17 @@ class DirectBootUnlockReceiver : BroadcastReceiver() {
             }
 
             return recoveryMutex.withLock {
+                val repairResult = repairLegacyDeAndCeOrphans(deContext, ceContext, database)
+                if (repairResult is LegacyRepairResult.Rejected) {
+                    val rejectedResult = DirectBootEventConsumerEngine.ConsumerExecutionResult.Rejected(
+                        repairResult.reason
+                    )
+                    Log.w(TAG, "Direct Boot legacy DE/CE repair fail-closed during recovery: ${repairResult.reason}")
+                    onConsumerFinishedSeam(rejectedResult)
+                    return@withLock rejectedResult
+                }
+                val repaired = repairResult as LegacyRepairResult.Completed
+
                 val handoffBlockedReason = performTargetedDeToCeHandoff(deContext, ceContext)
                 if (handoffBlockedReason != null) {
                     val rejectedResult = DirectBootEventConsumerEngine.ConsumerExecutionResult.Rejected(
@@ -328,15 +379,565 @@ class DirectBootUnlockReceiver : BroadcastReceiver() {
 
                 preConsumerHookSeam()
 
-                val result = DirectBootEventConsumerEngine.consumePendingTakeoverRecords(
+                val rawResult = DirectBootEventConsumerEngine.consumePendingTakeoverRecords(
                     context = deContext,
                     ceContext = ceContext,
                     database = database
                 )
+                val result = if (rawResult is DirectBootEventConsumerEngine.ConsumerExecutionResult.NoPendingRecords &&
+                    (repaired.evacuatedDeCount > 0 || repaired.cleanedCeOrphanCount > 0)
+                ) {
+                    DirectBootEventConsumerEngine.ConsumerExecutionResult.Success(
+                        processedCount = repaired.evacuatedDeCount + repaired.cleanedCeOrphanCount,
+                        receiptsCommitted = 0
+                    )
+                } else {
+                    rawResult
+                }
                 Log.i(TAG, "Direct Boot takeover recovery completed: $result")
                 onConsumerFinishedSeam(result)
                 result
             }
+        }
+
+        private sealed class LegacyRepairResult {
+            data class Completed(val evacuatedDeCount: Int, val cleanedCeOrphanCount: Int) : LegacyRepairResult()
+            data class Rejected(val reason: String) : LegacyRepairResult()
+        }
+
+        private sealed class LiveDeGateReadResult {
+            data class Snapshot(
+                val allClaims: List<LegacyClaimRecord>,
+                val queue: List<DirectBootQueueItem>,
+                val owner: DirectBootDurableOwner?,
+                val missed: List<DirectBootMissedRecord>,
+                val witness: List<DirectBootFiredWitnessRecord>
+            ) : LiveDeGateReadResult() {
+                fun isBlockedByV2(alarmId: Long, triggerTime: Long): Boolean {
+                    val inQueue = queue.any { it.alarmId == alarmId && it.triggerTime == triggerTime }
+                    val inOwner = owner != null &&
+                        DirectBootDurableOwnerStore.isOccurrenceProtectedByOwner(owner, alarmId, triggerTime)
+                    val inMissed = missed.any { it.alarmId == alarmId && it.triggerTime == triggerTime }
+                    val inWitness = witness.any { it.alarmId == alarmId && it.triggerTime == triggerTime }
+                    return inQueue || inOwner || inMissed || inWitness
+                }
+            }
+            data class Rejected(val reason: String) : LiveDeGateReadResult()
+        }
+
+        private fun readLiveLegacyRepairDeGateLocked(deContext: Context): LiveDeGateReadResult {
+            val gatedClaims = when (val gatedState = DirectBootLegacyClaimStore.inspectStorageState(deContext)) {
+                is LegacyClaimStorageState.Corrupt ->
+                    return LiveDeGateReadResult.Rejected("DE LegacyClaimStore is corrupt: ${gatedState.reason}")
+                is LegacyClaimStorageState.UnsupportedSchema ->
+                    return LiveDeGateReadResult.Rejected("DE LegacyClaimStore unsupported schema version ${gatedState.foundVersion}")
+                is LegacyClaimStorageState.Absent,
+                is LegacyClaimStorageState.ValidEmpty -> emptyList()
+                is LegacyClaimStorageState.ValidWithRecords -> gatedState.records
+            }
+            val unlockedClaims = when (val unlockedState = DirectBootLegacyClaimStore.inspectUnlockedStorageState(deContext)) {
+                is LegacyClaimStorageState.Corrupt ->
+                    return LiveDeGateReadResult.Rejected("DE UnlockedLegacyClaimStore is corrupt: ${unlockedState.reason}")
+                is LegacyClaimStorageState.UnsupportedSchema ->
+                    return LiveDeGateReadResult.Rejected("DE UnlockedLegacyClaimStore unsupported schema version ${unlockedState.foundVersion}")
+                is LegacyClaimStorageState.Absent,
+                is LegacyClaimStorageState.ValidEmpty -> emptyList()
+                is LegacyClaimStorageState.ValidWithRecords -> unlockedState.records
+            }
+            val queue = when (val queueState = DirectBootAlarmCache.inspectQueueStorageState(deContext)) {
+                is QueueStorageState.Absent,
+                is QueueStorageState.ValidEmpty -> emptyList()
+                is QueueStorageState.ValidWithItems -> queueState.items
+                is QueueStorageState.Corrupt ->
+                    return LiveDeGateReadResult.Rejected("DE Queue is corrupt: ${queueState.reason}")
+                is QueueStorageState.UnsupportedSchema ->
+                    return LiveDeGateReadResult.Rejected("DE Queue unsupported schema version ${queueState.foundVersion}")
+            }
+            val owner = when (val ownerState = DirectBootDurableOwnerStore.read(deContext)) {
+                is OwnerReadResult.Absent -> null
+                is OwnerReadResult.Success -> ownerState.owner
+                is OwnerReadResult.Corrupt ->
+                    return LiveDeGateReadResult.Rejected("DE DurableOwnerStore is corrupt: ${ownerState.reason}")
+                is OwnerReadResult.UnsupportedSchema ->
+                    return LiveDeGateReadResult.Rejected("DE DurableOwnerStore unsupported schema version ${ownerState.foundVersion}")
+            }
+            val missed = when (val missedState = DirectBootMissedStore.readUnacknowledgedRecords(deContext)) {
+                is MissedStoreStorageState.Absent,
+                is MissedStoreStorageState.ValidEmpty -> emptyList()
+                is MissedStoreStorageState.ValidWithRecords -> missedState.records
+                is MissedStoreStorageState.Corrupt ->
+                    return LiveDeGateReadResult.Rejected("DE MissedStore is corrupt: ${missedState.reason}")
+                is MissedStoreStorageState.UnsupportedSchema ->
+                    return LiveDeGateReadResult.Rejected("DE MissedStore unsupported schema version ${missedState.foundVersion}")
+                is MissedStoreStorageState.PersistenceUncertain ->
+                    return LiveDeGateReadResult.Rejected("DE MissedStore persistence uncertain: ${missedState.reason}")
+            }
+            val witness = when (val witnessState = DirectBootFiredWitnessLedger.readWitnesses(deContext)) {
+                is WitnessLedgerState.Absent,
+                is WitnessLedgerState.ValidEmpty -> emptyList()
+                is WitnessLedgerState.ValidWithRecords -> witnessState.records
+                is WitnessLedgerState.Corrupt ->
+                    return LiveDeGateReadResult.Rejected("DE FiredWitnessLedger is corrupt: ${witnessState.reason}")
+                is WitnessLedgerState.UnsupportedSchema ->
+                    return LiveDeGateReadResult.Rejected("DE FiredWitnessLedger unsupported schema version ${witnessState.foundVersion}")
+            }
+            return LiveDeGateReadResult.Snapshot(
+                allClaims = gatedClaims + unlockedClaims,
+                queue = queue,
+                owner = owner,
+                missed = missed,
+                witness = witness
+            )
+        }
+
+        private fun canonicalTerminalFamily(code: String?): String? = when (code) {
+            "DISMISSED", "EMERGENCY_DISMISSED", "MAX_SNOOZE_DISMISSED" -> "DISMISSED"
+            "AUTO_END", "AUTO_SILENCED", "ABSOLUTE_TIMEOUT", "MISSED" -> "MISSED_OR_AUTO_END"
+            "SKIPPED" -> "SKIPPED"
+            "ABORTED", "SUPERSEDED" -> "ABORTED_OR_SUPERSEDED"
+            else -> null
+        }
+
+        private suspend fun repairLegacyDeAndCeOrphans(
+            deContext: Context,
+            ceContext: Context,
+            database: AlarmDatabase
+        ): LegacyRepairResult {
+            // Phase 0 (Read-Only Pre-Scan): enumerate candidate legacy normal records in DE & CE
+            val candidateAlarmIds = LinkedHashSet<Long>()
+            val candidateOccurrences = LinkedHashSet<Pair<Long, Long>>()
+            when (val ledgerPre = DirectBootDeliveryLedger.inspectStorageState(deContext)) {
+                is LedgerStorageState.Corrupt ->
+                    return LegacyRepairResult.Rejected("DE DeliveryLedger is corrupt: ${ledgerPre.reason}")
+                is LedgerStorageState.UnsupportedSchema ->
+                    return LegacyRepairResult.Rejected("DE DeliveryLedger unsupported schema version ${ledgerPre.foundVersion}")
+                is LedgerStorageState.ValidWithRecords -> {
+                    ledgerPre.records
+                        .filter {
+                            it.kind == DirectBootDeliveryRecord.KIND_NORMAL &&
+                                it.provenance == DirectBootDeliveryRecord.PROVENANCE_LEGACY_DELIVERY
+                        }
+                        .forEach {
+                            candidateAlarmIds.add(it.alarmId)
+                            candidateOccurrences.add(it.alarmId to it.triggerTime)
+                        }
+                }
+                is LedgerStorageState.Absent,
+                is LedgerStorageState.ValidEmpty -> Unit
+            }
+
+            val preScannedCeRecords = when (val cePre = DirectBootCeTakeoverStore.inspectStorageState(ceContext)) {
+                is CeTakeoverStorageState.CeLocked ->
+                    return LegacyRepairResult.Rejected("CE Storage is locked")
+                is CeTakeoverStorageState.CeContextRejected ->
+                    return LegacyRepairResult.Rejected(cePre.reason)
+                is CeTakeoverStorageState.Corrupt ->
+                    return LegacyRepairResult.Rejected("CE Storage is corrupt: ${cePre.reason}")
+                is CeTakeoverStorageState.UnsupportedSchema ->
+                    return LegacyRepairResult.Rejected("CE Storage unsupported schema version ${cePre.foundVersion}")
+                is CeTakeoverStorageState.ValidWithRecords -> {
+                    cePre.records
+                        .filterIsInstance<CeTakeoverRecord.Delivered>()
+                        .filter { it.provenance == DirectBootDeliveryRecord.PROVENANCE_LEGACY_DELIVERY }
+                        .also { list ->
+                            list.forEach {
+                                candidateAlarmIds.add(it.alarmId)
+                                candidateOccurrences.add(it.alarmId to it.triggerTime)
+                            }
+                        }
+                }
+                is CeTakeoverStorageState.Absent,
+                is CeTakeoverStorageState.ValidEmpty -> emptyList()
+            }
+
+            if (candidateAlarmIds.isEmpty() && preScannedCeRecords.isEmpty()) {
+                return LegacyRepairResult.Completed(evacuatedDeCount = 0, cleanedCeOrphanCount = 0)
+            }
+
+            // Phase 1 (Contract A — Pre-Write Zero-Mutation): execute ALL 7 Room read-only queries
+            // strictly outside DirectBootStorageLock.lock / ceStorageLock and BEFORE any DE or CE write.
+            val receiptDao = database.directBootOccurrenceReceiptDao()
+            val alarmEventDao = database.alarmEventDao()
+            val alarmSessionDao = database.alarmSessionDao()
+            val alarmIncidentEventDao = database.alarmIncidentEventDao()
+            val alarmDao = database.alarmDao()
+
+            val receiptsByAlarm = HashMap<Long, List<com.sysadmindoc.alarmclock.data.local.entity.DirectBootOccurrenceReceipt>>()
+            for (alarmId in candidateAlarmIds) {
+                try {
+                    receiptsByAlarm[alarmId] = receiptDao.findByAlarmId(alarmId)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    return LegacyRepairResult.Rejected("Room 38 receipt query failed for alarmId=$alarmId: ${e.message}")
+                }
+            }
+
+            val receiptsByOccurrenceKey = HashMap<String, com.sysadmindoc.alarmclock.data.local.entity.DirectBootOccurrenceReceipt?>()
+            for (ceRec in preScannedCeRecords) {
+                try {
+                    receiptsByOccurrenceKey[ceRec.occurrenceKey] = receiptDao.findByOccurrenceKey(ceRec.occurrenceKey)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    return LegacyRepairResult.Rejected("Room 38 occurrenceKey query failed for ${ceRec.occurrenceKey}: ${e.message}")
+                }
+            }
+
+            val finalTerminalEventsByAlarm = HashMap<Long, List<com.sysadmindoc.alarmclock.data.local.entity.AlarmEvent>>()
+            for (alarmId in candidateAlarmIds) {
+                try {
+                    finalTerminalEventsByAlarm[alarmId] = alarmEventDao.findFinalTerminalEventsForAlarm(alarmId)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    return LegacyRepairResult.Rejected("Room AlarmEvent final-terminal query failed for alarmId=$alarmId: ${e.message}")
+                }
+            }
+
+            val nonCompletedSessions = try {
+                alarmSessionDao.getNonCompletedSessionsDesc()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                return LegacyRepairResult.Rejected("Room AlarmSession non-completed query failed: ${e.message}")
+            }
+            if (nonCompletedSessions.any { it.alarmId <= 0L }) {
+                return LegacyRepairResult.Rejected("Corrupt non-completed AlarmSession row with invalid alarmId")
+            }
+
+            val completedSessionsByAlarm = HashMap<Long, List<com.sysadmindoc.alarmclock.data.local.entity.AlarmSessionEntity>>()
+            for (alarmId in candidateAlarmIds) {
+                try {
+                    completedSessionsByAlarm[alarmId] = alarmSessionDao.getCompletedSessionsForAlarm(alarmId)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    return LegacyRepairResult.Rejected("Room AlarmSession completed query failed for alarmId=$alarmId: ${e.message}")
+                }
+            }
+
+            val succeededIncidentsByOccurrence = HashMap<Pair<Long, Long>, List<com.sysadmindoc.alarmclock.data.local.entity.AlarmIncidentEvent>>()
+            for (occurrence in candidateOccurrences) {
+                try {
+                    succeededIncidentsByOccurrence[occurrence] = alarmIncidentEventDao.findSucceededIncidentsByOccurrence(
+                        alarmId = occurrence.first,
+                        scheduledAt = occurrence.second
+                    )
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    return LegacyRepairResult.Rejected(
+                        "Room AlarmIncidentEvent query failed for (${occurrence.first}, ${occurrence.second}): ${e.message}"
+                    )
+                }
+            }
+
+            val alarmsById = HashMap<Long, com.sysadmindoc.alarmclock.data.model.Alarm?>()
+            for (alarmId in candidateAlarmIds) {
+                try {
+                    alarmsById[alarmId] = alarmDao.getById(alarmId)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    return LegacyRepairResult.Rejected("Room Alarm query failed for alarmId=$alarmId: ${e.message}")
+                }
+            }
+
+            fun hasPositiveLegacyTerminalProofLocked(
+                allClaims: List<LegacyClaimRecord>,
+                alarmId: Long,
+                triggerTime: Long,
+                generation: Int,
+                sourceRecordId: String?
+            ): Boolean {
+                // Stage 0.1: Live non-terminal claim veto (CLAIMED_RECEIVER..OUTPUT_OBSERVED, UNKNOWN)
+                val matchingClaims = allClaims.filter { it.alarmId == alarmId && it.scheduledAt == triggerTime }
+                if (matchingClaims.any { it.state != LegacyClaimState.TERMINAL }) {
+                    return false
+                }
+                if (sourceRecordId != null &&
+                    allClaims.any { it.migratedFromLedgerRecordId == sourceRecordId && it.state != LegacyClaimState.TERMINAL }
+                ) {
+                    return false
+                }
+
+                // Stage 0.2: Active / non-terminal Room session veto (H4-02)
+                if (nonCompletedSessions.any { it.alarmId == alarmId }) {
+                    return false
+                }
+
+                // Stage 0.3: Active re-arm veto (C4)
+                val alarm = alarmsById[alarmId]
+                if (alarm != null && alarm.isEnabled && alarm.nextTriggerTime == triggerTime) {
+                    return false
+                }
+
+                // Stage 1: Positive Path 0 — verified TERMINAL legacy claim (R2B06 / R2B07)
+                val hasTerminalClaimProof = matchingClaims.any {
+                    it.refireCount == 0 &&
+                        it.state == LegacyClaimState.TERMINAL &&
+                        it.terminalOutcome != null &&
+                        it.claimNonce.isNotBlank() &&
+                        (it.migratedFromLedgerRecordId == null ||
+                            sourceRecordId == null ||
+                            it.migratedFromLedgerRecordId == sourceRecordId)
+                }
+                if (hasTerminalClaimProof) {
+                    return true
+                }
+
+                // Stage 2: Positive Room Historical Proof (only when matchingClaims is empty)
+                if (matchingClaims.isNotEmpty()) {
+                    return false
+                }
+
+                val finalEvents = finalTerminalEventsByAlarm[alarmId].orEmpty()
+                val completedSessions = completedSessionsByAlarm[alarmId].orEmpty()
+
+                // Path A: Exact-occurrence final terminal AlarmEvent (Bridge=OFF / single-occurrence)
+                val exactEvents = finalEvents.filter { event ->
+                    event.scheduledTime == triggerTime && canonicalTerminalFamily(event.action) != null
+                }
+                if (exactEvents.isNotEmpty()) {
+                    val exactFamilies = exactEvents.mapNotNull { canonicalTerminalFamily(it.action) }.toSet()
+                    if (exactFamilies.size != 1) {
+                        return false
+                    }
+                    val eventFamily = exactFamilies.single()
+                    val coveringCompleted = completedSessions.filter { session ->
+                        session.canonicalBaseTriggerMs == triggerTime ||
+                            session.refireEpochMs == triggerTime ||
+                            (session.canonicalBaseTriggerMs > 0L &&
+                                session.completedAtEpochMs != null &&
+                                triggerTime >= session.canonicalBaseTriggerMs &&
+                                triggerTime <= session.completedAtEpochMs)
+                    }
+                    if (coveringCompleted.isEmpty()) {
+                        return true
+                    }
+                    val allCoveringConsistent = coveringCompleted.all { session ->
+                        val sessionFamily = canonicalTerminalFamily(session.terminalReason)
+                        session.generation == generation &&
+                            sessionFamily != null &&
+                            sessionFamily == eventFamily
+                    }
+                    return allCoveringConsistent
+                }
+
+                // Path B: Multi-Snooze Chain Proof (T1 -> ... -> Tk, Bridge=ON, H3-01 / C4)
+                val coveringCompletedSessions = completedSessions.filter { session ->
+                    session.sessionState == "COMPLETED" &&
+                        session.generation == generation &&
+                        session.canonicalBaseTriggerMs > 0L &&
+                        session.completedAtEpochMs != null &&
+                        triggerTime > session.canonicalBaseTriggerMs &&
+                        triggerTime <= session.completedAtEpochMs
+                }
+                if (coveringCompletedSessions.isEmpty()) {
+                    return false
+                }
+
+                val coveringFamilies = coveringCompletedSessions
+                    .mapNotNull { canonicalTerminalFamily(it.terminalReason) }
+                    .toSet()
+                if (coveringFamilies.size != 1) {
+                    return false
+                }
+
+                val incidentsAtTrigger = succeededIncidentsByOccurrence[alarmId to triggerTime].orEmpty()
+                if (incidentsAtTrigger.isEmpty()) {
+                    return false
+                }
+                val expectedFireId = com.sysadmindoc.alarmclock.data.local.entity.AlarmIncidentEvent.fireIdFor(
+                    alarmId,
+                    triggerTime
+                )
+
+                return coveringCompletedSessions.any { session ->
+                    val sessionFamily = canonicalTerminalFamily(session.terminalReason) ?: return@any false
+                    if (session.snoozeCount <= 0) return@any false
+                    if (session.refireEpochMs != 0L && session.refireEpochMs != triggerTime) return@any false
+
+                    val hasMatchingIncident = incidentsAtTrigger.any { incident ->
+                        incident.alarmId == alarmId &&
+                            incident.scheduledAt == triggerTime &&
+                            incident.fireId == expectedFireId &&
+                            incident.status == com.sysadmindoc.alarmclock.data.local.entity.AlarmIncidentEvent.STATUS_SUCCEEDED &&
+                            canonicalTerminalFamily(incident.reasonCode) == sessionFamily
+                    }
+                    if (!hasMatchingIncident) return@any false
+
+                    finalEvents.any { event ->
+                        event.scheduledTime == session.canonicalBaseTriggerMs &&
+                            event.snoozeCount == session.snoozeCount &&
+                            canonicalTerminalFamily(event.action) == sessionFamily
+                    }
+                }
+            }
+
+            // Phase 2 (DE DeliveryLedger Evacuation — 0 Room DAO calls)
+            var evacuatedDeCount = 0
+            val qualifiedCeOccurrenceKeys = HashSet<String>()
+
+            synchronized(DirectBootStorageLock.lock) {
+                val liveGate = when (val g = readLiveLegacyRepairDeGateLocked(deContext)) {
+                    is LiveDeGateReadResult.Rejected -> return LegacyRepairResult.Rejected(g.reason)
+                    is LiveDeGateReadResult.Snapshot -> g
+                }
+
+                val ledgerRecords = when (val ledgerState = DirectBootDeliveryLedger.inspectStorageState(deContext)) {
+                    is LedgerStorageState.Absent,
+                    is LedgerStorageState.ValidEmpty -> emptyList()
+                    is LedgerStorageState.ValidWithRecords -> ledgerState.records
+                    is LedgerStorageState.Corrupt ->
+                        return LegacyRepairResult.Rejected("DE DeliveryLedger is corrupt: ${ledgerState.reason}")
+                    is LedgerStorageState.UnsupportedSchema ->
+                        return LegacyRepairResult.Rejected("DE DeliveryLedger unsupported schema version ${ledgerState.foundVersion}")
+                }
+
+                val isQualifiedLegacyNormalForEvacuation: (DirectBootDeliveryRecord) -> Boolean = { rec ->
+                    if (rec.kind != DirectBootDeliveryRecord.KIND_NORMAL ||
+                        rec.provenance != DirectBootDeliveryRecord.PROVENANCE_LEGACY_DELIVERY
+                    ) {
+                        false
+                    } else {
+                        val inRoom = receiptsByAlarm[rec.alarmId].orEmpty().any {
+                            it.triggerTime == rec.triggerTime || it.sourceRecordId == rec.recordId
+                        }
+                        !liveGate.isBlockedByV2(rec.alarmId, rec.triggerTime) &&
+                            !inRoom &&
+                            hasPositiveLegacyTerminalProofLocked(
+                                allClaims = liveGate.allClaims,
+                                alarmId = rec.alarmId,
+                                triggerTime = rec.triggerTime,
+                                generation = rec.generation,
+                                sourceRecordId = rec.recordId
+                            )
+                    }
+                }
+
+                val toEvacuate = ledgerRecords.filter(isQualifiedLegacyNormalForEvacuation)
+                if (toEvacuate.isNotEmpty()) {
+                    val remaining = ledgerRecords.filterNot(isQualifiedLegacyNormalForEvacuation)
+                    val newPayload = DirectBootDeliveryLedger.serializeRecordsToJson(remaining)
+                    val committed = try {
+                        DirectBootDeliveryLedger.commitSeam(
+                            DirectBootDeliveryLedger.getDePrefs(deContext),
+                            newPayload
+                        )
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (!committed || DirectBootDeliveryLedger.getRawPayload(deContext) != newPayload) {
+                        return LegacyRepairResult.Rejected("Failed to persist evacuated legacy normal records in DE DeliveryLedger")
+                    }
+                    evacuatedDeCount = toEvacuate.size
+                }
+
+                for (ceRec in preScannedCeRecords) {
+                    if (receiptsByOccurrenceKey[ceRec.occurrenceKey] != null) {
+                        continue
+                    }
+                    if (!liveGate.isBlockedByV2(ceRec.alarmId, ceRec.triggerTime) &&
+                        hasPositiveLegacyTerminalProofLocked(
+                            allClaims = liveGate.allClaims,
+                            alarmId = ceRec.alarmId,
+                            triggerTime = ceRec.triggerTime,
+                            generation = ceRec.generation,
+                            sourceRecordId = ceRec.sourceRecordId
+                        )
+                    ) {
+                        qualifiedCeOccurrenceKeys.add(ceRec.occurrenceKey)
+                    }
+                }
+            }
+
+            // Phase 3 (Contract B & C — CE Legacy Orphan Release under DirectBootStorageLock.lock -> ceStorageLock, 0 Room calls)
+            var cleanedCeOrphanCount = 0
+            val ceRecords = when (val ceState = DirectBootCeTakeoverStore.inspectStorageState(ceContext)) {
+                is CeTakeoverStorageState.Absent,
+                is CeTakeoverStorageState.ValidEmpty -> emptyList()
+                is CeTakeoverStorageState.ValidWithRecords -> ceState.records
+                is CeTakeoverStorageState.CeLocked ->
+                    return LegacyRepairResult.Rejected("CE Storage is locked")
+                is CeTakeoverStorageState.CeContextRejected ->
+                    return LegacyRepairResult.Rejected(ceState.reason)
+                is CeTakeoverStorageState.Corrupt ->
+                    return LegacyRepairResult.Rejected("CE Storage is corrupt: ${ceState.reason}")
+                is CeTakeoverStorageState.UnsupportedSchema ->
+                    return LegacyRepairResult.Rejected("CE Storage unsupported schema version ${ceState.foundVersion}")
+            }
+
+            for (ceRec in ceRecords) {
+                if (ceRec !is CeTakeoverRecord.Delivered ||
+                    ceRec.provenance != DirectBootDeliveryRecord.PROVENANCE_LEGACY_DELIVERY ||
+                    ceRec.occurrenceKey !in qualifiedCeOccurrenceKeys
+                ) {
+                    continue
+                }
+                if (receiptsByOccurrenceKey[ceRec.occurrenceKey] != null) {
+                    continue
+                }
+
+                // Hold DirectBootStorageLock.lock across live check AND CE releaseSlotWithResult (outer DE -> inner CE)
+                // and re-evaluate live DE claims/V2 state inside preCommitGuard right before CE commitSeam (H3-03).
+                var rejectedReason: String? = null
+                synchronized(DirectBootStorageLock.lock) {
+                    val liveGate = when (val g = readLiveLegacyRepairDeGateLocked(deContext)) {
+                        is LiveDeGateReadResult.Rejected -> {
+                            rejectedReason = g.reason
+                            null
+                        }
+                        is LiveDeGateReadResult.Snapshot -> g
+                    }
+                    if (liveGate != null) {
+                        val safeNow = !liveGate.isBlockedByV2(ceRec.alarmId, ceRec.triggerTime) &&
+                            hasPositiveLegacyTerminalProofLocked(
+                                allClaims = liveGate.allClaims,
+                                alarmId = ceRec.alarmId,
+                                triggerTime = ceRec.triggerTime,
+                                generation = ceRec.generation,
+                                sourceRecordId = ceRec.sourceRecordId
+                            )
+                        if (safeNow) {
+                            val rel = DirectBootCeTakeoverStore.releaseSlotWithResultWithLiveGuard(
+                                ceContext = ceContext,
+                                occurrenceKey = ceRec.occurrenceKey,
+                                preCommitGuard = {
+                                    when (val guardGate = readLiveLegacyRepairDeGateLocked(deContext)) {
+                                        is LiveDeGateReadResult.Rejected -> false
+                                        is LiveDeGateReadResult.Snapshot ->
+                                            !guardGate.isBlockedByV2(ceRec.alarmId, ceRec.triggerTime) &&
+                                                hasPositiveLegacyTerminalProofLocked(
+                                                    allClaims = guardGate.allClaims,
+                                                    alarmId = ceRec.alarmId,
+                                                    triggerTime = ceRec.triggerTime,
+                                                    generation = ceRec.generation,
+                                                    sourceRecordId = ceRec.sourceRecordId
+                                                )
+                                    }
+                                }
+                            )
+                            when (rel) {
+                                is CeSlotReleaseResult.Released -> cleanedCeOrphanCount++
+                                is CeSlotReleaseResult.AlreadyAbsent -> Unit
+                                is CeSlotReleaseResult.PreCommitGuardRejected -> {
+                                    Log.w(TAG, "CE legacy orphan release blocked fail-closed by live preCommitGuard: ${rel.reason}")
+                                }
+                                else -> {
+                                    rejectedReason = "Failed to release CE legacy orphan ${ceRec.occurrenceKey}: $rel"
+                                }
+                            }
+                        }
+                    }
+                }
+                if (rejectedReason != null) {
+                    return LegacyRepairResult.Rejected(rejectedReason!!)
+                }
+            }
+
+            return LegacyRepairResult.Completed(evacuatedDeCount, cleanedCeOrphanCount)
         }
 
         @VisibleForTesting

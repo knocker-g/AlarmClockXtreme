@@ -51,6 +51,9 @@ abstract class AlarmSessionDao {
     @Query("SELECT * FROM alarm_sessions WHERE sessionState IN ('FIRING', 'SNOOZED', 'WAKE_CHECK_WAITING', 'WAKE_CHECK_ACTIVE') ORDER BY creationSequence ASC")
     abstract suspend fun getActiveSessions(): List<AlarmSessionEntity>
 
+    @Query("SELECT * FROM alarm_sessions WHERE sessionState != 'COMPLETED' ORDER BY creationSequence DESC")
+    abstract suspend fun getNonCompletedSessionsDesc(): List<AlarmSessionEntity>
+
     @Query("SELECT * FROM alarm_sessions WHERE alarmId = :alarmId AND sessionState IN ('FIRING', 'SNOOZED', 'WAKE_CHECK_WAITING', 'WAKE_CHECK_ACTIVE') ORDER BY creationSequence ASC")
     abstract suspend fun getActiveSessionsForAlarm(alarmId: Long): List<AlarmSessionEntity>
 
@@ -87,6 +90,9 @@ abstract class AlarmSessionDao {
         completedAtEpochMs: Long?,
         terminalReason: String?
     ): Int
+
+    @Query("SELECT * FROM alarm_sessions WHERE alarmId = :alarmId AND sessionState = 'COMPLETED' ORDER BY completedAtEpochMs DESC, updatedAtEpochMs DESC")
+    abstract suspend fun getCompletedSessionsForAlarm(alarmId: Long): List<AlarmSessionEntity>
 
     @Query("DELETE FROM alarm_sessions WHERE completedAtEpochMs IS NOT NULL AND completedAtEpochMs < :thresholdEpochMs")
     abstract suspend fun deleteExpiredTerminalSessions(thresholdEpochMs: Long): Int

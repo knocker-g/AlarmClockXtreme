@@ -302,6 +302,26 @@ class DirectBootDeliveryAuthorizer(
                 }
             }
 
+            // 4. Symmetric Cross-Lane Legacy Claim Fence (gated + unlocked stores, fail-closed on Corrupt/UnsupportedSchema)
+            when (val legacyStatus = DirectBootLegacyClaimStore.inspectCrossLaneLegacyClaimStatusLocked(
+                context,
+                identity.alarmId,
+                identity.triggerTime
+            )) {
+                is CrossLaneLegacyClaimStatus.Clear -> Unit
+                is CrossLaneLegacyClaimStatus.BlockedByClaim -> {
+                    return@synchronized DeliveryPrequalificationResult.DuplicateDelivery(
+                        "Occurrence already claimed by Legacy (${legacyStatus.keyName}, state=${legacyStatus.record.state}) for alarmId=${identity.alarmId}, triggerTime=${identity.triggerTime}",
+                        legacyStatus.record.claimNonce
+                    )
+                }
+                is CrossLaneLegacyClaimStatus.StorageUnverifiable -> {
+                    return@synchronized DeliveryPrequalificationResult.StorageUnverifiable(
+                        "${legacyStatus.storeDomain} storage is unverifiable: ${legacyStatus.reason}"
+                    )
+                }
+            }
+
             DeliveryPrequalificationResult.Eligible(
                 identity = identity,
                 headItem = headItem

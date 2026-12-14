@@ -54,5 +54,45 @@ data class DirectBootOccurrenceReceipt(
                 .digest(canonicalString.toByteArray(StandardCharsets.UTF_8))
             return digest.joinToString("") { "%02x".format(it) }
         }
+
+        fun quickOccurrenceKey(
+            alarmId: Long,
+            triggerTime: Long,
+            restoreEpoch: Long = 0L
+        ): String {
+            return if (restoreEpoch > 0L) {
+                "quick_${alarmId}_epoch${restoreEpoch}_trig_${triggerTime}"
+            } else {
+                "quick_${alarmId}_trig_${triggerTime}"
+            }
+        }
+
+        /**
+         * Canonical Quick restoreEpoch compatibility predicate (KNO-166 C3).
+         * - Unknown/uninitialized currentRestoreEpoch (null or <= 0L): fail-closed suppress (true).
+         * - Legacy unqualified receipt (restoreEpoch <= 0L): compatible with pre-restore epoch <= 1L,
+         *   NEVER suppresses post-restore epoch >= 2L.
+         * - Explicit epoch on both sides (> 0L): requires exact equality.
+         */
+        fun isQuickEpochCompatible(
+            receiptRestoreEpoch: Long,
+            currentRestoreEpoch: Long?
+        ): Boolean {
+            if (currentRestoreEpoch == null || currentRestoreEpoch <= 0L) return true
+            if (receiptRestoreEpoch <= 0L) return currentRestoreEpoch <= 1L
+            return receiptRestoreEpoch == currentRestoreEpoch
+        }
+
+        fun matchesQuickReceiptForEpoch(
+            receipt: DirectBootOccurrenceReceipt,
+            alarmId: Long,
+            triggerTime: Long,
+            currentRestoreEpoch: Long?
+        ): Boolean {
+            return receipt.recordType == "QUICK_DELIVERED" &&
+                receipt.alarmId == alarmId &&
+                receipt.triggerTime == triggerTime &&
+                isQuickEpochCompatible(receipt.restoreEpoch, currentRestoreEpoch)
+        }
     }
 }
