@@ -1271,14 +1271,17 @@ class ScheduleAuthorityOwnerTest {
         authorityDao.insertAuthority(
             initialAuthority.copy(alarmId = 43L, instanceToken = "token-instance-43", actionKey = "action-init-43")
         )
+        authorityDao.insertAuthority(
+            initialAuthority.copy(alarmId = 44L, instanceToken = "token-instance-44", actionKey = "action-init-44")
+        )
         cleanJournalFiles()
 
         val entered42 = CompletableDeferred<Unit>()
         val release42 = CompletableDeferred<Unit>()
         var capturedCtxFrom42: CoroutineContext? = null
-        var applierCallsFor43 = 0
+        var applierCallsForNon42 = 0
         val barrierReleasedFlag = AtomicBoolean(false)
-        var ran43BeforeRelease = false
+        var ranNon42BeforeRelease = false
 
         val contextOwner = createOwnerWithContextIfAvailable(
             applier = MainSlotApplier { auth ->
@@ -1286,10 +1289,10 @@ class ScheduleAuthorityOwnerTest {
                     capturedCtxFrom42 = currentCoroutineContext()
                     entered42.complete(Unit)
                     release42.await()
-                } else if (auth.alarmId == 43L) {
-                    applierCallsFor43++
+                } else if (auth.alarmId == 43L || auth.alarmId == 44L) {
+                    applierCallsForNon42++
                     if (!barrierReleasedFlag.get()) {
-                        ran43BeforeRelease = true
+                        ranNon42BeforeRelease = true
                     }
                 }
                 true
@@ -1313,7 +1316,7 @@ class ScheduleAuthorityOwnerTest {
         val job3 = if (clonedLeaseCtx != null) {
             async(Dispatchers.Default) {
                 withContext(clonedLeaseCtx) {
-                    contextOwner.executeOperation(43L, "SET", 1700000030000L, "act-s3c-clone", expectedRevision = 1L)
+                    contextOwner.executeOperation(44L, "SET", 1700000030000L, "act-s3c-clone", expectedRevision = 1L)
                 }
             }
         } else null
@@ -1323,18 +1326,22 @@ class ScheduleAuthorityOwnerTest {
         if (job3 != null) {
             assertFalse("S3c: Coroutine 3 MUST NOT hijack active lease via reflection while job1 holds L1", job3.isCompleted)
         }
-        assertFalse("S3c: Alarm 43 OS apply MUST NOT run before job1 releases L1", ran43BeforeRelease)
-        assertEquals(0, applierCallsFor43)
+        assertFalse("S3c: Alarm 43/44 OS apply MUST NOT run before job1 releases L1", ranNon42BeforeRelease)
+        assertEquals(0, applierCallsForNon42)
         assertEquals(1L, authorityDao.getAuthorityByAlarmId(43L)?.scheduleRevision)
+        assertEquals(1L, authorityDao.getAuthorityByAlarmId(44L)?.scheduleRevision)
 
         barrierReleasedFlag.set(true)
         release42.complete(Unit)
         withTimeout(5_000L) {
             assertTrue(job1.await() is OwnerResult.OsAccepted)
             assertTrue(job2.await() is OwnerResult.OsAccepted)
-            job3?.await()
+            val job3Result = job3?.await()
+            if (job3Result != null) {
+                assertTrue(job3Result is OwnerResult.OsAccepted)
+            }
         }
-        assertFalse("S3c: Alarm 43 MUST only execute after L1 was released", ran43BeforeRelease)
+        assertFalse("S3c: Alarm 43/44 MUST only execute after L1 was released", ranNon42BeforeRelease)
     }
 
     private suspend fun <T> withMockedWorkManager(block: suspend () -> T): T {

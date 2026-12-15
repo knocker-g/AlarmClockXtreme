@@ -32,6 +32,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
@@ -726,8 +727,8 @@ class AlarmEditScheduleUiTest {
             try {
                 val done = kotlinx.coroutines.CompletableDeferred<Boolean>()
                 viewModel.save(onComplete = { done.complete(true) })
-                withTimeoutOrNull(1500L) {
-                    viewModel.uiState.first { !it.isSaving }
+                withTimeout(5_000L) {
+                    assertTrue("W4(edit): onComplete MUST be called", done.await())
                 }
                 assertEquals("W4(edit): OS PI MUST be cancelled", 0, shadowAm.scheduledAlarms.size)
                 assertEquals(

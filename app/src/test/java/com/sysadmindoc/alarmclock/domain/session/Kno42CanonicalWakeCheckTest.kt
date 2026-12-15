@@ -182,6 +182,7 @@ class Kno42CanonicalWakeCheckTest {
         AlarmService.clearUiGuardsForTesting()
         AlarmServiceCallbackPolicy.defaultTracker.resetState()
         AlarmFullScreenFallback.clearForTesting()
+        context.getSystemService(NotificationManager::class.java).cancelAll()
         ShadowLooper.idleMainLooper()
         drainStartedIntents()
     }
@@ -415,6 +416,9 @@ class Kno42CanonicalWakeCheckTest {
         val schedAt = alarm.nextTriggerTime
         val fireId = AlarmFireDismissContract.fireId(alarm.id, schedAt)
 
+        val nm = context.getSystemService(NotificationManager::class.java)
+        assertEquals(0, shadowOf(nm).allNotifications.size)
+
         val controller = Robolectric.buildService(AlarmService::class.java)
         controller.create()
         val service = controller.get()
@@ -451,7 +455,6 @@ class Kno42CanonicalWakeCheckTest {
         // Legacy WakeConfirmOccurrenceStore MUST remain completely untouched in Canonical mode
         assertNull(WakeConfirmOccurrenceStore.findRecord(context, alarm.id, schedAt))
         // Zero notifications during WAKE_CHECK_WAITING
-        val nm = context.getSystemService(NotificationManager::class.java)
         assertEquals(0, shadowOf(nm).allNotifications.size)
 
         // Advance to checkAt -> WakeConfirmWorker ACTIVATE -> WAKE_CHECK_ACTIVE + nav-only notification
