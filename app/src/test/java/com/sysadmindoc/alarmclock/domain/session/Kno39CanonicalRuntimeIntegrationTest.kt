@@ -2460,8 +2460,14 @@ class Kno39CanonicalRuntimeIntegrationTest {
             assertFalse("Bridge Active + null expectedOwnerLease must be rejected", nullLeaseResult)
 
             // 2. Haptic-only composition loop checks owner on iterations & stops after external owner change
+            val vibrateInvoked = CompletableDeferred<Unit>()
             val mockVibrator = mockk<android.os.Vibrator>(relaxed = true).apply {
                 every { areAllPrimitivesSupported(any(), any()) } returns true
+                every {
+                    vibrate(any<android.os.VibrationEffect>(), any<android.media.AudioAttributes>())
+                } answers {
+                    vibrateInvoked.complete(Unit)
+                }
             }
             setFieldIfPresent(service, "vibrator", mockVibrator)
             val epochField = AlarmService::class.java.getDeclaredField("deliveryEpoch").apply { isAccessible = true }
@@ -2481,6 +2487,7 @@ class Kno39CanonicalRuntimeIntegrationTest {
                 leaseA
             ) as Boolean
             assertTrue(startedHaptic)
+            withTimeout(5_000L) { vibrateInvoked.await() }
             ShadowLooper.idleMainLooper()
             verify(atLeast = 1) { mockVibrator.vibrate(any<android.os.VibrationEffect>(), any<android.media.AudioAttributes>()) }
             val hapticJobField = AlarmService::class.java.getDeclaredField("hapticOnlyJob").apply { isAccessible = true }
