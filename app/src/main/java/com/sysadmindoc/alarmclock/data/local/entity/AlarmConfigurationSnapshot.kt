@@ -4,6 +4,17 @@ import com.squareup.moshi.JsonClass
 import com.sysadmindoc.alarmclock.data.model.Alarm
 import com.sysadmindoc.alarmclock.data.preferences.AppSettings
 
+@JsonClass(generateAdapter = true)
+data class UnlockedClaimBindingEntry(
+    val alarmId: Long,
+    val scheduledAtMs: Long,
+    val refireCount: Int = 0,
+    val claimNonce: String,
+    val restoreEpoch: Long,
+    val generation: Int,
+    val originKind: String = "NORMAL"
+)
+
 /**
  * Immutable snapshot of Alarm configuration definition captured at session admission time.
  * Serialized to Moshi JSON inside [AlarmSessionEntity.configurationSnapshotJson].
@@ -40,7 +51,9 @@ data class AlarmConfigurationSnapshot(
     val requiredSquats: Int = 10,
     val holdToDismissEnabled: Boolean = false,
     val hardwareButtonAction: String = "NONE",
-    val dismissAtRingtoneEnd: Boolean = false
+    val dismissAtRingtoneEnd: Boolean = false,
+    val locationDismissEnabled: Boolean = false,
+    val unlockedClaimBindings: List<UnlockedClaimBindingEntry>? = null
 ) {
     companion object {
         fun from(
@@ -51,8 +64,8 @@ data class AlarmConfigurationSnapshot(
             val isQuick = alarm.kind.equals("QUICK", ignoreCase = true)
 
             val resolvedNormalAutoSilence = if (!isQuick) {
-                if (effectiveNormalAutoSilenceMinutes == null || effectiveNormalAutoSilenceMinutes <= 0) {
-                    throw IllegalArgumentException("Normal Alarm requires an explicit valid effective auto-silence duration (> 0 minutes)")
+                if (effectiveNormalAutoSilenceMinutes == null || effectiveNormalAutoSilenceMinutes < 0) {
+                    throw IllegalArgumentException("Normal Alarm requires an explicit valid effective auto-silence duration (>= 0 minutes)")
                 }
                 effectiveNormalAutoSilenceMinutes
             } else {
@@ -60,6 +73,9 @@ data class AlarmConfigurationSnapshot(
             }
 
             val resolvedQuickAutoSilence = if (isQuick) {
+                if (settings.autoSilenceMinutes < 0) {
+                    throw IllegalArgumentException("Quick Alarm requires a valid auto-silence duration (>= 0 minutes)")
+                }
                 settings.autoSilenceMinutes
             } else {
                 0
@@ -102,7 +118,8 @@ data class AlarmConfigurationSnapshot(
                 requiredSquats = if (isQuick) 0 else alarm.requiredSquats,
                 holdToDismissEnabled = alarm.holdToDismissEnabled,
                 hardwareButtonAction = alarm.hardwareButtonAction,
-                dismissAtRingtoneEnd = alarm.dismissAtRingtoneEnd
+                dismissAtRingtoneEnd = alarm.dismissAtRingtoneEnd,
+                locationDismissEnabled = if (isQuick) false else alarm.locationDismissEnabled
             )
         }
     }

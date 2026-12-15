@@ -8,10 +8,12 @@ import androidx.test.core.app.ApplicationProvider
 import com.sysadmindoc.alarmclock.data.local.AlarmDatabase
 import com.sysadmindoc.alarmclock.data.repository.AlarmIncidentRepository
 import com.sysadmindoc.alarmclock.domain.AlarmScheduler
+import com.sysadmindoc.alarmclock.domain.session.SessionRuntimeBridgeAuthority
 import com.sysadmindoc.alarmclock.receiver.AlarmReceiver
 import com.sysadmindoc.alarmclock.receiver.outputAuthorityGateSeam
 import com.sysadmindoc.alarmclock.receiver.roomReceiptCheckerSeam
 import com.sysadmindoc.alarmclock.receiver.testAlarmRepository
+import com.sysadmindoc.alarmclock.receiver.testCanonicalBridgeAuthorityOverride
 import com.sysadmindoc.alarmclock.receiver.testIncidentRepository
 import com.sysadmindoc.alarmclock.receiver.testIssuedOccurrenceDao
 import com.sysadmindoc.alarmclock.receiver.testOnIncidentRecordedCompletion
@@ -57,6 +59,9 @@ class Kno166NaturalDeliveryLedgerR1RedTest {
         DirectBootUnlockReceiver.resetSeamsForTesting()
         DirectBootDeliveryLedger.resetSeamsForTesting()
 
+        testCanonicalBridgeAuthorityOverride = mockk<SessionRuntimeBridgeAuthority> {
+            every { isBridgeActive() } returns false
+        }
         testIncidentRepository = mockk<AlarmIncidentRepository>(relaxed = true)
         testAlarmRepository = null
         testIssuedOccurrenceDao = null
@@ -67,6 +72,7 @@ class Kno166NaturalDeliveryLedgerR1RedTest {
 
     @After
     fun tearDown() {
+        testCanonicalBridgeAuthorityOverride = null
         testIncidentRepository = null
         testAlarmRepository = null
         testIssuedOccurrenceDao = null
@@ -156,6 +162,46 @@ class Kno166NaturalDeliveryLedgerR1RedTest {
 
         assertEquals(
             "All 20 mixed Normal/Repeating/Snooze deliveries must reach startForegroundService",
+            20,
+            startedIntents.size
+        )
+    }
+
+    // Condition 2b (Packet B): Mix of Normal, Quick, Repeating cycles, and Snooze refires (>16 deliveries)
+    @Test
+    fun c02b_mixedNormalQuickRepeatingSnooze_exceed16DeliveriesWithoutDropping() {
+        testCanonicalBridgeAuthorityOverride = SessionRuntimeBridgeAuthority.createTestActiveAuthority()
+        val (spyCtx, startedIntents) = spyServiceStartContext()
+        val receiver = AlarmReceiver()
+
+        for (i in 1..6) {
+            receiver.onReceive(spyCtx, Intent("com.sysadmindoc.alarmclock.ALARM_FIRED").apply {
+                putExtra(AlarmScheduler.EXTRA_ALARM_ID, 2100L + i)
+                putExtra(AlarmScheduler.EXTRA_SCHEDULED_AT, baseTime + (i * 60_000L))
+            })
+        }
+        for (cycle in 1..6) {
+            receiver.onReceive(spyCtx, Intent("com.sysadmindoc.alarmclock.ALARM_FIRED").apply {
+                putExtra(AlarmScheduler.EXTRA_ALARM_ID, 2200L)
+                putExtra(AlarmScheduler.EXTRA_SCHEDULED_AT, baseTime + 1_000_000L + (cycle * 86_400_000L))
+            })
+        }
+        for (snooze in 1..4) {
+            receiver.onReceive(spyCtx, Intent("com.sysadmindoc.alarmclock.ALARM_FIRED").apply {
+                putExtra(AlarmScheduler.EXTRA_ALARM_ID, 2300L)
+                putExtra(AlarmScheduler.EXTRA_SCHEDULED_AT, baseTime + 2_000_000L + (snooze * 300_000L))
+            })
+        }
+        for (q in 1..4) {
+            receiver.onReceive(spyCtx, Intent("com.sysadmindoc.alarmclock.ALARM_FIRED").apply {
+                putExtra(AlarmScheduler.EXTRA_ALARM_ID, 2400L + q)
+                putExtra(AlarmScheduler.EXTRA_SCHEDULED_AT, baseTime + 3_000_000L + (q * 60_000L))
+                putExtra(AlarmScheduler.EXTRA_QUICK_ALARM, true)
+            })
+        }
+
+        assertEquals(
+            "All 20 mixed Normal/Repeating/Snooze/Quick deliveries must reach startForegroundService",
             20,
             startedIntents.size
         )

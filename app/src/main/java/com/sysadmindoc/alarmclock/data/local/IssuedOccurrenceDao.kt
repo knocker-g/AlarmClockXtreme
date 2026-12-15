@@ -38,6 +38,31 @@ abstract class IssuedOccurrenceDao {
     @Query("SELECT DISTINCT alarmId FROM issued_occurrences WHERE status IN ('PREPARED', 'ISSUED', 'ADMITTED')")
     abstract suspend fun getAlarmIdsWithActiveOccurrences(): List<Long>
 
+    @Query("SELECT * FROM issued_occurrences WHERE status IN ('PREPARED', 'ISSUED', 'ADMITTED') ORDER BY createdAt ASC")
+    abstract suspend fun getActiveOccurrences(): List<IssuedOccurrence>
+
+    /**
+     * Narrowed candidate scan for Canonical Snooze Witness Recovery (KNO-162 R3-P5-C2).
+     * Excludes activated MAIN_V2 occurrences (activatedAt IS NOT NULL), authority-reserved
+     * MAIN_V2 occurrences (definitionRevision != 0), and non-SNOOZE durable intents (e.g. CANCEL),
+     * while preserving orphaned SNOOZE witnesses missing their DurableOperationIntent (C1-09).
+     */
+    @Query(
+        """
+        SELECT o.* FROM issued_occurrences o
+        WHERE o.status IN ('PREPARED', 'ISSUED', 'ADMITTED')
+          AND o.activatedAt IS NULL
+          AND o.definitionRevision = 0
+          AND NOT EXISTS (
+              SELECT 1 FROM durable_operation_intent d
+              WHERE d.operationToken = o.issueToken
+                AND d.operationKind != 'SNOOZE'
+          )
+        ORDER BY o.createdAt ASC
+        """
+    )
+    abstract suspend fun getActiveCanonicalSnoozeCandidateOccurrences(): List<IssuedOccurrence>
+
     @Query(
         """
         SELECT * FROM issued_occurrences

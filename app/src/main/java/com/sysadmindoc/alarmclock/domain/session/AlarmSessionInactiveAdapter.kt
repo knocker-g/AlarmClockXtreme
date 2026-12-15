@@ -1,5 +1,6 @@
 package com.sysadmindoc.alarmclock.domain.session
 
+import com.sysadmindoc.alarmclock.data.local.entity.UnlockedClaimBindingEntry
 import com.sysadmindoc.alarmclock.data.model.Alarm
 import com.sysadmindoc.alarmclock.data.preferences.AppSettings
 
@@ -21,7 +22,8 @@ object AlarmSessionInactiveAdapter {
         scheduledTargetEpochMs: Long,
         nowEpochMs: Long,
         elapsedRealtimeMs: Long,
-        bootCount: Long
+        bootCount: Long,
+        initialClaimBinding: UnlockedClaimBindingEntry? = null
     ): AlarmSessionEvent.AdmitSession {
         require(alarm.id > 0L) { "Invalid alarm.id <= 0" }
         require(fireId.isNotBlank()) { "fireId cannot be blank" }
@@ -37,7 +39,8 @@ object AlarmSessionInactiveAdapter {
             scheduledTargetEpochMs = scheduledTargetEpochMs,
             nowEpochMs = nowEpochMs,
             elapsedRealtimeMs = elapsedRealtimeMs,
-            bootCount = bootCount
+            bootCount = bootCount,
+            initialClaimBinding = initialClaimBinding
         )
     }
 

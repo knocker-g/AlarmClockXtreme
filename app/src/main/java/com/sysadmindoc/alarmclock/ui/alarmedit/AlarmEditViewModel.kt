@@ -7,17 +7,22 @@ import androidx.lifecycle.viewModelScope
 import com.sysadmindoc.alarmclock.R
 import com.sysadmindoc.alarmclock.data.model.Alarm
 import com.sysadmindoc.alarmclock.data.model.ShiftPattern
+import com.sysadmindoc.alarmclock.data.repository.ActiveSessionMutationBlockedException
 import com.sysadmindoc.alarmclock.data.repository.AlarmRepository
 import com.sysadmindoc.alarmclock.domain.AlarmScheduler
 import com.sysadmindoc.alarmclock.domain.LocationDismissPolicy
 import com.sysadmindoc.alarmclock.domain.NextAlarmCalculator
+import com.sysadmindoc.alarmclock.domain.session.SessionRuntimeBridgeAuthority
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.time.DayOfWeek
@@ -127,9 +132,11 @@ data class AlarmEditUiState(
     val forecastDates: List<ForecastEntry> = emptyList(),
     val allGroups: List<String> = emptyList(),
     val hasUnsavedChanges: Boolean = false,
+    val isLoaded: Boolean = true,
     val activeOverrideType: String? = null,
     val activeOverrideTriggerTime: Long = 0L,
-    val activeOverrideBaseTriggerTime: Long = 0L
+    val activeOverrideBaseTriggerTime: Long = 0L,
+    val isActiveSessionLocked: Boolean = false
 )
 
 internal fun AlarmEditUiState.hasDraftChangesFrom(original: AlarmEditUiState): Boolean {
@@ -139,9 +146,11 @@ internal fun AlarmEditUiState.hasDraftChangesFrom(original: AlarmEditUiState): B
         notFound = false,
         forecastDates = emptyList(),
         hasUnsavedChanges = false,
+        isLoaded = true,
         activeOverrideType = null,
         activeOverrideTriggerTime = 0L,
-        activeOverrideBaseTriggerTime = 0L
+        activeOverrideBaseTriggerTime = 0L,
+        isActiveSessionLocked = false
     )
     return comparableDraft() != original.comparableDraft()
 }
@@ -173,7 +182,8 @@ class AlarmEditViewModel @Inject constructor(
     private val repository: AlarmRepository,
     private val scheduler: AlarmScheduler,
     private val calculator: NextAlarmCalculator,
-    private val preferencesManager: com.sysadmindoc.alarmclock.data.preferences.PreferencesManager
+    private val preferencesManager: com.sysadmindoc.alarmclock.data.preferences.PreferencesManager,
+    private val sessionBridgeAuthority: SessionRuntimeBridgeAuthority? = null
 ) : ViewModel() {
 
     private val alarmId: Long = savedStateHandle.get<Long>("alarmId") ?: -1
@@ -181,14 +191,35 @@ class AlarmEditViewModel @Inject constructor(
     private var loadedDraft: AlarmEditUiState? = null
     private var initialAlarm: Alarm? = null
 
-    private val _uiState = MutableStateFlow(AlarmEditUiState())
+    private val activeSessionLockedFlow: Flow<Boolean> = if (alarmId > 0L && sessionBridgeAuthority?.isBridgeActive() == true) {
+        val sessionDao = runCatching { repository.database.alarmSessionDao() }.getOrNull()
+        if (sessionDao != null) {
+            sessionDao.observeActiveAlarmIds()
+                .map { activeIds -> (alarmId in activeIds) && sessionBridgeAuthority.isBridgeActive() }
+                .onStart {
+                    emit(
+                        runCatching {
+                            sessionDao.getActiveSessionsForAlarm(alarmId).isNotEmpty()
+                        }.getOrDefault(false)
+                    )
+                }
+        } else {
+            flowOf(false)
+        }
+    } else {
+        flowOf(false)
+    }
+
+    private val _uiState = MutableStateFlow(AlarmEditUiState(isLoaded = false))
     val uiState: StateFlow<AlarmEditUiState> = combine(
         _uiState,
-        repository.observeGroups()
-    ) { state, groups ->
+        repository.observeGroups(),
+        activeSessionLockedFlow
+    ) { state, groups, isActiveSessionLocked ->
         state.copy(
             allGroups = groups,
-            hasUnsavedChanges = loadedDraft?.let { state.hasDraftChangesFrom(it) } == true
+            hasUnsavedChanges = loadedDraft?.let { state.hasDraftChangesFrom(it) } == true,
+            isActiveSessionLocked = isActiveSessionLocked
         )
     }
     .stateIn(viewModelScope, SharingStarted.Eagerly, _uiState.value)
@@ -288,11 +319,11 @@ class AlarmEditViewModel @Inject constructor(
                     )
                     loadedDraft = _uiState.value
                 } else {
-                    _uiState.value = _uiState.value.copy(notFound = true, is24HourFormat = is24h)
+                    _uiState.value = _uiState.value.copy(notFound = true, is24HourFormat = is24h, isLoaded = true)
                 }
             } else {
                 // New alarm: default to current time rounded up to next 5 minutes
-                val now = LocalTime.now()
+                val now = nowTimeProvider()
                 val roundedMinute = ((now.minute / 5) + 1) * 5
                 val adjustedHour = if (roundedMinute >= 60) (now.hour + 1) % 24 else now.hour
                 // Settings > Defaults promises these apply to new alarms; the
@@ -302,7 +333,8 @@ class AlarmEditViewModel @Inject constructor(
                     minute = roundedMinute % 60,
                     is24HourFormat = is24h,
                     snoozeDurationMinutes = settings.defaultSnoozeDuration,
-                    gradualVolumeSeconds = settings.defaultGradualVolume
+                    gradualVolumeSeconds = settings.defaultGradualVolume,
+                    isLoaded = true
                 )
                 loadedDraft = _uiState.value
             }
@@ -310,7 +342,15 @@ class AlarmEditViewModel @Inject constructor(
     }
 
     fun updateTime(hour: Int, minute: Int) {
-        _uiState.value = _uiState.value.copy(hour = hour, minute = minute)
+        val normalizedHour = hour.coerceIn(0, 23)
+        val normalizedMinute = minute.coerceIn(0, 59)
+        if (_uiState.value.hour == normalizedHour && _uiState.value.minute == normalizedMinute) return
+        _uiState.value = _uiState.value.copy(hour = normalizedHour, minute = normalizedMinute)
+    }
+
+    companion object {
+        @androidx.annotation.VisibleForTesting
+        internal var nowTimeProvider: () -> LocalTime = { LocalTime.now() }
     }
 
     fun updateLabel(label: String) {
@@ -401,15 +441,21 @@ class AlarmEditViewModel @Inject constructor(
 
     fun deleteGroup(name: String) {
         viewModelScope.launch {
-            repository.deleteGroupWithAlarms(name)
-            
-            // If the deleted group was selected for this alarm, clear it locally.
-            if (_uiState.value.group == name) {
-                updateGroup("")
-            }
-            // Sync loadedDraft ONLY if it matches the deleted group.
-            if (loadedDraft?.group == name) {
-                loadedDraft = loadedDraft?.copy(group = "")
+            try {
+                repository.deleteGroupWithAlarms(name)
+
+                // If the deleted group was selected for this alarm, clear it locally.
+                if (_uiState.value.group == name) {
+                    updateGroup("")
+                }
+                // Sync loadedDraft ONLY if it matches the deleted group.
+                if (loadedDraft?.group == name) {
+                    loadedDraft = loadedDraft?.copy(group = "")
+                }
+            } catch (_: ActiveSessionMutationBlockedException) {
+                _uiState.value = _uiState.value.copy(
+                    saveError = context.getString(R.string.active_session_mutation_blocked)
+                )
             }
         }
     }
@@ -682,18 +728,40 @@ class AlarmEditViewModel @Inject constructor(
         // recomposition; this synchronous check is reliable.
         if (_uiState.value.isSaving) return
 
-        // v1.11.3 (ALA-88): Block saving an alarm that is currently ringing or snoozed.
+        // v1.11.3 (ALA-88) / F57: Block saving an alarm with an active canonical session or active legacy session.
         // A save would re-calculate the next trigger and overwrite the active session.
-        if (alarmId != -1L && preferencesManager.getCachedSettings().activeAlarmId == alarmId) {
+        val isBridgeActive = sessionBridgeAuthority?.isBridgeActive() == true
+        if (alarmId != -1L && (
+                uiState.value.isActiveSessionLocked ||
+                preferencesManager.getCachedSettings().activeAlarmId == alarmId
+            )
+        ) {
+            val msgRes = if (isBridgeActive) {
+                R.string.active_session_mutation_blocked
+            } else {
+                R.string.alarmlist_cannot_modify_active_alarm
+            }
             _uiState.value = _uiState.value.copy(
                 isSaving = false,
-                saveError = context.getString(R.string.alarmlist_cannot_modify_active_alarm)
+                saveError = context.getString(msgRes)
             )
             return
         }
 
         viewModelScope.launch {
             _uiState.value = _uiState.value.copy(isSaving = true, saveError = null)
+            if (alarmId != -1L && isBridgeActive) {
+                val hasActiveCanonicalSession = runCatching {
+                    repository.database.alarmSessionDao().getActiveSessionsForAlarm(alarmId).isNotEmpty()
+                }.getOrDefault(false)
+                if (hasActiveCanonicalSession) {
+                    _uiState.value = _uiState.value.copy(
+                        isSaving = false,
+                        saveError = context.getString(R.string.active_session_mutation_blocked)
+                    )
+                    return@launch
+                }
+            }
             val s = _uiState.value
 
             // Physical-challenge readiness preflight: refuse to save an alarm whose
@@ -889,6 +957,11 @@ class AlarmEditViewModel @Inject constructor(
                     }
                     onComplete()
                 }
+            } catch (e: ActiveSessionMutationBlockedException) {
+                _uiState.value = _uiState.value.copy(
+                    isSaving = false,
+                    saveError = context.getString(R.string.active_session_mutation_blocked)
+                )
             } catch (e: com.sysadmindoc.alarmclock.data.repository.StaleAlarmException) {
                 _uiState.value = _uiState.value.copy(
                     isSaving = false,

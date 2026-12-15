@@ -326,6 +326,8 @@ class PreferencesManager @Inject constructor(
     private var cachedSettings: AppSettings = AppSettings()
     @Volatile
     private var hasLoadedSettings = false
+    @Volatile
+    private var lastReadFailed = false
 
     private object Keys {
         val IS_24_HOUR = booleanPreferencesKey("is_24_hour")
@@ -432,6 +434,7 @@ class PreferencesManager @Inject constructor(
 
     val settings: Flow<AppSettings> = context.dataStore.data
         .onEach {
+            lastReadFailed = false
             testReadFaultInjector?.invoke()
         }
         .catch { e ->
@@ -442,6 +445,7 @@ class PreferencesManager @Inject constructor(
                 // user sees their settings reset to defaults, including
                 // sensitive ones like webhookUrl/hueApiKey/newsFeedUrl. Log so
                 // we have a breadcrumb instead of a silent factory-reset.
+                lastReadFailed = true
                 Log.w(
                     "PreferencesManager",
                     "DataStore read failed; emitting defaults this collection",
@@ -453,8 +457,10 @@ class PreferencesManager @Inject constructor(
         .map { it.toSettings().sanitized() }
         .onEach {
             testInitialLoadLatch?.await()
-            cachedSettings = it
-            hasLoadedSettings = true
+            if (!lastReadFailed) {
+                cachedSettings = it
+                hasLoadedSettings = true
+            }
         }
 
     suspend fun getCurrentSettings(): AppSettings = settings.first()
@@ -469,6 +475,7 @@ class PreferencesManager @Inject constructor(
     fun getCachedSettings(): AppSettings = cachedSettings
 
     val isSettingsLoaded: Boolean get() = hasLoadedSettings
+    val hasSettingsReadError: Boolean get() = lastReadFailed
 
     /** Privacy-sensitive public surfaces fail closed during cold process start,
      *  before DataStore has emitted the user's persisted preference. */

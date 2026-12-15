@@ -59,7 +59,8 @@ class DurableOneTimeOverrideAdapter(
     private val issuanceProducer: OccurrenceIssuanceProducer = OccurrenceIssuanceProducer(database),
     private val evaluator: ScheduleOccurrenceEvaluator = ScheduleOccurrenceEvaluator(),
     private val coordinator: UpcomingScheduleReconcileCoordinator? = null,
-    private val alarmScheduler: AlarmScheduler? = null
+    private val alarmScheduler: AlarmScheduler? = null,
+    private val sessionBridgeAuthority: com.sysadmindoc.alarmclock.domain.session.SessionRuntimeBridgeAuthority? = null
 ) {
     companion object {
         const val REASON_SUCCESS = "ONE_TIME_OVERRIDE_COMMITTED"
@@ -116,6 +117,19 @@ class DurableOneTimeOverrideAdapter(
                     issuedOccurrence = null,
                     durableIntent = null,
                     decisionReason = REASON_UNSUPPORTED_SCHEDULE
+                )
+            }
+            if (sessionBridgeAuthority?.isBridgeActive() == true &&
+                database.alarmSessionDao().getActiveSessionsForAlarm(alarmId).isNotEmpty()
+            ) {
+                return@withTransaction OneTimeOverrideResult(
+                    outcome = OneTimeOverrideOutcome.ACTIVE_SESSION,
+                    alarmId = alarmId,
+                    originalScheduledAt = expectedScheduledAt,
+                    updatedAlarm = null,
+                    issuedOccurrence = null,
+                    durableIntent = null,
+                    decisionReason = REASON_ACTIVE_SESSION
                 )
             }
 
@@ -311,18 +325,47 @@ class DurableOneTimeOverrideAdapter(
             )
         }
 
-        val skipResult = skipClaimAdapter.executeSkipClaimAndReconcile(
-            alarmId = alarmId,
-            expectedScheduledAt = expectedScheduledAt,
-            nowEpochMs = nowEpochMs,
-            expectedBaseTriggerTimeEpochMs = expectedBaseTriggerTimeEpochMs,
-            holidaySnapshotProvider = holidaySnapshotProvider,
-            holidayPolicyOverride = holidayPolicyOverride,
-            consumedOccurrenceKeys = consumedOccurrenceKeys,
-            activeFiringAlarmId = activeFiringAlarmId,
-            evaluationZoneId = evaluationZoneId,
-            allowHidePersonalRuntimeFeatures = allowHidePersonalRuntimeFeatures
-        )
+        val bridgeActive = sessionBridgeAuthority?.isBridgeActive() == true
+        val skipResult = if (bridgeActive) {
+            database.withTransaction {
+                if (database.alarmSessionDao().getActiveSessionsForAlarm(alarmId).isNotEmpty()) {
+                    return@withTransaction null
+                }
+                skipClaimAdapter.executeSkipClaimAndReconcile(
+                    alarmId = alarmId,
+                    expectedScheduledAt = expectedScheduledAt,
+                    nowEpochMs = nowEpochMs,
+                    expectedBaseTriggerTimeEpochMs = expectedBaseTriggerTimeEpochMs,
+                    holidaySnapshotProvider = holidaySnapshotProvider,
+                    holidayPolicyOverride = holidayPolicyOverride,
+                    consumedOccurrenceKeys = consumedOccurrenceKeys,
+                    activeFiringAlarmId = activeFiringAlarmId,
+                    evaluationZoneId = evaluationZoneId,
+                    allowHidePersonalRuntimeFeatures = allowHidePersonalRuntimeFeatures
+                )
+            } ?: return OneTimeOverrideResult(
+                outcome = OneTimeOverrideOutcome.ACTIVE_SESSION,
+                alarmId = alarmId,
+                originalScheduledAt = expectedScheduledAt,
+                updatedAlarm = null,
+                issuedOccurrence = null,
+                durableIntent = null,
+                decisionReason = REASON_ACTIVE_SESSION
+            )
+        } else {
+            skipClaimAdapter.executeSkipClaimAndReconcile(
+                alarmId = alarmId,
+                expectedScheduledAt = expectedScheduledAt,
+                nowEpochMs = nowEpochMs,
+                expectedBaseTriggerTimeEpochMs = expectedBaseTriggerTimeEpochMs,
+                holidaySnapshotProvider = holidaySnapshotProvider,
+                holidayPolicyOverride = holidayPolicyOverride,
+                consumedOccurrenceKeys = consumedOccurrenceKeys,
+                activeFiringAlarmId = activeFiringAlarmId,
+                evaluationZoneId = evaluationZoneId,
+                allowHidePersonalRuntimeFeatures = allowHidePersonalRuntimeFeatures
+            )
+        }
 
         val mappedOutcome = when (skipResult.outcome) {
             DurableSkipClaimAdapterOutcome.SUCCESS_COMMITTED -> OneTimeOverrideOutcome.SUCCESS_COMMITTED
@@ -381,6 +424,19 @@ class DurableOneTimeOverrideAdapter(
                     issuedOccurrence = null,
                     durableIntent = null,
                     decisionReason = REASON_UNSUPPORTED_SCHEDULE
+                )
+            }
+            if (sessionBridgeAuthority?.isBridgeActive() == true &&
+                database.alarmSessionDao().getActiveSessionsForAlarm(alarmId).isNotEmpty()
+            ) {
+                return@withTransaction OneTimeOverrideResult(
+                    outcome = OneTimeOverrideOutcome.ACTIVE_SESSION,
+                    alarmId = alarmId,
+                    originalScheduledAt = expectedScheduledAt,
+                    updatedAlarm = null,
+                    issuedOccurrence = null,
+                    durableIntent = null,
+                    decisionReason = REASON_ACTIVE_SESSION
                 )
             }
 

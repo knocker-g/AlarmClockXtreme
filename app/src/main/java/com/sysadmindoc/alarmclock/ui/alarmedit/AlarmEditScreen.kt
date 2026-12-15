@@ -43,6 +43,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -65,6 +66,7 @@ import com.sysadmindoc.alarmclock.data.model.ShiftPattern
 import com.sysadmindoc.alarmclock.domain.LocationDismissPolicy
 import com.sysadmindoc.alarmclock.domain.NextAlarmCalculator
 import com.sysadmindoc.alarmclock.ui.components.AppFilterChip
+import com.sysadmindoc.alarmclock.ui.components.AppInlineNotice
 import com.sysadmindoc.alarmclock.ui.components.AppSectionTitle
 import com.sysadmindoc.alarmclock.ui.components.AppStatusChip
 import com.sysadmindoc.alarmclock.ui.components.WheelTimePicker
@@ -520,7 +522,7 @@ internal fun AlarmEditScreen(
                 ) {
                     Button(
                         onClick = { viewModel.save(onNavigateBack) },
-                        enabled = !state.isSaving,
+                        enabled = !state.isSaving && !state.isActiveSessionLocked,
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(56.dp),
@@ -591,10 +593,21 @@ internal fun AlarmEditScreen(
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(padding),
+                        .padding(padding)
+                        .testTag("alarm_edit_list"),
                     state = editorScrollState,
                     verticalArrangement = Arrangement.spacedBy(16.dp)
                 ) {
+                    if (state.isActiveSessionLocked) {
+                        item(key = "active-session-lock-banner") {
+                            AppInlineNotice(
+                                message = stringResource(R.string.active_session_lock_banner),
+                                icon = Icons.Default.Lock,
+                                color = SnoozeYellow,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
                     when (targetPage) {
                         AlarmEditorPage.OVERVIEW -> alarmEditOverviewSections(
                             editorPage = targetPage,

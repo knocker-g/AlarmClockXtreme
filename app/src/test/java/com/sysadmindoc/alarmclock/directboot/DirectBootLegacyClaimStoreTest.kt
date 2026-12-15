@@ -34,10 +34,10 @@ class DirectBootLegacyClaimStoreTest {
     }
 
     private fun clearStorage() {
-        DirectBootLegacyClaimStore.prefs(context)
-            .edit()
-            .remove(DirectBootLegacyClaimStore.KEY_LEGACY_CLAIM_STORE_PAYLOAD)
-            .commit()
+        context.getSharedPreferences(DirectBootLegacyClaimStore.PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().clear().commit()
+        context.getSharedPreferences(DirectBootFiredWitnessLedger.PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().clear().commit()
     }
 
     private fun sampleClaim(
@@ -553,6 +553,520 @@ class DirectBootLegacyClaimStoreTest {
         val result = DirectBootLegacyClaimStore.retireWithEvidence(context, expiredEvidence, evidenceMaxAgeMs = 10_000L)
         assertTrue("Expired evidence must be rejected", result is LegacyClaimRetirementResult.Rejected)
         assertTrue((result as LegacyClaimRetirementResult.Rejected).reason.contains("expired"))
+    }
+
+    // =========================================================================
+    // 10. KNO-166 Canonical Witness Unlocked Claim Retirement
+    // =========================================================================
+
+    private fun sampleWitness(
+        alarmId: Long = 200L,
+        scheduledAt: Long = 1_700_000_100_000L,
+        generation: Int = 1,
+        snoozeTriggers: Set<Long> = emptySet(),
+        isTerminalCompleted: Boolean = true,
+        isSnoozedSession: Boolean = false,
+        isOccurrenceRearmedPending: Boolean = false,
+        hasNoOtherActiveSessionForAlarm: Boolean = true,
+        expectedClaimNonce: String? = "n-witness-1",
+        expectedRestoreEpoch: Long? = 7L,
+        expectedClaimGeneration: Int? = 1,
+        liveCeAuthorityFence: (() -> Boolean)? = null
+    ) = DirectBootLegacyClaimStore.CanonicalUnlockedClaimWitness(
+        sessionId = "sess-$alarmId-$scheduledAt",
+        admissionKey = "adm-$alarmId-$scheduledAt",
+        fireId = "fire-$alarmId-$scheduledAt",
+        alarmId = alarmId,
+        generation = generation,
+        revision = 1,
+        canonicalBaseTriggerMs = scheduledAt,
+        provenSnoozeRefireTimestamps = snoozeTriggers,
+        isTerminalCompleted = isTerminalCompleted,
+        isSnoozedSession = isSnoozedSession,
+        isOccurrenceRearmedPending = isOccurrenceRearmedPending,
+        hasNoOtherActiveSessionForAlarm = hasNoOtherActiveSessionForAlarm,
+        expectedClaimNonce = expectedClaimNonce,
+        expectedRestoreEpoch = expectedRestoreEpoch,
+        expectedClaimGeneration = expectedClaimGeneration,
+        liveCeAuthorityFence = liveCeAuthorityFence
+    )
+
+    @Test
+    fun testCompleteAndRetireRecoveredUnlockedTerminalWithCanonicalWitness_retiresNormalClaim() {
+        val scheduledAt = 1_700_000_100_000L
+        val reserveRes = DirectBootLegacyClaimStore.reserveUnlockedNormalClaim(
+            context = context,
+            alarmId = 200L,
+            scheduledAt = scheduledAt,
+            source = LegacyClaimSource.ALARM_RECEIVER,
+            claimNonce = "n-witness-1",
+            processSessionToken = "proc-1",
+            bootCount = 10L,
+            restoreEpoch = 7L,
+            expectedGeneration = 1
+        )
+        assertTrue(reserveRes is UnlockedNormalReserveResult.Reserved)
+        val key = OutputOccurrenceKey(200L, scheduledAt, 0)
+        DirectBootLegacyClaimStore.transitionUnlockedClaim(
+            context = context,
+            key = key,
+            expectedFrom = LegacyClaimState.START_REQUESTED,
+            toState = LegacyClaimState.OUTPUT_OBSERVED,
+            expectedNonce = "n-witness-1",
+            newNonce = "n-witness-1",
+            processSessionToken = "proc-1",
+            bootCount = 10L
+        )
+
+        val retired = DirectBootLegacyClaimStore.completeAndRetireRecoveredUnlockedTerminalWithCanonicalWitness(
+            context = context,
+            key = key,
+            witness = sampleWitness(
+                alarmId = 200L,
+                scheduledAt = scheduledAt,
+                expectedClaimNonce = "n-witness-1",
+                expectedRestoreEpoch = 7L,
+                expectedClaimGeneration = 1
+            ),
+            outcome = LegacyTerminalOutcome.CONSUMED_DISMISSED
+        )
+        assertTrue(retired)
+        val state = DirectBootLegacyClaimStore.inspectUnlockedStorageState(context)
+        assertTrue(state is LegacyClaimStorageState.Absent || state is LegacyClaimStorageState.ValidEmpty)
+    }
+
+    @Test
+    fun testCompleteAndRetireRecoveredUnlockedTerminalWithCanonicalWitness_retiresQuickClaimAndLegacyLedgerAtomically() {
+        val scheduledAt = 1_700_000_200_000L
+        val commitRes = DirectBootLegacyClaimStore.commitQuickLegacyClaimAndLedgerAtomically(
+            context = context,
+            alarmId = 201L,
+            scheduledAt = scheduledAt,
+            source = LegacyClaimSource.ALARM_RECEIVER,
+            claimNonce = "n-quick-w1",
+            processSessionToken = "proc-1",
+            bootCount = 10L,
+            restoreEpoch = 7L,
+            gateEnabled = false,
+            expectedGeneration = 0,
+            claimRestoreEpoch = 7L
+        )
+        assertTrue(commitRes is QuickAtomicCommitResult.Committed)
+        val key = OutputOccurrenceKey(201L, scheduledAt, 0)
+        DirectBootLegacyClaimStore.transitionUnlockedClaim(
+            context = context,
+            key = key,
+            expectedFrom = LegacyClaimState.START_REQUESTED,
+            toState = LegacyClaimState.OUTPUT_OBSERVED,
+            expectedNonce = "n-quick-w1",
+            newNonce = "n-quick-w1",
+            processSessionToken = "proc-1",
+            bootCount = 10L
+        )
+
+        val retired = DirectBootLegacyClaimStore.completeAndRetireRecoveredUnlockedTerminalWithCanonicalWitness(
+            context = context,
+            key = key,
+            witness = sampleWitness(
+                alarmId = 201L,
+                scheduledAt = scheduledAt,
+                generation = 0,
+                expectedClaimNonce = "n-quick-w1",
+                expectedRestoreEpoch = 7L,
+                expectedClaimGeneration = 0
+            ),
+            outcome = LegacyTerminalOutcome.CONSUMED_DISMISSED
+        )
+        assertTrue(retired)
+        val claimState = DirectBootLegacyClaimStore.inspectUnlockedStorageState(context)
+        assertTrue(claimState is LegacyClaimStorageState.Absent || claimState is LegacyClaimStorageState.ValidEmpty)
+        val ledgerState = DirectBootDeliveryLedger.inspectStorageState(context)
+        assertTrue(ledgerState is LedgerStorageState.Absent || ledgerState is LedgerStorageState.ValidEmpty)
+    }
+
+    @Test
+    fun testCompleteAndRetireRecoveredUnlockedTerminalWithCanonicalWitness_rejectsNonTerminalRearmedActiveAndMismatchedTrigger() {
+        val scheduledAt = 1_700_000_300_000L
+        DirectBootLegacyClaimStore.reserveUnlockedNormalClaim(
+            context = context,
+            alarmId = 202L,
+            scheduledAt = scheduledAt,
+            source = LegacyClaimSource.ALARM_RECEIVER,
+            claimNonce = "n-w-reject",
+            processSessionToken = "proc-1",
+            bootCount = 10L,
+            restoreEpoch = 7L,
+            expectedGeneration = 1
+        )
+        val key = OutputOccurrenceKey(202L, scheduledAt, 0)
+
+        assertFalse(
+            DirectBootLegacyClaimStore.completeAndRetireRecoveredUnlockedTerminalWithCanonicalWitness(
+                context = context,
+                key = key,
+                witness = sampleWitness(
+                    alarmId = 202L,
+                    scheduledAt = scheduledAt,
+                    isTerminalCompleted = false,
+                    expectedClaimNonce = "n-w-reject"
+                ),
+                outcome = LegacyTerminalOutcome.CONSUMED_DISMISSED
+            )
+        )
+        assertFalse(
+            DirectBootLegacyClaimStore.completeAndRetireRecoveredUnlockedTerminalWithCanonicalWitness(
+                context = context,
+                key = key,
+                witness = sampleWitness(
+                    alarmId = 202L,
+                    scheduledAt = scheduledAt,
+                    isSnoozedSession = true,
+                    isTerminalCompleted = false,
+                    expectedClaimNonce = "n-w-reject"
+                ),
+                outcome = LegacyTerminalOutcome.CONSUMED_DISMISSED
+            )
+        )
+        assertFalse(
+            DirectBootLegacyClaimStore.completeAndRetireRecoveredUnlockedTerminalWithCanonicalWitness(
+                context = context,
+                key = key,
+                witness = sampleWitness(
+                    alarmId = 202L,
+                    scheduledAt = scheduledAt,
+                    isOccurrenceRearmedPending = true,
+                    expectedClaimNonce = "n-w-reject"
+                ),
+                outcome = LegacyTerminalOutcome.CONSUMED_DISMISSED
+            )
+        )
+        assertFalse(
+            DirectBootLegacyClaimStore.completeAndRetireRecoveredUnlockedTerminalWithCanonicalWitness(
+                context = context,
+                key = key,
+                witness = sampleWitness(
+                    alarmId = 202L,
+                    scheduledAt = scheduledAt,
+                    hasNoOtherActiveSessionForAlarm = false,
+                    expectedClaimNonce = "n-w-reject"
+                ),
+                outcome = LegacyTerminalOutcome.CONSUMED_DISMISSED
+            )
+        )
+        assertFalse(
+            DirectBootLegacyClaimStore.completeAndRetireRecoveredUnlockedTerminalWithCanonicalWitness(
+                context = context,
+                key = key,
+                witness = sampleWitness(
+                    alarmId = 202L,
+                    scheduledAt = scheduledAt + 60_000L,
+                    expectedClaimNonce = "n-w-reject"
+                ),
+                outcome = LegacyTerminalOutcome.CONSUMED_DISMISSED
+            )
+        )
+
+        val state = DirectBootLegacyClaimStore.inspectUnlockedStorageState(context)
+        assertTrue(state is LegacyClaimStorageState.ValidWithRecords && state.records.size == 1)
+
+        // Snoozed session with CONSUMED_SNOOZED is eligible
+        assertTrue(
+            DirectBootLegacyClaimStore.completeAndRetireRecoveredUnlockedTerminalWithCanonicalWitness(
+                context = context,
+                key = key,
+                witness = sampleWitness(
+                    alarmId = 202L,
+                    scheduledAt = scheduledAt,
+                    isTerminalCompleted = false,
+                    isSnoozedSession = true,
+                    expectedClaimNonce = "n-w-reject"
+                ),
+                outcome = LegacyTerminalOutcome.CONSUMED_SNOOZED
+            )
+        )
+    }
+
+    @Test
+    fun testCompleteAndRetireRecoveredUnlockedTerminalWithCanonicalWitness_preservesUnknownAndGatedStoreAndBlocksOnV2AndCorrupt() {
+        val scheduledAt = 1_700_000_400_000L
+        // 1. UNKNOWN unlocked claim must remain untouched
+        DirectBootLegacyClaimStore.reserveUnlockedNormalClaim(
+            context = context,
+            alarmId = 203L,
+            scheduledAt = scheduledAt,
+            source = LegacyClaimSource.ALARM_RECEIVER,
+            claimNonce = "n-unk",
+            processSessionToken = "proc-1",
+            bootCount = 10L,
+            restoreEpoch = 7L,
+            expectedGeneration = 1
+        )
+        val unkKey = OutputOccurrenceKey(203L, scheduledAt, 0)
+        DirectBootLegacyClaimStore.transitionUnlockedClaim(
+            context = context,
+            key = unkKey,
+            expectedFrom = LegacyClaimState.START_REQUESTED,
+            toState = LegacyClaimState.UNKNOWN,
+            expectedNonce = "n-unk",
+            newNonce = "n-unk",
+            processSessionToken = "proc-1",
+            bootCount = 10L
+        )
+        assertFalse(
+            DirectBootLegacyClaimStore.completeAndRetireRecoveredUnlockedTerminalWithCanonicalWitness(
+                context = context,
+                key = unkKey,
+                witness = sampleWitness(alarmId = 203L, scheduledAt = scheduledAt, expectedClaimNonce = "n-unk"),
+                outcome = LegacyTerminalOutcome.CONSUMED_DISMISSED
+            )
+        )
+
+        // 2. Gated KEY_LEGACY_CLAIM_STORE_PAYLOAD must remain isolated
+        val gatedWrite = DirectBootLegacyClaimStore.writeInitialClaim(
+            context,
+            sampleClaim(alarmId = 204L, scheduledAt = scheduledAt, nonce = "n-gated", state = LegacyClaimState.START_REQUESTED)
+        )
+        assertTrue(gatedWrite is LegacyClaimWriteResult.Committed)
+        assertFalse(
+            DirectBootLegacyClaimStore.completeAndRetireRecoveredUnlockedTerminalWithCanonicalWitness(
+                context = context,
+                key = OutputOccurrenceKey(204L, scheduledAt, 0),
+                witness = sampleWitness(alarmId = 204L, scheduledAt = scheduledAt, expectedClaimNonce = "n-gated"),
+                outcome = LegacyTerminalOutcome.CONSUMED_DISMISSED
+            )
+        )
+        val gatedState = DirectBootLegacyClaimStore.inspectStorageState(context)
+        assertTrue(gatedState is LegacyClaimStorageState.ValidWithRecords && gatedState.records.size == 1)
+
+        // 3. V2 DurableOwner presence blocks retirement
+        DirectBootLegacyClaimStore.reserveUnlockedNormalClaim(
+            context = context,
+            alarmId = 205L,
+            scheduledAt = scheduledAt,
+            source = LegacyClaimSource.ALARM_RECEIVER,
+            claimNonce = "n-v2",
+            processSessionToken = "proc-1",
+            bootCount = 10L,
+            restoreEpoch = 7L,
+            expectedGeneration = 1
+        )
+        DirectBootDurableOwnerStore.write(
+            context,
+            DirectBootDurableOwner(
+                state = OwnerState.V2_ACTIVE,
+                ownerSeq = 0L,
+                activeSession = ActiveOwnerSession(
+                    alarmId = 205L,
+                    triggerTime = scheduledAt,
+                    generation = 1,
+                    instanceToken = "v2-tok",
+                    restoreEpoch = 7L
+                ),
+                updatedAtEpochMs = scheduledAt
+            )
+        )
+        assertFalse(
+            DirectBootLegacyClaimStore.completeAndRetireRecoveredUnlockedTerminalWithCanonicalWitness(
+                context = context,
+                key = OutputOccurrenceKey(205L, scheduledAt, 0),
+                witness = sampleWitness(alarmId = 205L, scheduledAt = scheduledAt, expectedClaimNonce = "n-v2"),
+                outcome = LegacyTerminalOutcome.CONSUMED_DISMISSED
+            )
+        )
+
+        // 4. Corrupt unlocked store fails closed without clearing raw payload
+        DirectBootLegacyClaimStore.prefs(context).edit()
+            .putString(DirectBootLegacyClaimStore.KEY_UNLOCKED_LEGACY_CLAIM, "{corrupt")
+            .commit()
+        assertFalse(
+            DirectBootLegacyClaimStore.completeAndRetireRecoveredUnlockedTerminalWithCanonicalWitness(
+                context = context,
+                key = OutputOccurrenceKey(205L, scheduledAt, 0),
+                witness = sampleWitness(alarmId = 205L, scheduledAt = scheduledAt, expectedClaimNonce = "n-v2"),
+                outcome = LegacyTerminalOutcome.CONSUMED_DISMISSED
+            )
+        )
+        assertEquals(
+            "{corrupt",
+            DirectBootLegacyClaimStore.prefs(context).getString(DirectBootLegacyClaimStore.KEY_UNLOCKED_LEGACY_CLAIM, null)
+        )
+    }
+
+    @Test
+    fun testOptionC_rejectsMissingOrMismatchedBindingAndLiveFenceAndBeforeLockSwap() {
+        val scheduledAt = 1_700_000_500_000L
+        val key = OutputOccurrenceKey(206L, scheduledAt, 0)
+        DirectBootLegacyClaimStore.reserveUnlockedNormalClaim(
+            context = context,
+            alarmId = 206L,
+            scheduledAt = scheduledAt,
+            source = LegacyClaimSource.ALARM_RECEIVER,
+            claimNonce = "n-optc-1",
+            processSessionToken = "proc-1",
+            bootCount = 10L,
+            restoreEpoch = 7L,
+            expectedGeneration = 1
+        )
+
+        // Reject missing/blank nonce, missing/mismatched epoch, missing/mismatched generation, false liveFence
+        assertFalse(
+            DirectBootLegacyClaimStore.completeAndRetireRecoveredUnlockedTerminalWithCanonicalWitness(
+                context, key, sampleWitness(206L, scheduledAt, expectedClaimNonce = null), LegacyTerminalOutcome.CONSUMED_DISMISSED
+            )
+        )
+        assertFalse(
+            DirectBootLegacyClaimStore.completeAndRetireRecoveredUnlockedTerminalWithCanonicalWitness(
+                context, key, sampleWitness(206L, scheduledAt, expectedClaimNonce = "n-wrong"), LegacyTerminalOutcome.CONSUMED_DISMISSED
+            )
+        )
+        assertFalse(
+            DirectBootLegacyClaimStore.completeAndRetireRecoveredUnlockedTerminalWithCanonicalWitness(
+                context, key, sampleWitness(206L, scheduledAt, expectedClaimNonce = "n-optc-1", expectedRestoreEpoch = 8L), LegacyTerminalOutcome.CONSUMED_DISMISSED
+            )
+        )
+        assertFalse(
+            DirectBootLegacyClaimStore.completeAndRetireRecoveredUnlockedTerminalWithCanonicalWitness(
+                context, key, sampleWitness(206L, scheduledAt, expectedClaimNonce = "n-optc-1", expectedRestoreEpoch = null), LegacyTerminalOutcome.CONSUMED_DISMISSED
+            )
+        )
+        assertFalse(
+            DirectBootLegacyClaimStore.completeAndRetireRecoveredUnlockedTerminalWithCanonicalWitness(
+                context, key, sampleWitness(206L, scheduledAt, expectedClaimNonce = "n-optc-1", expectedClaimGeneration = 2), LegacyTerminalOutcome.CONSUMED_DISMISSED
+            )
+        )
+        assertFalse(
+            DirectBootLegacyClaimStore.completeAndRetireRecoveredUnlockedTerminalWithCanonicalWitness(
+                context,
+                key,
+                sampleWitness(206L, scheduledAt, expectedClaimNonce = "n-optc-1", liveCeAuthorityFence = { false }),
+                LegacyTerminalOutcome.CONSUMED_DISMISSED
+            )
+        )
+
+        // Pre-Option-C claim without restoreEpoch / expectedGeneration also rejected fail-closed
+        val legacyKey = OutputOccurrenceKey(207L, scheduledAt, 0)
+        DirectBootLegacyClaimStore.reserveUnlockedNormalClaim(
+            context = context,
+            alarmId = 207L,
+            scheduledAt = scheduledAt,
+            source = LegacyClaimSource.ALARM_RECEIVER,
+            claimNonce = "n-legacy-nobinding",
+            processSessionToken = "proc-1",
+            bootCount = 10L
+        )
+        assertFalse(
+            DirectBootLegacyClaimStore.completeAndRetireRecoveredUnlockedTerminalWithCanonicalWitness(
+                context,
+                legacyKey,
+                sampleWitness(207L, scheduledAt, expectedClaimNonce = "n-legacy-nobinding", expectedRestoreEpoch = 7L, expectedClaimGeneration = 1),
+                LegacyTerminalOutcome.CONSUMED_DISMISSED
+            )
+        )
+
+        // Race hook swaps DE claim to n-optc-2 after witness assembly before storageLock -> rejected, n-optc-2 preserved
+        try {
+            DirectBootLegacyClaimStore.testBeforeRecoveredRetirementLockHook = {
+                DirectBootLegacyClaimStore.prefs(context).edit()
+                    .putString(
+                        DirectBootLegacyClaimStore.KEY_UNLOCKED_LEGACY_CLAIM,
+                        DirectBootLegacyClaimStore.serializeRecordsToJson(
+                            listOf(
+                                sampleClaim(206L, scheduledAt, nonce = "n-optc-2", state = LegacyClaimState.START_REQUESTED)
+                                    .copy(restoreEpoch = 7L, expectedGeneration = 1)
+                            )
+                        )
+                    )
+                    .commit()
+            }
+            assertFalse(
+                DirectBootLegacyClaimStore.completeAndRetireRecoveredUnlockedTerminalWithCanonicalWitness(
+                    context,
+                    key,
+                    sampleWitness(206L, scheduledAt, expectedClaimNonce = "n-optc-1", liveCeAuthorityFence = { true }),
+                    LegacyTerminalOutcome.CONSUMED_DISMISSED
+                )
+            )
+        } finally {
+            DirectBootLegacyClaimStore.resetSeamsForTesting()
+        }
+        val postRace = (DirectBootLegacyClaimStore.inspectUnlockedStorageState(context) as LegacyClaimStorageState.ValidWithRecords)
+            .records.firstOrNull { it.key == key }
+        assertEquals("n-optc-2", postRace?.claimNonce)
+    }
+
+    @Test
+    fun testOptionC_quickLedgerExactRestoreEpochIsolation_andValidationBounds() {
+        val scheduledAt = 1_700_000_600_000L
+        val invalidEpochRes = DirectBootLegacyClaimStore.reserveUnlockedNormalClaim(
+            context = context,
+            alarmId = 208L,
+            scheduledAt = scheduledAt,
+            source = LegacyClaimSource.ALARM_RECEIVER,
+            claimNonce = "n-inv-epoch",
+            processSessionToken = "proc-1",
+            bootCount = 10L,
+            restoreEpoch = 0L,
+            expectedGeneration = 1
+        )
+        assertTrue(invalidEpochRes is UnlockedNormalReserveResult.Rejected)
+        val invalidGenRes = DirectBootLegacyClaimStore.reserveUnlockedNormalClaim(
+            context = context,
+            alarmId = 208L,
+            scheduledAt = scheduledAt,
+            source = LegacyClaimSource.ALARM_RECEIVER,
+            claimNonce = "n-inv-gen",
+            processSessionToken = "proc-1",
+            bootCount = 10L,
+            restoreEpoch = 7L,
+            expectedGeneration = -1
+        )
+        assertTrue(invalidGenRes is UnlockedNormalReserveResult.Rejected)
+
+        // Seed stale Quick ledger record from epoch 6L, then commit active Quick claim & ledger in epoch 7L
+        val staleLedgerWrite = DirectBootDeliveryLedger.appendRecord(
+            context = context,
+            record = DirectBootDeliveryRecord.createQuick(
+                alarmId = 209L,
+                triggerTime = scheduledAt,
+                deliveredAt = scheduledAt - 60_000L,
+                provenance = DirectBootDeliveryRecord.PROVENANCE_LEGACY_DELIVERY,
+                restoreEpoch = 6L
+            )
+        )
+        assertTrue(staleLedgerWrite is com.sysadmindoc.alarmclock.directboot.DeliveryAppendResult.Appended)
+
+        val commitRes = DirectBootLegacyClaimStore.commitQuickLegacyClaimAndLedgerAtomically(
+            context = context,
+            alarmId = 209L,
+            scheduledAt = scheduledAt,
+            source = LegacyClaimSource.ALARM_RECEIVER,
+            claimNonce = "n-quick-ep7",
+            processSessionToken = "proc-1",
+            bootCount = 10L,
+            restoreEpoch = 7L,
+            gateEnabled = false,
+            expectedGeneration = 0,
+            claimRestoreEpoch = 7L
+        )
+        assertTrue(commitRes is QuickAtomicCommitResult.Committed)
+        val key = OutputOccurrenceKey(209L, scheduledAt, 0)
+        assertTrue(
+            DirectBootLegacyClaimStore.completeAndRetireRecoveredUnlockedTerminalWithCanonicalWitness(
+                context = context,
+                key = key,
+                witness = sampleWitness(
+                    alarmId = 209L,
+                    scheduledAt = scheduledAt,
+                    generation = 0,
+                    expectedClaimNonce = "n-quick-ep7",
+                    expectedRestoreEpoch = 7L,
+                    expectedClaimGeneration = 0
+                ),
+                outcome = LegacyTerminalOutcome.CONSUMED_DISMISSED
+            )
+        )
+        val remainingLedger = (DirectBootDeliveryLedger.inspectStorageState(context) as LedgerStorageState.ValidWithRecords).records
+        assertEquals(listOf(6L), remainingLedger.map { it.restoreEpoch })
     }
 }
 

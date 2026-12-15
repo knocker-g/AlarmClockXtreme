@@ -787,7 +787,8 @@ fun AlarmListScreen(
                                                     state.vacationEndMillis > state.vacationStartMillis &&
                                                     alarm.nextTriggerTime in
                                                         state.vacationStartMillis..state.vacationEndMillis
-                                                val isActiveSession = alarm.id == state.activeAlarmId
+                                                val isActiveSession = alarm.id == state.activeAlarmId ||
+                                                    alarm.id in state.activeAlarmIds
                                                 AlarmCard(
                                                     alarm = alarm,
                                                     latestEvent = latestEvent,
@@ -854,7 +855,8 @@ fun AlarmListScreen(
                         AlarmDetailPane(
                             alarm = selectedAlarm,
                             latestEvent = selectedAlarm?.let { state.latestEvents[it.id] },
-                            isActiveSession = selectedAlarm?.id == state.activeAlarmId,
+                            isActiveSession = selectedAlarm != null &&
+                                (selectedAlarm.id == state.activeAlarmId || selectedAlarm.id in state.activeAlarmIds),
                             is24Hour = state.is24HourFormat,
                             suppressedByVacation = selectedAlarm?.let { alarm ->
                                 alarm.isEnabled &&

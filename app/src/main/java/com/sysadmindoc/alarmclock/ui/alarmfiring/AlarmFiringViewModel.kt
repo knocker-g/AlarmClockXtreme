@@ -132,9 +132,38 @@ data class FiringUiState(
     val snoozeAllowed: Boolean = true,
     val activeState: String = "FIRING",
     val refireAt: Long = 0L,
+    val originalSessionStartEpochMs: Long = 0L,
+    val wakeCheckDeadlineEpochMs: Long = 0L,
+    val sessionId: String = "",
+    val sessionVersion: Long = 0L,
+    val sessionGeneration: Int = 0,
+    val sessionRevision: Int = 0,
+    val occurrenceKey: String = "",
+    val ownerLeaseEpoch: Long = 0L,
+    val leaseWatermark: Long = 0L,
+    val leaseToken: String = "",
+    val backgroundWaitingCount: Int = 0,
+    val actionInFlight: Boolean = false,
+    val isQuickAlarm: Boolean = false,
     /** Set when a challenge was swapped out, so the screen can say why. */
     val challengeNotice: String = ""
 ) {
+    val canonicalEnvelope: com.sysadmindoc.alarmclock.service.AlarmFireDismissContract.CanonicalEnvelope?
+        get() = if (sessionId.isNotBlank() && sessionVersion > 0L && occurrenceKey.isNotBlank()) {
+            com.sysadmindoc.alarmclock.service.AlarmFireDismissContract.CanonicalEnvelope(
+                sessionId = sessionId,
+                sessionVersion = sessionVersion,
+                generation = sessionGeneration,
+                revision = sessionRevision,
+                occurrenceKey = occurrenceKey,
+                ownerLeaseEpoch = ownerLeaseEpoch,
+                leaseWatermark = leaseWatermark,
+                leaseToken = leaseToken
+            )
+        } else {
+            null
+        }
+
     val requiresLocationDismiss: Boolean get() = alarm?.locationDismissEnabled == true
     val requiresChallenge: Boolean get() {
         val type = alarm?.challengeType ?: "NONE"
@@ -231,8 +260,30 @@ class AlarmFiringViewModel @Inject constructor(
     private val fireId: String = savedStateHandle.get<String>(AlarmScheduler.EXTRA_ALARM_FIRE_ID).orEmpty()
     private val initialActiveState: String = savedStateHandle.get<String>(AlarmService.EXTRA_ALARM_STATE) ?: "FIRING"
     private val initialRefireAt: Long = savedStateHandle.get<Long>(AlarmService.EXTRA_REFIRE_AT) ?: 0L
+    private val incomingEnvelope =
+        com.sysadmindoc.alarmclock.service.AlarmFireDismissContract.CanonicalEnvelope.fromSavedStateHandle(savedStateHandle)
 
-    private val _uiState = MutableStateFlow(FiringUiState(activeState = initialActiveState, refireAt = initialRefireAt))
+    internal var testCanonicalBridgeProvider: (() -> com.sysadmindoc.alarmclock.domain.session.AlarmSessionRuntimeBridge?)? = null
+
+    internal var testCanonicalBridgeResolutionOverride: (() -> com.sysadmindoc.alarmclock.domain.session.CanonicalBridgeResolution)? = null
+
+    @androidx.annotation.VisibleForTesting
+    internal var testClockAndBootProvider: (() -> Triple<Long, Long, Long>)? = null
+
+    private val _uiState = MutableStateFlow(
+        FiringUiState(
+            activeState = initialActiveState,
+            refireAt = initialRefireAt,
+            sessionId = incomingEnvelope?.sessionId.orEmpty(),
+            sessionVersion = incomingEnvelope?.sessionVersion?.coerceAtLeast(0L) ?: 0L,
+            sessionGeneration = incomingEnvelope?.generation?.coerceAtLeast(0) ?: 0,
+            sessionRevision = incomingEnvelope?.revision?.coerceAtLeast(0) ?: 0,
+            occurrenceKey = incomingEnvelope?.occurrenceKey.orEmpty(),
+            ownerLeaseEpoch = incomingEnvelope?.ownerLeaseEpoch?.coerceAtLeast(0L) ?: 0L,
+            leaseWatermark = incomingEnvelope?.leaseWatermark?.coerceAtLeast(0L) ?: 0L,
+            leaseToken = incomingEnvelope?.leaseToken.orEmpty()
+        )
+    )
     val uiState: StateFlow<FiringUiState> = _uiState.asStateFlow()
 
     /**
@@ -288,10 +339,457 @@ class AlarmFiringViewModel @Inject constructor(
 
     // v1.2.0: Challenge chain list built from alarm config
     private var challengeChainTypes: List<ChallengeType> = emptyList()
+    private var unsolvedAdaptedChain: List<ChallengeType> = emptyList()
     private var currentAlarm: Alarm? = null
+    private var loadAlarmJob: kotlinx.coroutines.Job? = null
+    private var pendingActionRequestId: String = ""
+    private var pendingSubmittedVersion: Long = 0L
+    private var pendingActionName: String = ""
 
     init {
         loadAlarm()
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @androidx.annotation.VisibleForTesting
+    internal fun reloadForTesting() {
+        _finish.resetReplayCache()
+        _uiState.value = _uiState.value.copy(alarmLoaded = false)
+        loadAlarm()
+    }
+
+    internal fun setActionInFlight(inFlight: Boolean) {
+        if (_uiState.value.actionInFlight != inFlight) {
+            _uiState.value = _uiState.value.copy(actionInFlight = inFlight)
+        }
+    }
+
+    internal fun beginCanonicalAction(submittedVersion: Long, action: String): String {
+        val requestId = java.util.UUID.randomUUID().toString()
+        pendingActionRequestId = requestId
+        pendingSubmittedVersion = submittedVersion
+        pendingActionName = action
+        setActionInFlight(true)
+        return requestId
+    }
+
+    internal fun clearPendingCanonicalAction() {
+        pendingActionRequestId = ""
+        pendingSubmittedVersion = 0L
+        pendingActionName = ""
+        setActionInFlight(false)
+    }
+
+    internal fun matchesPendingCanonicalAction(
+        event: AlarmService.CanonicalUiActionEvent,
+        sessionId: String?,
+        alarmId: Long
+    ): Boolean {
+        val cur = _uiState.value
+        if (pendingActionRequestId.isBlank() || pendingSubmittedVersion <= 0L || pendingActionName.isBlank()) {
+            return false
+        }
+        if (cur.sessionId.isBlank()) {
+            return false
+        }
+        val eventSessionId = when (event) {
+            is AlarmService.CanonicalUiActionEvent.Committed -> event.sessionId
+            is AlarmService.CanonicalUiActionEvent.Rejected -> event.sessionId.orEmpty()
+        }
+        val eventAlarmId = when (event) {
+            is AlarmService.CanonicalUiActionEvent.Committed -> event.alarmId
+            is AlarmService.CanonicalUiActionEvent.Rejected -> event.alarmId
+        }
+        val eventReqId = when (event) {
+            is AlarmService.CanonicalUiActionEvent.Committed -> event.actionRequestId
+            is AlarmService.CanonicalUiActionEvent.Rejected -> event.actionRequestId
+        }
+        val eventVersion = when (event) {
+            is AlarmService.CanonicalUiActionEvent.Committed -> event.submittedVersion
+            is AlarmService.CanonicalUiActionEvent.Rejected -> event.submittedVersion
+        }
+        val eventAction = when (event) {
+            is AlarmService.CanonicalUiActionEvent.Committed -> event.action
+            is AlarmService.CanonicalUiActionEvent.Rejected -> event.action
+        }
+        if (eventReqId.isBlank() || eventReqId != pendingActionRequestId) return false
+        if (eventVersion <= 0L || eventVersion != pendingSubmittedVersion) return false
+        if (eventAction.isBlank() || eventAction != pendingActionName) return false
+        if (eventSessionId.isBlank() || eventSessionId != cur.sessionId) return false
+        if (sessionId != null && sessionId != cur.sessionId) return false
+        if (eventAlarmId != alarmId || (this.alarmId > 0L && eventAlarmId != this.alarmId)) return false
+        return true
+    }
+
+    internal fun syncCanonicalEnvelope(envelope: com.sysadmindoc.alarmclock.service.AlarmFireDismissContract.CanonicalEnvelope) {
+        val cur = _uiState.value
+        if (!envelope.hasOperationalLease) return
+        if (cur.sessionId.isBlank() || cur.occurrenceKey.isBlank()) return
+        if (envelope.sessionId != cur.sessionId ||
+            envelope.occurrenceKey != cur.occurrenceKey ||
+            envelope.generation != cur.sessionGeneration ||
+            envelope.revision != cur.sessionRevision
+        ) {
+            return
+        }
+        val preserveInFlight = pendingActionRequestId.isNotBlank() &&
+            pendingSubmittedVersion > 0L &&
+            envelope.sessionVersion == pendingSubmittedVersion
+        val isReadOnlyProjection = cur.leaseToken.isBlank() && cur.ownerLeaseEpoch <= 0L
+        if (isReadOnlyProjection) {
+            if (envelope.sessionVersion < cur.sessionVersion) {
+                return
+            }
+            _uiState.value = cur.copy(
+                sessionVersion = envelope.sessionVersion,
+                ownerLeaseEpoch = envelope.ownerLeaseEpoch,
+                leaseWatermark = envelope.leaseWatermark,
+                leaseToken = envelope.leaseToken,
+                actionInFlight = if (preserveInFlight) cur.actionInFlight else false
+            )
+            return
+        }
+        if (envelope.ownerLeaseEpoch != cur.ownerLeaseEpoch ||
+            envelope.leaseToken != cur.leaseToken ||
+            envelope.sessionVersion < cur.sessionVersion ||
+            envelope.leaseWatermark < cur.leaseWatermark
+        ) {
+            return
+        }
+        _uiState.value = cur.copy(
+            sessionVersion = envelope.sessionVersion,
+            ownerLeaseEpoch = envelope.ownerLeaseEpoch,
+            leaseWatermark = envelope.leaseWatermark,
+            leaseToken = envelope.leaseToken,
+            actionInFlight = if (preserveInFlight) cur.actionInFlight else false
+        )
+    }
+
+    internal suspend fun rebindCanonicalLeaseFromAuthoritativeEnvelope(
+        envelope: com.sysadmindoc.alarmclock.service.AlarmFireDismissContract.CanonicalEnvelope
+    ): Boolean {
+        if (!envelope.hasOperationalLease) return false
+        val cur = _uiState.value
+        if (cur.sessionId.isBlank() || cur.occurrenceKey.isBlank()) return false
+        if (envelope.sessionId != cur.sessionId ||
+            envelope.occurrenceKey != cur.occurrenceKey ||
+            envelope.generation != cur.sessionGeneration ||
+            envelope.revision != cur.sessionRevision
+        ) {
+            return false
+        }
+        if (envelope.sessionVersion < cur.sessionVersion || envelope.leaseWatermark < cur.leaseWatermark) {
+            return false
+        }
+        val bridgeResolution = com.sysadmindoc.alarmclock.domain.session.resolveCanonicalBridge(
+            context = appContext,
+            testBridgeProvider = testCanonicalBridgeProvider,
+            testResolutionOverride = testCanonicalBridgeResolutionOverride
+        )
+        if (bridgeResolution !is com.sysadmindoc.alarmclock.domain.session.CanonicalBridgeResolution.Active) {
+            return false
+        }
+        val activeBridge = bridgeResolution.bridge
+        val bridgeLease = activeBridge.currentOwnerLeaseOrNull() ?: return false
+        val observedWatermark = activeBridge.observedSequenceWatermark()
+        if (!envelope.matchesOwnerAuthorization(bridgeLease, observedWatermark)) {
+            return false
+        }
+        val verified = activeBridge.verifyCanonicalForegroundOwnerStillCurrent(
+            expectedSessionId = envelope.sessionId,
+            expectedLease = bridgeLease,
+            allowSnoozedForeground = true,
+            allowWakeCheckActiveForeground = true
+        )
+        if (!verified) {
+            return false
+        }
+        val preserveInFlight = pendingActionRequestId.isNotBlank() &&
+            pendingSubmittedVersion > 0L &&
+            envelope.sessionVersion == pendingSubmittedVersion
+        if (!preserveInFlight && envelope.sessionVersion > cur.sessionVersion) {
+            pendingActionRequestId = ""
+            pendingSubmittedVersion = 0L
+            pendingActionName = ""
+        }
+        _uiState.value = _uiState.value.copy(
+            sessionVersion = envelope.sessionVersion,
+            ownerLeaseEpoch = envelope.ownerLeaseEpoch,
+            leaseWatermark = envelope.leaseWatermark,
+            leaseToken = envelope.leaseToken,
+            actionInFlight = if (preserveInFlight) cur.actionInFlight else false
+        )
+        return true
+    }
+
+    private fun resolveCanonicalClockAndBoot(): Triple<Long, Long, Long> {
+        testClockAndBootProvider?.let { return it() }
+        val nowWall = System.currentTimeMillis()
+        val elapsed = android.os.SystemClock.elapsedRealtime()
+        val bootCount = try {
+            android.provider.Settings.Global.getLong(
+                appContext.contentResolver,
+                android.provider.Settings.Global.BOOT_COUNT,
+                0L
+            )
+        } catch (_: Throwable) {
+            0L
+        }
+        return Triple(nowWall, elapsed, bootCount)
+    }
+
+    private fun isCanonicalStateAllowedForProjection(sessionState: String): Boolean {
+        if (sessionState == com.sysadmindoc.alarmclock.domain.session.AlarmSessionState.FIRING.name) {
+            return true
+        }
+        if (sessionState == com.sysadmindoc.alarmclock.domain.session.AlarmSessionState.SNOOZED.name) {
+            return initialActiveState == com.sysadmindoc.alarmclock.domain.session.AlarmSessionState.SNOOZED.name ||
+                _uiState.value.activeState == com.sysadmindoc.alarmclock.domain.session.AlarmSessionState.SNOOZED.name
+        }
+        return sessionState == com.sysadmindoc.alarmclock.domain.session.AlarmSessionState.WAKE_CHECK_ACTIVE.name &&
+            (initialActiveState == com.sysadmindoc.alarmclock.domain.session.AlarmSessionState.WAKE_CHECK_ACTIVE.name ||
+                _uiState.value.activeState == com.sysadmindoc.alarmclock.domain.session.AlarmSessionState.WAKE_CHECK_ACTIVE.name)
+    }
+
+    private fun isSuppressedForCanonicalSession(
+        gen: AlarmGeneration?,
+        sessionState: String
+    ): Boolean {
+        if (gen == null) return false
+        val suppressed = if (
+            sessionState == com.sysadmindoc.alarmclock.domain.session.AlarmSessionState.SNOOZED.name ||
+            sessionState == com.sysadmindoc.alarmclock.domain.session.AlarmSessionState.WAKE_CHECK_ACTIVE.name
+        ) {
+            AlarmService.isUiSuppressedAsTerminal(gen)
+        } else {
+            AlarmService.isUiSuppressedForGeneration(gen)
+        }
+        return suppressed || AlarmServiceCallbackPolicy.defaultTracker.isFinalized(gen)
+    }
+
+    private suspend fun resolveValidCanonicalForegroundOwner(
+        activeBridge: com.sysadmindoc.alarmclock.domain.session.AlarmSessionRuntimeBridge
+    ): com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.ForegroundOwner? {
+        if (initialActiveState != "FIRING" &&
+            initialActiveState != "SNOOZED" &&
+            initialActiveState != "WAKE_CHECK_ACTIVE"
+        ) {
+            return null
+        }
+        val envelope = incomingEnvelope ?: return null
+        if (!envelope.isValid) return null
+        val hasOccurrenceContext = scheduledAt > 0L && fireId.isNotBlank()
+        val gen = if (hasOccurrenceContext) AlarmGeneration(alarmId, scheduledAt, fireId) else null
+        val (nowWallMs, elapsedMs, bootCount) = resolveCanonicalClockAndBoot()
+        val election = activeBridge.projectForegroundOwnerReadOnly(
+            nowWallClockMs = nowWallMs,
+            elapsedRealtimeMs = elapsedMs,
+            bootCount = bootCount
+        )
+        if (election !is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.ForegroundOwner) {
+            return null
+        }
+        val fgSession = election.session
+        if (!isCanonicalStateAllowedForProjection(fgSession.sessionState)) return null
+        if (isSuppressedForCanonicalSession(gen, fgSession.sessionState)) return null
+        if (fgSession.alarmId != alarmId) return null
+        val observedWatermark = activeBridge.observedSequenceWatermark()
+        if (!envelope.matchesReadOnlyProjection(fgSession, election.ownerLease, observedWatermark)) return null
+        return election
+    }
+
+    internal fun refreshCanonicalProjection() {
+        viewModelScope.launch {
+            refreshCanonicalProjectionInternal()
+        }
+    }
+
+    private suspend fun refreshCanonicalProjectionInternal() {
+        val bridgeResolution = com.sysadmindoc.alarmclock.domain.session.resolveCanonicalBridge(
+            context = appContext,
+            testBridgeProvider = testCanonicalBridgeProvider,
+            testResolutionOverride = testCanonicalBridgeResolutionOverride
+        )
+        if (bridgeResolution is com.sysadmindoc.alarmclock.domain.session.CanonicalBridgeResolution.DependencyFailure) {
+            _uiState.value = _uiState.value.copy(actionInFlight = false)
+            _finish.tryEmit(Unit)
+            return
+        }
+        if (bridgeResolution !is com.sysadmindoc.alarmclock.domain.session.CanonicalBridgeResolution.Active) {
+            return
+        }
+        val cur = _uiState.value
+        if (!cur.alarmLoaded || cur.sessionId.isBlank() || cur.occurrenceKey.isBlank()) {
+            return
+        }
+        val (nowWallMs, elapsedMs, bootCount) = resolveCanonicalClockAndBoot()
+        val election = bridgeResolution.bridge.projectForegroundOwnerReadOnly(
+            nowWallClockMs = nowWallMs,
+            elapsedRealtimeMs = elapsedMs,
+            bootCount = bootCount
+        )
+        if (election !is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.ForegroundOwner) {
+            _uiState.value = cur.copy(actionInFlight = false)
+            _finish.tryEmit(Unit)
+            return
+        }
+        val fgSession = election.session
+        val hasOccurrenceContext = scheduledAt > 0L && fireId.isNotBlank()
+        val gen = if (hasOccurrenceContext) AlarmGeneration(alarmId, scheduledAt, fireId) else null
+        val sameSession = fgSession.alarmId == alarmId &&
+            fgSession.sessionId == cur.sessionId &&
+            fgSession.occurrenceKey == cur.occurrenceKey &&
+            fgSession.generation == cur.sessionGeneration &&
+            fgSession.revision == cur.sessionRevision &&
+            fgSession.sessionVersion >= cur.sessionVersion
+        if (!sameSession ||
+            !isCanonicalStateAllowedForProjection(fgSession.sessionState) ||
+            isSuppressedForCanonicalSession(gen, fgSession.sessionState)
+        ) {
+            _uiState.value = cur.copy(actionInFlight = false)
+            _finish.tryEmit(Unit)
+            return
+        }
+        val alarm = currentAlarm ?: cur.alarm
+        val snoozesUsed = fgSession.snoozeCount
+        val isQuick = fgSession.originKind.equals("QUICK", ignoreCase = true) ||
+            alarm?.isQuickAlarm == true
+        val canSnoozeByPolicy = if (alarm != null) {
+            !isQuick &&
+                alarm.maxSnoozeCount >= 0 &&
+                !(SnoozeCapPolicy.isCapped(alarm) && snoozesUsed >= alarm.maxSnoozeCount)
+        } else {
+            false
+        }
+        val isSnoozedState = fgSession.sessionState == com.sysadmindoc.alarmclock.domain.session.AlarmSessionState.SNOOZED.name
+        val isWakeCheckActiveState = fgSession.sessionState == com.sysadmindoc.alarmclock.domain.session.AlarmSessionState.WAKE_CHECK_ACTIVE.name
+        val unlockedNow = fgSession.challengeUnlocked && !cur.challengeSolved
+        if (unlockedNow || isWakeCheckActiveState) {
+            challengeChainTypes = emptyList()
+        }
+        val restoredChallenge = if (
+            fgSession.sessionState == com.sysadmindoc.alarmclock.domain.session.AlarmSessionState.FIRING.name &&
+            !fgSession.challengeUnlocked &&
+            cur.challenge == null &&
+            alarm != null &&
+            unsolvedAdaptedChain.isNotEmpty()
+        ) {
+            challengeChainTypes = unsolvedAdaptedChain
+            buildChallengeForType(unsolvedAdaptedChain[0], alarm)
+        } else if (unlockedNow || isWakeCheckActiveState) {
+            null
+        } else {
+            cur.challenge
+        }
+        val restoredSolved = when {
+            unlockedNow -> true
+            restoredChallenge != null && cur.challenge == null -> false
+            else -> cur.challengeSolved
+        }
+        if (fgSession.sessionVersion > cur.sessionVersion || fgSession.sessionState != cur.activeState) {
+            pendingActionRequestId = ""
+            pendingSubmittedVersion = 0L
+            pendingActionName = ""
+            _uiState.value = _uiState.value.copy(actionInFlight = false)
+        }
+        val nextUiState = _uiState.value
+        _uiState.value = nextUiState.copy(
+            sessionVersion = fgSession.sessionVersion,
+            activeState = fgSession.sessionState,
+            refireAt = if (isWakeCheckActiveState) fgSession.wakeCheckDeadlineEpochMs else fgSession.refireEpochMs,
+            originalSessionStartEpochMs = fgSession.canonicalBaseTriggerMs,
+            wakeCheckDeadlineEpochMs = fgSession.wakeCheckDeadlineEpochMs,
+            snoozesUsed = snoozesUsed,
+            snoozesRemaining = alarm?.let {
+                if (isQuick) 0 else SnoozeCapPolicy.snoozesRemaining(it, snoozesUsed)
+            },
+            snoozeAllowed = canSnoozeByPolicy && !isSnoozedState && !isWakeCheckActiveState,
+            isQuickAlarm = isQuick,
+            backgroundWaitingCount = election.backgroundWaitingCount,
+            challenge = restoredChallenge,
+            challengeSolved = restoredSolved
+        )
+    }
+
+    private fun mergeSnapshotOntoAlarm(
+        repoAlarm: Alarm,
+        snapshot: com.sysadmindoc.alarmclock.data.local.entity.AlarmConfigurationSnapshot,
+        session: com.sysadmindoc.alarmclock.data.local.entity.AlarmSessionEntity
+    ): Alarm {
+        val isQuick = snapshot.kind.equals("QUICK", ignoreCase = true) ||
+            session.originKind.equals("QUICK", ignoreCase = true)
+        return repoAlarm.copy(
+            kind = if (isQuick) Alarm.KIND_QUICK else Alarm.KIND_NORMAL,
+            quickTriggerEpochMs = if (isQuick) snapshot.quickTriggerEpochMs else repoAlarm.quickTriggerEpochMs,
+            label = snapshot.label,
+            group = snapshot.group,
+            ringtoneUri = snapshot.ringtoneUri,
+            ringtonePool = snapshot.ringtonePool,
+            vibrationEnabled = snapshot.vibrationEnabled,
+            vibrationIntensity = snapshot.vibrationIntensity,
+            vibrationPattern = snapshot.vibrationPattern,
+            volume = snapshot.volume,
+            overrideSystemVolume = snapshot.overrideSystemVolume,
+            gradualVolumeSeconds = snapshot.gradualVolumeSeconds,
+            snoozeDurationMinutes = if (isQuick) 0 else snapshot.snoozeDurationMinutes,
+            maxSnoozeCount = if (isQuick || !snapshot.snoozeEnabled) -1 else snapshot.maxSnoozeCount,
+            progressiveSnooze = if (isQuick) false else snapshot.progressiveSnoozeEnabled,
+            wakeConfirmEnabled = if (isQuick) false else snapshot.wakeConfirmEnabled,
+            wakeConfirmDelayMinutes = if (isQuick) 0 else snapshot.wakeConfirmDelayMinutes,
+            challengeType = snapshot.challengeType,
+            challengeChain = snapshot.challengeChain,
+            walkStepsRequired = snapshot.walkStepsRequired,
+            requiredSquats = snapshot.requiredSquats,
+            holdToDismissEnabled = snapshot.holdToDismissEnabled,
+            hardwareButtonAction = snapshot.hardwareButtonAction,
+            dismissAtRingtoneEnd = snapshot.dismissAtRingtoneEnd,
+            locationDismissEnabled = snapshot.locationDismissEnabled
+        ).sanitized()
+    }
+
+    private fun synthesizeAlarmFromSnapshot(
+        snapshot: com.sysadmindoc.alarmclock.data.local.entity.AlarmConfigurationSnapshot,
+        session: com.sysadmindoc.alarmclock.data.local.entity.AlarmSessionEntity
+    ): Alarm {
+        val isQuick = snapshot.kind.equals("QUICK", ignoreCase = true) ||
+            session.originKind.equals("QUICK", ignoreCase = true)
+        val localTime = java.time.Instant.ofEpochMilli(
+            session.scheduledTargetEpochMs.takeIf { it > 0L } ?: session.canonicalBaseTriggerMs
+        ).atZone(java.time.ZoneId.systemDefault()).toLocalTime()
+        return Alarm(
+            id = session.alarmId,
+            hour = localTime.hour,
+            minute = localTime.minute,
+            label = snapshot.label,
+            isEnabled = true,
+            ringtoneUri = snapshot.ringtoneUri,
+            vibrationEnabled = snapshot.vibrationEnabled,
+            vibrationIntensity = snapshot.vibrationIntensity,
+            volume = snapshot.volume,
+            overrideSystemVolume = snapshot.overrideSystemVolume,
+            gradualVolumeSeconds = snapshot.gradualVolumeSeconds,
+            snoozeDurationMinutes = if (isQuick) 0 else snapshot.snoozeDurationMinutes,
+            maxSnoozeCount = if (isQuick || !snapshot.snoozeEnabled) -1 else snapshot.maxSnoozeCount,
+            challengeType = snapshot.challengeType,
+            group = snapshot.group,
+            vibrationPattern = snapshot.vibrationPattern,
+            nextTriggerTime = session.scheduledTargetEpochMs,
+            walkStepsRequired = snapshot.walkStepsRequired,
+            wakeConfirmEnabled = if (isQuick) false else snapshot.wakeConfirmEnabled,
+            wakeConfirmDelayMinutes = if (isQuick) 0 else snapshot.wakeConfirmDelayMinutes,
+            challengeChain = snapshot.challengeChain,
+            progressiveSnooze = if (isQuick) false else snapshot.progressiveSnoozeEnabled,
+            locationDismissEnabled = snapshot.locationDismissEnabled,
+            hardwareButtonAction = snapshot.hardwareButtonAction,
+            dismissAtRingtoneEnd = snapshot.dismissAtRingtoneEnd,
+            holdToDismissEnabled = snapshot.holdToDismissEnabled,
+            ringtonePool = snapshot.ringtonePool,
+            requiredSquats = snapshot.requiredSquats,
+            kind = if (isQuick) Alarm.KIND_QUICK else Alarm.KIND_NORMAL,
+            quickTriggerEpochMs = if (isQuick) snapshot.quickTriggerEpochMs else 0L,
+            generation = session.generation,
+            revision = session.revision
+        ).sanitized()
     }
 
     private fun hasValidActiveSession(firingSettings: AppSettings): Boolean {
@@ -329,12 +827,15 @@ class AlarmFiringViewModel @Inject constructor(
     }
 
     private fun loadAlarm() {
-        viewModelScope.launch {
+        loadAlarmJob?.cancel()
+        loadAlarmJob = viewModelScope.launch {
             // Dismiss is locked until alarmLoaded flips true, so any failure to
             // resolve the alarm MUST still unlock it. A ringing alarm the user
             // cannot turn off is far worse than a skipped challenge — fail open.
             try {
                 loadAlarmInternal()
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
             } catch (error: Exception) {
                 android.util.Log.e("AlarmFiringViewModel", "Failed to load firing alarm", error)
                 _uiState.value = _uiState.value.copy(alarmLoaded = true)
@@ -343,14 +844,61 @@ class AlarmFiringViewModel @Inject constructor(
     }
 
     private suspend fun loadAlarmInternal() {
-        // v1.5.1: Signal the activity to finish if the row disappeared
-        // between schedule and fire. Also sanitise the row so corrupt
-        // challengeType / vibrationPattern don't make it into the UI.
-        val alarm = repository.getById(alarmId)?.sanitized() ?: run {
-            _uiState.value = _uiState.value.copy(alarmLoaded = true)
-            _finish.tryEmit(Unit)
-            return
+        val bridgeResolution = com.sysadmindoc.alarmclock.domain.session.resolveCanonicalBridge(
+            context = appContext,
+            testBridgeProvider = testCanonicalBridgeProvider,
+            testResolutionOverride = testCanonicalBridgeResolutionOverride
+        )
+        val firingSettings = preferencesManager.getCurrentSettings()
+        val canonicalOwner: com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.ForegroundOwner?
+        val alarm: Alarm
+        when (bridgeResolution) {
+            is com.sysadmindoc.alarmclock.domain.session.CanonicalBridgeResolution.DependencyFailure -> {
+                _uiState.value = _uiState.value.copy(alarmLoaded = true)
+                _finish.tryEmit(Unit)
+                return
+            }
+
+            is com.sysadmindoc.alarmclock.domain.session.CanonicalBridgeResolution.Active -> {
+                val owner = resolveValidCanonicalForegroundOwner(bridgeResolution.bridge) ?: run {
+                    _uiState.value = _uiState.value.copy(alarmLoaded = true)
+                    _finish.tryEmit(Unit)
+                    return
+                }
+                canonicalOwner = owner
+                val session = owner.session
+                val snapshot = bridgeResolution.bridge.parseConfigurationSnapshot(session.configurationSnapshotJson)
+                val repoAlarm = repository.getById(alarmId)?.sanitized()
+                alarm = when {
+                    repoAlarm != null && snapshot != null && snapshot.alarmId == alarmId ->
+                        mergeSnapshotOntoAlarm(repoAlarm, snapshot, session)
+                    repoAlarm == null && snapshot != null && snapshot.alarmId == alarmId ->
+                        synthesizeAlarmFromSnapshot(snapshot, session)
+                    repoAlarm != null -> repoAlarm
+                    else -> {
+                        _uiState.value = _uiState.value.copy(alarmLoaded = true)
+                        _finish.tryEmit(Unit)
+                        return
+                    }
+                }
+            }
+
+            is com.sysadmindoc.alarmclock.domain.session.CanonicalBridgeResolution.Inactive -> {
+                canonicalOwner = null
+                val repoAlarm = repository.getById(alarmId)?.sanitized() ?: run {
+                    _uiState.value = _uiState.value.copy(alarmLoaded = true)
+                    _finish.tryEmit(Unit)
+                    return
+                }
+                if (!hasValidActiveSession(firingSettings)) {
+                    _uiState.value = _uiState.value.copy(alarmLoaded = true)
+                    _finish.tryEmit(Unit)
+                    return
+                }
+                alarm = repoAlarm
+            }
         }
+        val canonicalSession = canonicalOwner?.session
         currentAlarm = alarm
         val challengeType = try {
             ChallengeType.valueOf(alarm.challengeType)
@@ -368,14 +916,6 @@ class AlarmFiringViewModel @Inject constructor(
         } else {
             emptyList()
         }
-        // v1.2.0: Adaptive difficulty — escalate if user snoozes a lot
-        // Read recent events to decide if we should bump difficulty
-        val firingSettings = preferencesManager.getCurrentSettings()
-        if (!hasValidActiveSession(firingSettings)) {
-            _uiState.value = _uiState.value.copy(alarmLoaded = true)
-            _finish.tryEmit(Unit)
-            return
-        }
         customPhrases = firingSettings.customTypingPhrases
         val adaptiveDifficultyEnabled = firingSettings.adaptiveDifficultyEnabled
         val adaptedChain = if (adaptiveDifficultyEnabled && chainTypes.isNotEmpty()) {
@@ -392,14 +932,22 @@ class AlarmFiringViewModel @Inject constructor(
                 } else chainTypes
             } catch (_: Exception) { chainTypes }
         } else chainTypes
-        challengeChainTypes = adaptedChain
+        unsolvedAdaptedChain = adaptedChain
+        val isWakeCheckActiveInitial = canonicalSession?.sessionState ==
+            com.sysadmindoc.alarmclock.domain.session.AlarmSessionState.WAKE_CHECK_ACTIVE.name
+        val effectiveChain = if (canonicalSession?.challengeUnlocked == true || isWakeCheckActiveInitial) {
+            emptyList()
+        } else {
+            adaptedChain
+        }
+        challengeChainTypes = effectiveChain
 
-        val firstChallenge = if (adaptedChain.isNotEmpty()) {
-            buildChallengeForType(adaptedChain[0], alarm)
+        val firstChallenge = if (effectiveChain.isNotEmpty()) {
+            buildChallengeForType(effectiveChain[0], alarm)
         } else {
             null
         }
-        val firstChallengeNotice = adaptedChain.firstOrNull()
+        val firstChallengeNotice = effectiveChain.firstOrNull()
             ?.takeIf { challengeReferenceMissing(it, alarm) }
             ?.let { appContext.getString(R.string.firing_challenge_reference_missing) }
             .orEmpty()
@@ -429,23 +977,51 @@ class AlarmFiringViewModel @Inject constructor(
             )
         }
 
-        val snoozesUsed = AlarmRuntimeState.snoozeCount(appContext, alarm.id)
-        val canSnoozeByPolicy = SnoozeCapPolicy.canSnooze(alarm, snoozesUsed)
-        val isSnoozedState = _uiState.value.activeState == "SNOOZED"
+        val snoozesUsed = canonicalSession?.snoozeCount ?: AlarmRuntimeState.snoozeCount(appContext, alarm.id)
+        val isQuick = canonicalSession?.originKind.equals("QUICK", ignoreCase = true) || alarm.isQuickAlarm
+        val canSnoozeByPolicy = if (canonicalSession != null) {
+            !isQuick &&
+                alarm.maxSnoozeCount >= 0 &&
+                !(SnoozeCapPolicy.isCapped(alarm) && snoozesUsed >= alarm.maxSnoozeCount)
+        } else {
+            SnoozeCapPolicy.canSnooze(alarm, snoozesUsed)
+        }
+        val effectiveActiveState = canonicalSession?.sessionState ?: _uiState.value.activeState
+        val isWakeCheckActiveState = effectiveActiveState ==
+            com.sysadmindoc.alarmclock.domain.session.AlarmSessionState.WAKE_CHECK_ACTIVE.name
+        val effectiveRefireAt = when {
+            canonicalSession == null -> _uiState.value.refireAt
+            isWakeCheckActiveState -> canonicalSession.wakeCheckDeadlineEpochMs
+            else -> canonicalSession.refireEpochMs
+        }
+        val isSnoozedState = effectiveActiveState == "SNOOZED"
 
         _uiState.value = FiringUiState(
             alarm = alarm,
             alarmLoaded = true,
             snoozesUsed = snoozesUsed,
-            snoozesRemaining = SnoozeCapPolicy.snoozesRemaining(alarm, snoozesUsed),
-            snoozeAllowed = canSnoozeByPolicy && !isSnoozedState,
-            activeState = _uiState.value.activeState,
-            refireAt = _uiState.value.refireAt,
+            snoozesRemaining = if (isQuick) 0 else SnoozeCapPolicy.snoozesRemaining(alarm, snoozesUsed),
+            snoozeAllowed = canSnoozeByPolicy && !isSnoozedState && !isWakeCheckActiveState,
+            activeState = effectiveActiveState,
+            refireAt = effectiveRefireAt,
+            originalSessionStartEpochMs = canonicalSession?.canonicalBaseTriggerMs ?: 0L,
+            wakeCheckDeadlineEpochMs = canonicalSession?.wakeCheckDeadlineEpochMs ?: 0L,
+            sessionId = canonicalSession?.sessionId ?: _uiState.value.sessionId,
+            sessionVersion = canonicalSession?.sessionVersion ?: _uiState.value.sessionVersion,
+            sessionGeneration = canonicalSession?.generation ?: _uiState.value.sessionGeneration,
+            sessionRevision = canonicalSession?.revision ?: _uiState.value.sessionRevision,
+            occurrenceKey = canonicalSession?.occurrenceKey ?: _uiState.value.occurrenceKey,
+            ownerLeaseEpoch = _uiState.value.ownerLeaseEpoch,
+            leaseWatermark = _uiState.value.leaseWatermark,
+            leaseToken = _uiState.value.leaseToken,
+            backgroundWaitingCount = canonicalOwner?.backgroundWaitingCount ?: 0,
+            actionInFlight = false,
+            isQuickAlarm = isQuick,
             challengeNotice = firstChallengeNotice,
             challenge = firstChallenge,
-            challengeSolved = adaptedChain.isEmpty(),
+            challengeSolved = effectiveChain.isEmpty(),
             challengeStartedAtMillis = if (firstChallenge != null) System.currentTimeMillis() else 0L,
-            totalChallenges = maxOf(adaptedChain.size, 1),
+            totalChallenges = maxOf(effectiveChain.size, 1),
             currentChallengeIndex = 0,
             motivationalQuote = quote,
             mazeCurrentPos = (firstChallenge as? Challenge.MazeChallenge)?.startPos ?: 0,
