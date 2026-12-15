@@ -42,7 +42,8 @@ object MissedAlarmReplayPolicy {
         lastMissedAtMs: Long,
         lastMissedId: Long,
         alarmCurrentlyFiringId: Long,
-        nowMs: Long
+        nowMs: Long,
+        hasActiveCanonicalSession: Boolean = false
     ): Decision {
         if (!repeatMissedEnabled) return Decision.DROP_DISABLED
         if (lastMissedId <= 0L) return Decision.DROP_NO_RECORD
@@ -52,9 +53,9 @@ object MissedAlarmReplayPolicy {
         // Half-open so the exact-boundary case doesn't straddle two alarms.
         if (age < 0 || age >= REPLAY_WINDOW_MS) return Decision.DROP_EXPIRED
 
-        // Don't stack a replay on top of a live alarm — the foreground
-        // service would fight itself for audio focus.
-        if (alarmCurrentlyFiringId != -1L) return Decision.DROP_ALARM_LIVE
+        // Don't stack a replay on top of a live alarm or active persisted canonical session —
+        // the foreground service would fight itself for audio focus / ownership.
+        if (alarmCurrentlyFiringId != -1L || hasActiveCanonicalSession) return Decision.DROP_ALARM_LIVE
 
         return Decision.REPLAY
     }

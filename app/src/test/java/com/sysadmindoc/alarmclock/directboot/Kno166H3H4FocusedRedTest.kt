@@ -2,7 +2,10 @@ package com.sysadmindoc.alarmclock.directboot
 
 import android.Manifest
 import android.app.Application
+import android.content.ComponentName
 import android.content.Context
+import android.content.ContextWrapper
+import android.content.Intent
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.work.Configuration
@@ -13,13 +16,20 @@ import com.sysadmindoc.alarmclock.data.local.entity.AlarmAdmissionTombstoneEntit
 import com.sysadmindoc.alarmclock.data.local.entity.AlarmEvent
 import com.sysadmindoc.alarmclock.data.local.entity.AlarmIncidentEvent
 import com.sysadmindoc.alarmclock.data.local.entity.AlarmSessionEntity
+import com.sysadmindoc.alarmclock.data.local.entity.DirectBootOccurrenceReceipt
 import com.sysadmindoc.alarmclock.data.local.entity.ScheduleAuthorityMeta
 import com.sysadmindoc.alarmclock.data.model.Alarm
+import com.sysadmindoc.alarmclock.data.model.AlarmKind
 import com.sysadmindoc.alarmclock.data.repository.AlarmIncidentRepository
+import com.sysadmindoc.alarmclock.data.repository.AlarmRepository
 import com.sysadmindoc.alarmclock.directboot.outputauthority.SharedOutputAuthorityGate
+import com.sysadmindoc.alarmclock.domain.AlarmScheduler
+import com.sysadmindoc.alarmclock.domain.session.SessionRuntimeBridgeAuthority
+import com.sysadmindoc.alarmclock.receiver.AlarmReceiver
 import com.sysadmindoc.alarmclock.receiver.outputAuthorityGateSeam
 import com.sysadmindoc.alarmclock.receiver.roomReceiptCheckerSeam
 import com.sysadmindoc.alarmclock.receiver.testAlarmRepository
+import com.sysadmindoc.alarmclock.receiver.testCanonicalBridgeAuthorityOverride
 import com.sysadmindoc.alarmclock.receiver.testIncidentRepository
 import com.sysadmindoc.alarmclock.receiver.testIssuedOccurrenceDao
 import com.sysadmindoc.alarmclock.receiver.testOnIncidentRecordedCompletion
@@ -33,6 +43,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -53,6 +64,8 @@ class Kno166H3H4FocusedRedTest {
     private lateinit var deContext: Context
     private lateinit var database: AlarmDatabase
     private lateinit var gate: SharedOutputAuthorityGate
+    private lateinit var activeAuthority: SessionRuntimeBridgeAuthority
+    private lateinit var alarmRepo: AlarmRepository
     private val baseTime = 1_765_000_000_000L
     private val bootCount = 12L
 
@@ -84,7 +97,11 @@ class Kno166H3H4FocusedRedTest {
         gate = SharedOutputAuthorityGate(bootCount = bootCount, processSessionToken = "proc-h3h4")
         gate.isEnabled = false
         outputAuthorityGateSeam = gate
+        activeAuthority = SessionRuntimeBridgeAuthority.createTestActiveAuthority()
+        testCanonicalBridgeAuthorityOverride = activeAuthority
         testIncidentRepository = mockk<AlarmIncidentRepository>(relaxed = true)
+        alarmRepo = AlarmRepository(database, database.alarmDao(), database.alarmGroupDao())
+        testAlarmRepository = alarmRepo
     }
 
     @After
@@ -99,6 +116,7 @@ class Kno166H3H4FocusedRedTest {
         AlarmServiceCallbackPolicy.defaultTracker.resetState()
         AlarmFullScreenFallback.clearForTesting()
 
+        testCanonicalBridgeAuthorityOverride = null
         testIncidentRepository = null
         testAlarmRepository = null
         testIssuedOccurrenceDao = null
@@ -117,6 +135,19 @@ class Kno166H3H4FocusedRedTest {
         DirectBootServiceTestFixture.clearAllDirectBootPrefs(deContext)
         deContext.getSharedPreferences(DirectBootLegacyClaimStore.PREFS_NAME, Context.MODE_PRIVATE)
             .edit().clear().commit()
+    }
+
+    private fun captureServiceStartContext(): Pair<Context, MutableList<Intent>> {
+        val startedIntents = mutableListOf<Intent>()
+        val wrapper = object : ContextWrapper(ceContext) {
+            override fun getApplicationContext(): Context = ceContext.applicationContext
+            override fun createDeviceProtectedStorageContext(): Context = deContext
+            override fun startForegroundService(service: Intent?): ComponentName? {
+                if (service != null) startedIntents += service
+                return ComponentName(ceContext, AlarmService::class.java)
+            }
+        }
+        return wrapper to startedIntents
     }
 
     // =========================================================================
@@ -153,7 +184,8 @@ class Kno166H3H4FocusedRedTest {
             absoluteDeadlineEpochMs = t1 + 18_000_000L,
             configurationSnapshotJson = "{}",
             terminalReason = "DISMISSED",
-            completedAtEpochMs = t3 + 5_000L
+            completedAtEpochMs = t3 + 5_000L,
+            fgTimerState = "TERMINAL"
         )
         database.alarmSessionDao().allocateSequenceAndInsertSession(
             session = session,
@@ -238,6 +270,91 @@ class Kno166H3H4FocusedRedTest {
             ?.records?.any { it.alarmId == alarmId && it.triggerTime == t3 } == true
         assertFalse("Proven multi-snooze final occurrence T3 must be released from CE", ceStillHasT3)
         assertTrue("Must NOT forge Room 38 receipt", database.directBootOccurrenceReceiptDao().findByAlarmId(alarmId).isEmpty())
+    }
+
+    // =========================================================================
+    // Target 2 (H3-02): Quick ID / Record ID Collision Across Restore
+    // =========================================================================
+    @Test
+    fun h3_02_quickRestoreCollision_staleEpochReceiptAndRecordId_blocksFreshPostRestoreQuick() = runBlocking {
+        val quickId = 1L
+        val triggerTime = baseTime + 120_000L
+
+        // Pre-restore (restoreEpoch = 1L) Quick occurrence settled in Room receipt table
+        val staleRecordId = DirectBootDeliveryRecord.computeRecordId(
+            kind = DirectBootDeliveryRecord.KIND_QUICK,
+            alarmId = quickId,
+            triggerTime = triggerTime,
+            generation = 0,
+            instanceToken = ""
+        )
+        database.directBootOccurrenceReceiptDao().insert(
+            DirectBootOccurrenceReceipt(
+                occurrenceKey = "quick_${quickId}_trig_$triggerTime",
+                sourceRecordId = staleRecordId,
+                recordType = "QUICK_DELIVERED",
+                alarmId = quickId,
+                triggerTime = triggerTime,
+                generation = 0,
+                instanceToken = "",
+                restoreEpoch = 1L,
+                sourcePayloadHash = DirectBootOccurrenceReceipt.calculateCanonicalPayloadHash(
+                    sourceRecordId = staleRecordId,
+                    recordType = "QUICK_DELIVERED",
+                    alarmId = quickId,
+                    triggerTime = triggerTime,
+                    generation = 0,
+                    instanceToken = "",
+                    restoreEpoch = 1L
+                ),
+                consumerOutcome = "CONSUMED_DELIVERED",
+                completionSequence = 1L,
+                completedAt = baseTime + 1_000L
+            )
+        )
+
+        // Post-restore DB (ScheduleAuthorityMeta.restoreEpoch = 2L from setUp) schedules a fresh Quick alarm reusing id = 1L
+        database.alarmDao().insert(
+            Alarm(
+                id = quickId,
+                hour = 7,
+                minute = 15,
+                label = "Post-Restore Quick",
+                isEnabled = true,
+                kind = AlarmKind.QUICK.name,
+                nextTriggerTime = triggerTime,
+                ringtoneUri = "silent",
+                vibrationEnabled = false,
+                volume = 80
+            )
+        )
+
+        val (ctx, startedIntents) = captureServiceStartContext()
+        AlarmReceiver().onReceive(ctx, Intent("com.sysadmindoc.alarmclock.ALARM_FIRED").apply {
+            putExtra(AlarmScheduler.EXTRA_ALARM_ID, quickId)
+            putExtra(AlarmScheduler.EXTRA_SCHEDULED_AT, triggerTime)
+            putExtra(AlarmScheduler.EXTRA_QUICK_ALARM, true)
+        })
+
+        assertEquals(
+            "Fresh post-restore Quick alarm (restoreEpoch=2) MUST NOT be dropped by stale restoreEpoch=1 receipt",
+            1,
+            startedIntents.size
+        )
+
+        // RecordId identity itself also lacks restoreEpoch separation across restores
+        val epoch2Record = DirectBootDeliveryRecord.createQuick(
+            alarmId = quickId,
+            triggerTime = triggerTime,
+            deliveredAt = triggerTime + 10L,
+            provenance = "POST_RESTORE",
+            restoreEpoch = 2L
+        )
+        assertNotEquals(
+            "Quick recordId across restore epochs 1 vs 2 must not collide on identical key",
+            staleRecordId,
+            epoch2Record.recordId
+        )
     }
 
     // =========================================================================
@@ -428,7 +545,8 @@ class Kno166H3H4FocusedRedTest {
             absoluteDeadlineEpochMs = t1 + 18_000_000L,
             configurationSnapshotJson = "{}",
             terminalReason = null,
-            completedAtEpochMs = null
+            completedAtEpochMs = null,
+            fgTimerState = "PAUSED_SNOOZED"
         )
         database.alarmSessionDao().allocateSequenceAndInsertSession(
             session = activeSnoozedSession,

@@ -257,6 +257,7 @@ class GroupBulkToggleTest {
         val alarm2 = alarmRepo.save(Alarm(hour = 8, minute = 0, isEnabled = false, group = "Work", label = "Standup Work"))
 
         val cancelBarrier = CompletableDeferred<Unit>()
+        val syncDndAfterCancelBarrier = CompletableDeferred<Unit>()
         val trackingScheduler = mockk<AlarmScheduler>()
 
         coEvery { trackingScheduler.schedule(any()) } returns ScheduleOutcome.Armed(1L, System.currentTimeMillis() + 600_000L)
@@ -267,7 +268,12 @@ class GroupBulkToggleTest {
             }
             true
         }
-        coEvery { trackingScheduler.syncBedtimeDndRule() } returns Unit
+        coEvery { trackingScheduler.syncBedtimeDndRule() } coAnswers {
+            if (cancelBarrier.isCompleted && !syncDndAfterCancelBarrier.isCompleted) {
+                syncDndAfterCancelBarrier.complete(Unit)
+            }
+            Unit
+        }
 
         val viewModel = AlarmListViewModel(
             context = context,
@@ -286,8 +292,9 @@ class GroupBulkToggleTest {
         val savedAlarm1 = alarmRepo.getById(alarm1)!!
         viewModel.toggleAlarm(savedAlarm1)
 
-        // Wait deterministically for toggleAlarm coroutine to complete cancellation
+        // Wait deterministically for toggleAlarm coroutine to finish both OS cancellation and DB update
         cancelBarrier.await()
+        syncDndAfterCancelBarrier.await()
 
         val finalAlarm1 = alarmRepo.getById(alarm1)!!
         val finalAlarm2 = alarmRepo.getById(alarm2)!!
