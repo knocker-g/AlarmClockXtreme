@@ -99,11 +99,19 @@ class WakeConfirmActivity : ComponentActivity() {
             if (alarmId <= 0L || scheduledAt <= 0L) {
                 return WakeConfirmOccurrenceStore.ConfirmOccurrenceResult.Rejected("Invalid occurrence key")
             }
-            return WakeConfirmOccurrenceStore.confirmOccurrenceDetailed(
+            val res = WakeConfirmOccurrenceStore.confirmOccurrenceDetailed(
                 context = context,
                 alarmId = alarmId,
                 scheduledAt = scheduledAt
             )
+            if (res !is WakeConfirmOccurrenceStore.ConfirmOccurrenceResult.Rejected) {
+                com.sysadmindoc.alarmclock.domain.AlarmScheduler.cancelLegacyWakeCheckRefireExactAlarmsForOccurrence(
+                    context = context.applicationContext,
+                    alarmId = alarmId,
+                    scheduledAt = scheduledAt
+                )
+            }
+            return res
         }
 
         internal fun handleConfirmAwake(

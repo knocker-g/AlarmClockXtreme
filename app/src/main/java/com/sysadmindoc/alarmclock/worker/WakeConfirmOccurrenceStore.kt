@@ -65,7 +65,18 @@ object WakeConfirmOccurrenceStore {
         val legacyConfirmedKeyPreexistedAtDismiss: Boolean,
         val legacyCompatSeeded: Boolean = false,
         val scheduledDueAtMillis: Long = 0L,
-        val workRequestId: String = ""
+        val workRequestId: String = "",
+        val pendingRefireOsScheduleCount: Int = 0,
+        val pendingRefireScheduleAttempts: Int = 0,
+        val pendingRefireStepToken: String = "",
+        val deliveredRefireCount: Int = 0,
+        val expectedGeneration: Int = -1,
+        val restoreEpoch: Long = -1L,
+        val lastFailureReason: String = "",
+        val startExactScheduled: Boolean = false,
+        val promptActivatedAtMillis: Long = 0L,
+        val promptDeadlineMillis: Long = 0L,
+        val timeoutClaimedRefireCount: Int = -1
     ) {
         fun toJson(): JSONObject = JSONObject().apply {
             put("alarmId", alarmId)
@@ -85,6 +96,39 @@ object WakeConfirmOccurrenceStore {
             put("legacyCompatSeeded", legacyCompatSeeded)
             put("scheduledDueAtMillis", scheduledDueAtMillis)
             put("workRequestId", workRequestId)
+            if (pendingRefireOsScheduleCount > 0) {
+                put("pendingRefireOsScheduleCount", pendingRefireOsScheduleCount)
+            }
+            if (pendingRefireScheduleAttempts > 0) {
+                put("pendingRefireScheduleAttempts", pendingRefireScheduleAttempts)
+            }
+            if (pendingRefireStepToken.isNotBlank()) {
+                put("pendingRefireStepToken", pendingRefireStepToken)
+            }
+            if (deliveredRefireCount > 0) {
+                put("deliveredRefireCount", deliveredRefireCount)
+            }
+            if (expectedGeneration >= 0) {
+                put("expectedGeneration", expectedGeneration)
+            }
+            if (restoreEpoch >= 0L) {
+                put("restoreEpoch", restoreEpoch)
+            }
+            if (lastFailureReason.isNotBlank()) {
+                put("lastFailureReason", lastFailureReason)
+            }
+            if (startExactScheduled) {
+                put("startExactScheduled", true)
+            }
+            if (promptActivatedAtMillis > 0L) {
+                put("promptActivatedAtMillis", promptActivatedAtMillis)
+            }
+            if (promptDeadlineMillis > 0L) {
+                put("promptDeadlineMillis", promptDeadlineMillis)
+            }
+            if (timeoutClaimedRefireCount >= 0) {
+                put("timeoutClaimedRefireCount", timeoutClaimedRefireCount)
+            }
         }
 
         companion object {
@@ -105,7 +149,22 @@ object WakeConfirmOccurrenceStore {
                 legacyConfirmedKeyPreexistedAtDismiss = json.optBoolean("legacyConfirmedKeyPreexistedAtDismiss", false),
                 legacyCompatSeeded = json.optBoolean("legacyCompatSeeded", false),
                 scheduledDueAtMillis = json.optLong("scheduledDueAtMillis", 0L),
-                workRequestId = json.optString("workRequestId", "")
+                workRequestId = json.optString("workRequestId", ""),
+                pendingRefireOsScheduleCount = json.optInt("pendingRefireOsScheduleCount", 0),
+                pendingRefireScheduleAttempts = json.optInt("pendingRefireScheduleAttempts", 0),
+                pendingRefireStepToken = json.optString("pendingRefireStepToken", ""),
+                deliveredRefireCount = json.optInt("deliveredRefireCount", 0),
+                expectedGeneration = if (json.has("expectedGeneration")) json.getInt("expectedGeneration") else -1,
+                restoreEpoch = if (json.has("restoreEpoch")) json.getLong("restoreEpoch") else -1L,
+                lastFailureReason = json.optString("lastFailureReason", ""),
+                startExactScheduled = json.optBoolean("startExactScheduled", false),
+                promptActivatedAtMillis = json.optLong("promptActivatedAtMillis", 0L),
+                promptDeadlineMillis = json.optLong("promptDeadlineMillis", 0L),
+                timeoutClaimedRefireCount = if (json.has("timeoutClaimedRefireCount")) {
+                    json.getInt("timeoutClaimedRefireCount")
+                } else {
+                    -1
+                }
             )
         }
     }
@@ -156,6 +215,34 @@ object WakeConfirmOccurrenceStore {
         data class Rejected(val reason: String) : LegacyOccurrenceResolution()
     }
 
+    sealed class LegacyRefireDeliveryClaimResult {
+        data class Claimed(val record: Record) : LegacyRefireDeliveryClaimResult()
+        data class Rejected(
+            val reason: String,
+            val isDuplicate: Boolean = false,
+            val isStale: Boolean = false
+        ) : LegacyRefireDeliveryClaimResult()
+    }
+
+    sealed class LegacyPromptActivationClaimResult {
+        data class Claimed(val record: Record) : LegacyPromptActivationClaimResult()
+        data class Rejected(
+            val reason: String,
+            val isDuplicate: Boolean = false,
+            val isStale: Boolean = false
+        ) : LegacyPromptActivationClaimResult()
+    }
+
+    sealed class LegacyPromptTimeoutClaimResult {
+        data class Claimed(val record: Record) : LegacyPromptTimeoutClaimResult()
+        data class Early(val promptDeadlineMillis: Long) : LegacyPromptTimeoutClaimResult()
+        data class Rejected(
+            val reason: String,
+            val isDuplicate: Boolean = false,
+            val isStale: Boolean = false
+        ) : LegacyPromptTimeoutClaimResult()
+    }
+
     enum class RecoveryTrigger {
         REBOOT,
         UNLOCK,
@@ -169,8 +256,39 @@ object WakeConfirmOccurrenceStore {
         val enqueuedCount: Int = 0,
         val reusedCount: Int = 0,
         val skippedCount: Int = 0,
+        val failedCount: Int = 0,
+        val refireRecoveredCount: Int = 0,
+        val refireRetryNeededCount: Int = 0,
+        val refireFailedCount: Int = 0
+    )
+
+    internal data class LegacyRefireRecoveryOutcome(
+        val recoveredCount: Int = 0,
+        val retryNeededCount: Int = 0,
         val failedCount: Int = 0
     )
+
+    internal sealed class RestoreEpochReadResult {
+        data class Present(val epoch: Long) : RestoreEpochReadResult()
+        object Absent : RestoreEpochReadResult()
+        data class ReadError(val error: Throwable) : RestoreEpochReadResult()
+    }
+
+    internal suspend fun readRestoreEpoch(
+        database: com.sysadmindoc.alarmclock.data.local.AlarmDatabase?
+    ): RestoreEpochReadResult {
+        if (database == null) {
+            return RestoreEpochReadResult.ReadError(IllegalStateException("AlarmDatabase unavailable"))
+        }
+        return try {
+            val meta = database.scheduleAuthorityDao().getMetaById(1)
+            if (meta == null) RestoreEpochReadResult.Absent else RestoreEpochReadResult.Present(meta.restoreEpoch)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            RestoreEpochReadResult.ReadError(t)
+        }
+    }
 
     @VisibleForTesting
     internal var deCommitSeam: (SharedPreferences, String) -> Boolean = { prefs, payload ->
@@ -317,7 +435,9 @@ object WakeConfirmOccurrenceStore {
             nowMillis + delayMinutes * 60_000L
         } else {
             0L
-        }
+        },
+        expectedGeneration: Int = -1,
+        restoreEpoch: Long = -1L
     ): CommitResult {
         if (alarmId <= 0L || scheduledAt <= 0L) {
             return CommitResult.Failed("Invalid occurrence key ($alarmId, $scheduledAt)")
@@ -352,19 +472,25 @@ object WakeConfirmOccurrenceStore {
                 if (existing.confirmed || existing.cancelled) {
                     return CommitResult.Failed("Occurrence already finalized (confirmed=${existing.confirmed}, cancelled=${existing.cancelled})")
                 }
+                val preservedGeneration = if (existing.expectedGeneration >= 0) existing.expectedGeneration else expectedGeneration
+                val preservedEpoch = if (existing.restoreEpoch >= 0L) existing.restoreEpoch else restoreEpoch
                 if (refireCount == 0 && existing.highestClaimedRefire == 0 && !existing.enqueueConfirmed && existing.stepToken.isNotBlank()) {
                     // Retry-safe idempotent reuse of pending primary step
                     existing.copy(
                         wakeConfirmEnabled = wakeConfirmEnabled,
                         oneShotDisabledAllowed = !isRecurringSchedule,
-                        scheduledDueAtMillis = if (existing.scheduledDueAtMillis > 0L) existing.scheduledDueAtMillis else scheduledDueAtMillis
+                        scheduledDueAtMillis = if (existing.scheduledDueAtMillis > 0L) existing.scheduledDueAtMillis else scheduledDueAtMillis,
+                        expectedGeneration = preservedGeneration,
+                        restoreEpoch = preservedEpoch
                     )
                 } else if (refireCount > 0 && existing.highestClaimedRefire == refireCount && !existing.enqueueConfirmed && existing.stepToken.isNotBlank()) {
                     // Retry-safe idempotent reuse of pending refire step
                     existing.copy(
                         wakeConfirmEnabled = wakeConfirmEnabled,
                         oneShotDisabledAllowed = !isRecurringSchedule,
-                        scheduledDueAtMillis = if (existing.scheduledDueAtMillis > 0L) existing.scheduledDueAtMillis else scheduledDueAtMillis
+                        scheduledDueAtMillis = if (existing.scheduledDueAtMillis > 0L) existing.scheduledDueAtMillis else scheduledDueAtMillis,
+                        expectedGeneration = preservedGeneration,
+                        restoreEpoch = preservedEpoch
                     )
                 } else if (
                     refireCount > 0 &&
@@ -385,7 +511,16 @@ object WakeConfirmOccurrenceStore {
                         } else {
                             scheduledDueAtMillis
                         },
-                        workRequestId = ""
+                        workRequestId = "",
+                        pendingRefireOsScheduleCount = 0,
+                        pendingRefireScheduleAttempts = 0,
+                        pendingRefireStepToken = "",
+                        expectedGeneration = preservedGeneration,
+                        restoreEpoch = preservedEpoch,
+                        startExactScheduled = false,
+                        promptActivatedAtMillis = 0L,
+                        promptDeadlineMillis = 0L,
+                        timeoutClaimedRefireCount = -1
                     )
                 } else {
                     return CommitResult.Failed("Stale or regressed dismiss refireCount=$refireCount vs highest=${existing.highestClaimedRefire}")
@@ -409,7 +544,9 @@ object WakeConfirmOccurrenceStore {
                     legacyConfirmedKeyPreexistedAtDismiss = legacyKeyPreexisted,
                     legacyCompatSeeded = false,
                     scheduledDueAtMillis = scheduledDueAtMillis,
-                    workRequestId = ""
+                    workRequestId = "",
+                    expectedGeneration = expectedGeneration,
+                    restoreEpoch = restoreEpoch
                 )
             }
 
@@ -467,6 +604,285 @@ object WakeConfirmOccurrenceStore {
             val nextList = current.toMutableList().apply { set(idx, updated) }
             commitAndVerify(context, nextList)?.let { return it }
             return CommitResult.Committed(updated)
+        }
+    }
+
+    fun markStartExactAlarmConfirmed(
+        context: Context,
+        alarmId: Long,
+        scheduledAt: Long,
+        stepToken: String
+    ): CommitResult {
+        synchronized(DirectBootStorageLock.lock) {
+            val current = when (val st = inspectDeStorageState(context)) {
+                is StorageState.Valid -> st.records
+                is StorageState.Corrupt -> return CommitResult.Failed("DE corrupt: ${st.reason}", isReadbackMismatch = true)
+                is StorageState.UnsupportedSchema -> return CommitResult.Failed("Unsupported DE schema: ${st.foundVersion}", isReadbackMismatch = true)
+                else -> return CommitResult.Failed("No DE lineage record to confirm start exact alarm")
+            }
+            val idx = current.indexOfFirst { it.alarmId == alarmId && it.scheduledAt == scheduledAt }
+            if (idx < 0) return CommitResult.Failed("Missing lineage for ($alarmId, $scheduledAt)")
+            val rec = current[idx]
+            if (rec.confirmed || rec.cancelled) return CommitResult.Failed("Occurrence already finalized")
+            if (rec.stepToken != stepToken) return CommitResult.Failed("stepToken mismatch on start exact confirmation")
+            val updated = rec.copy(
+                enqueueConfirmed = true,
+                startExactScheduled = true,
+                lastFailureReason = ""
+            )
+            val nextList = current.toMutableList().apply { set(idx, updated) }
+            commitAndVerify(context, nextList)?.let { return it }
+            return CommitResult.Committed(updated)
+        }
+    }
+
+    fun markStartExactAlarmFailed(
+        context: Context,
+        alarmId: Long,
+        scheduledAt: Long,
+        stepToken: String,
+        reasonCode: String
+    ): CommitResult {
+        synchronized(DirectBootStorageLock.lock) {
+            val current = when (val st = inspectDeStorageState(context)) {
+                is StorageState.Valid -> st.records
+                is StorageState.Corrupt -> return CommitResult.Failed("DE corrupt: ${st.reason}", isReadbackMismatch = true)
+                is StorageState.UnsupportedSchema -> return CommitResult.Failed("Unsupported DE schema: ${st.foundVersion}", isReadbackMismatch = true)
+                else -> return CommitResult.Failed("No DE lineage record for start failure")
+            }
+            val idx = current.indexOfFirst { it.alarmId == alarmId && it.scheduledAt == scheduledAt }
+            if (idx < 0) return CommitResult.Failed("Missing lineage for ($alarmId, $scheduledAt)")
+            val rec = current[idx]
+            if (rec.confirmed || rec.cancelled) return CommitResult.Failed("Occurrence already finalized")
+            if (rec.stepToken.isNotBlank() && rec.stepToken != stepToken) {
+                return CommitResult.Failed("stepToken mismatch on start failure")
+            }
+            val updated = rec.copy(
+                enqueueConfirmed = false,
+                startExactScheduled = false,
+                lastFailureReason = reasonCode
+            )
+            val nextList = current.toMutableList().apply { set(idx, updated) }
+            commitAndVerify(context, nextList)?.let { return it }
+            return CommitResult.Committed(updated)
+        }
+    }
+
+    fun tryClaimLegacyPromptActivation(
+        context: Context,
+        alarmId: Long,
+        scheduledAt: Long,
+        refireCount: Int,
+        workerOrBroadcastStepToken: String,
+        incomingFireId: String = "",
+        incomingExpectedGeneration: Int = -1,
+        incomingRestoreEpoch: Long = -1L,
+        deadlineMillis: Long,
+        nowMillis: Long = System.currentTimeMillis()
+    ): LegacyPromptActivationClaimResult {
+        if (alarmId <= 0L || scheduledAt <= 0L || refireCount !in 0..WakeConfirmWorker.MAX_REFIRES) {
+            return LegacyPromptActivationClaimResult.Rejected("Invalid prompt activation identity", isStale = true)
+        }
+        synchronized(DirectBootStorageLock.lock) {
+            val current = when (val st = inspectDeStorageState(context)) {
+                is StorageState.Valid -> st.records
+                is StorageState.Corrupt ->
+                    return LegacyPromptActivationClaimResult.Rejected("DE lineage corrupt: ${st.reason}")
+                is StorageState.UnsupportedSchema ->
+                    return LegacyPromptActivationClaimResult.Rejected("Unsupported DE schema: ${st.foundVersion}")
+                else ->
+                    return LegacyPromptActivationClaimResult.Rejected("No DE lineage record", isStale = true)
+            }
+            if (current.any { it.alarmId == alarmId && it.scheduledAt > scheduledAt }) {
+                return LegacyPromptActivationClaimResult.Rejected("Superseded by newer occurrence", isStale = true)
+            }
+            val idx = current.indexOfFirst { it.alarmId == alarmId && it.scheduledAt == scheduledAt }
+            if (idx < 0) {
+                return LegacyPromptActivationClaimResult.Rejected("Missing occurrence lineage", isStale = true)
+            }
+            val rec = current[idx]
+            if (!rec.parentDismissed || !rec.wakeConfirmEnabled || rec.confirmed || rec.cancelled) {
+                return LegacyPromptActivationClaimResult.Rejected(
+                    "Occurrence ineligible (dismissed=${rec.parentDismissed}, confirmed=${rec.confirmed}, cancelled=${rec.cancelled})",
+                    isStale = true
+                )
+            }
+            if (rec.fireId.isNotBlank() && incomingFireId.isNotBlank() && rec.fireId != incomingFireId) {
+                return LegacyPromptActivationClaimResult.Rejected(
+                    "Stale or mismatched fireId: incoming=$incomingFireId, stored=${rec.fireId}",
+                    isStale = true
+                )
+            }
+            if (rec.expectedGeneration > 0 && incomingExpectedGeneration >= 0 && incomingExpectedGeneration != rec.expectedGeneration) {
+                return LegacyPromptActivationClaimResult.Rejected(
+                    "Stale generation: incoming=$incomingExpectedGeneration, stored=${rec.expectedGeneration}",
+                    isStale = true
+                )
+            }
+            if (rec.expectedGeneration == 0 && incomingExpectedGeneration > 0) {
+                return LegacyPromptActivationClaimResult.Rejected(
+                    "Stale non-zero generation against gen-0/quick record: incoming=$incomingExpectedGeneration",
+                    isStale = true
+                )
+            }
+            if (rec.restoreEpoch > 0L && incomingRestoreEpoch >= 0L && incomingRestoreEpoch != rec.restoreEpoch) {
+                return LegacyPromptActivationClaimResult.Rejected(
+                    "Stale restoreEpoch: incoming=$incomingRestoreEpoch, stored=${rec.restoreEpoch}",
+                    isStale = true
+                )
+            }
+            if (rec.restoreEpoch == 0L && incomingRestoreEpoch > 0L) {
+                return LegacyPromptActivationClaimResult.Rejected(
+                    "Stale non-zero restoreEpoch against recorded 0L: incoming=$incomingRestoreEpoch",
+                    isStale = true
+                )
+            }
+            if (refireCount != rec.highestClaimedRefire || rec.nextAuthorizedRefire != refireCount + 1) {
+                return LegacyPromptActivationClaimResult.Rejected(
+                    "Refire step mismatch: incoming=$refireCount, highest=${rec.highestClaimedRefire}, next=${rec.nextAuthorizedRefire}",
+                    isStale = true
+                )
+            }
+            if (rec.stepToken.isNotBlank()) {
+                if (workerOrBroadcastStepToken != rec.stepToken) {
+                    return LegacyPromptActivationClaimResult.Rejected("stepToken mismatch on prompt activation", isStale = true)
+                }
+            } else {
+                val isLegacyCompat = rec.legacyCompatSeeded && workerOrBroadcastStepToken.isBlank()
+                val isFinalCapCheck = refireCount == WakeConfirmWorker.MAX_REFIRES && workerOrBroadcastStepToken.isBlank()
+                if (!isLegacyCompat && !isFinalCapCheck) {
+                    return LegacyPromptActivationClaimResult.Rejected("Missing or consumed stepToken", isStale = true)
+                }
+            }
+            if (rec.promptActivatedAtMillis > 0L || rec.timeoutClaimedRefireCount >= refireCount + 1) {
+                return LegacyPromptActivationClaimResult.Rejected(
+                    "Prompt already activated for refire=$refireCount",
+                    isDuplicate = true
+                )
+            }
+            val claimed = rec.copy(
+                enqueueConfirmed = true,
+                startExactScheduled = false,
+                promptActivatedAtMillis = nowMillis.coerceAtLeast(1L),
+                promptDeadlineMillis = deadlineMillis.coerceAtLeast(1L),
+                lastFailureReason = ""
+            )
+            val nextList = current.toMutableList().apply { set(idx, claimed) }
+            commitAndVerify(context, nextList)?.let { fail ->
+                return LegacyPromptActivationClaimResult.Rejected("DE claim commit failed: ${fail.reason}")
+            }
+            return LegacyPromptActivationClaimResult.Claimed(claimed)
+        }
+    }
+
+    fun tryClaimLegacyPromptTimeout(
+        context: Context,
+        alarmId: Long,
+        scheduledAt: Long,
+        refireCount: Int,
+        broadcastStepToken: String,
+        incomingFireId: String = "",
+        incomingExpectedGeneration: Int = -1,
+        incomingRestoreEpoch: Long = -1L,
+        nowMillis: Long = System.currentTimeMillis()
+    ): LegacyPromptTimeoutClaimResult {
+        if (alarmId <= 0L || scheduledAt <= 0L || refireCount !in 0..WakeConfirmWorker.MAX_REFIRES) {
+            return LegacyPromptTimeoutClaimResult.Rejected("Invalid timeout identity", isStale = true)
+        }
+        synchronized(DirectBootStorageLock.lock) {
+            val current = when (val st = inspectDeStorageState(context)) {
+                is StorageState.Valid -> st.records
+                is StorageState.Corrupt ->
+                    return LegacyPromptTimeoutClaimResult.Rejected("DE lineage corrupt: ${st.reason}")
+                is StorageState.UnsupportedSchema ->
+                    return LegacyPromptTimeoutClaimResult.Rejected("Unsupported DE schema: ${st.foundVersion}")
+                else ->
+                    return LegacyPromptTimeoutClaimResult.Rejected("No DE lineage record", isStale = true)
+            }
+            if (current.any { it.alarmId == alarmId && it.scheduledAt > scheduledAt }) {
+                return LegacyPromptTimeoutClaimResult.Rejected("Superseded by newer occurrence", isStale = true)
+            }
+            val idx = current.indexOfFirst { it.alarmId == alarmId && it.scheduledAt == scheduledAt }
+            if (idx < 0) {
+                return LegacyPromptTimeoutClaimResult.Rejected("Missing occurrence lineage", isStale = true)
+            }
+            val rec = current[idx]
+            if (!rec.parentDismissed || !rec.wakeConfirmEnabled || rec.confirmed || rec.cancelled) {
+                return LegacyPromptTimeoutClaimResult.Rejected(
+                    "Occurrence ineligible (dismissed=${rec.parentDismissed}, confirmed=${rec.confirmed}, cancelled=${rec.cancelled})",
+                    isStale = true
+                )
+            }
+            if (rec.fireId.isNotBlank() && incomingFireId.isNotBlank() && rec.fireId != incomingFireId) {
+                return LegacyPromptTimeoutClaimResult.Rejected(
+                    "Stale or mismatched fireId: incoming=$incomingFireId, stored=${rec.fireId}",
+                    isStale = true
+                )
+            }
+            if (rec.expectedGeneration > 0 && incomingExpectedGeneration >= 0 && incomingExpectedGeneration != rec.expectedGeneration) {
+                return LegacyPromptTimeoutClaimResult.Rejected(
+                    "Stale generation: incoming=$incomingExpectedGeneration, stored=${rec.expectedGeneration}",
+                    isStale = true
+                )
+            }
+            if (rec.expectedGeneration == 0 && incomingExpectedGeneration > 0) {
+                return LegacyPromptTimeoutClaimResult.Rejected(
+                    "Stale non-zero generation against gen-0/quick record: incoming=$incomingExpectedGeneration",
+                    isStale = true
+                )
+            }
+            if (rec.restoreEpoch > 0L && incomingRestoreEpoch >= 0L && incomingRestoreEpoch != rec.restoreEpoch) {
+                return LegacyPromptTimeoutClaimResult.Rejected(
+                    "Stale restoreEpoch: incoming=$incomingRestoreEpoch, stored=${rec.restoreEpoch}",
+                    isStale = true
+                )
+            }
+            if (rec.restoreEpoch == 0L && incomingRestoreEpoch > 0L) {
+                return LegacyPromptTimeoutClaimResult.Rejected(
+                    "Stale non-zero restoreEpoch against recorded 0L: incoming=$incomingRestoreEpoch",
+                    isStale = true
+                )
+            }
+            if (refireCount != rec.highestClaimedRefire || rec.nextAuthorizedRefire != refireCount + 1) {
+                return LegacyPromptTimeoutClaimResult.Rejected(
+                    "Refire step mismatch: incoming=$refireCount, highest=${rec.highestClaimedRefire}, next=${rec.nextAuthorizedRefire}",
+                    isStale = true
+                )
+            }
+            if (rec.stepToken.isNotBlank()) {
+                if (broadcastStepToken != rec.stepToken) {
+                    return LegacyPromptTimeoutClaimResult.Rejected("stepToken mismatch on timeout", isStale = true)
+                }
+            } else {
+                val isLegacyCompat = rec.legacyCompatSeeded && broadcastStepToken.isBlank()
+                val isFinalCapCheck = refireCount == WakeConfirmWorker.MAX_REFIRES && broadcastStepToken.isBlank()
+                if (!isLegacyCompat && !isFinalCapCheck) {
+                    return LegacyPromptTimeoutClaimResult.Rejected("Missing or consumed stepToken", isStale = true)
+                }
+            }
+            if (rec.timeoutClaimedRefireCount >= refireCount + 1) {
+                return LegacyPromptTimeoutClaimResult.Rejected(
+                    "Timeout already claimed for refire=$refireCount",
+                    isDuplicate = true
+                )
+            }
+            if (rec.promptActivatedAtMillis <= 0L || rec.promptDeadlineMillis <= 0L) {
+                return LegacyPromptTimeoutClaimResult.Rejected(
+                    "Prompt was never activated for refire=$refireCount",
+                    isStale = true
+                )
+            }
+            if (nowMillis + 1_000L < rec.promptDeadlineMillis) {
+                return LegacyPromptTimeoutClaimResult.Early(rec.promptDeadlineMillis)
+            }
+            val claimed = rec.copy(
+                timeoutClaimedRefireCount = refireCount + 1
+            )
+            val nextList = current.toMutableList().apply { set(idx, claimed) }
+            commitAndVerify(context, nextList)?.let { fail ->
+                return LegacyPromptTimeoutClaimResult.Rejected("DE timeout claim commit failed: ${fail.reason}")
+            }
+            return LegacyPromptTimeoutClaimResult.Claimed(claimed)
         }
     }
 
@@ -683,7 +1099,14 @@ object WakeConfirmOccurrenceStore {
                             removeCeDueToConcurrentCancel = true
                             ConfirmOccurrenceResult.Rejected("Occurrence ($alarmId, $scheduledAt) cancelled concurrently")
                         } else {
-                            val updated = rec.copy(confirmed = true, stepToken = "")
+                            val updated = rec.copy(
+                                confirmed = true,
+                                stepToken = "",
+                                startExactScheduled = false,
+                                pendingRefireOsScheduleCount = 0,
+                                pendingRefireScheduleAttempts = 0,
+                                pendingRefireStepToken = ""
+                            )
                             val nextList = st.records.toMutableList().apply { set(idx, updated) }
                             val fail = commitAndVerify(context, nextList)
                             if (fail == null) {
@@ -768,7 +1191,17 @@ object WakeConfirmOccurrenceStore {
                                 ConfirmationStatus.Unconfirmed
                             } else {
                                 val nextList = st.records.toMutableList().apply {
-                                    set(idx, st.records[idx].copy(confirmed = true, stepToken = ""))
+                                    set(
+                                        idx,
+                                        st.records[idx].copy(
+                                            confirmed = true,
+                                            stepToken = "",
+                                            startExactScheduled = false,
+                                            pendingRefireOsScheduleCount = 0,
+                                            pendingRefireScheduleAttempts = 0,
+                                            pendingRefireStepToken = ""
+                                        )
+                                    )
                                 }
                                 val fail = commitAndVerify(context, nextList)
                                 if (fail != null) ConfirmationStatus.StorageUnverifiable(fail.reason) else null
@@ -863,7 +1296,16 @@ object WakeConfirmOccurrenceStore {
                         ConfirmationStatus.Unconfirmed
                     } else {
                         val nextList = st.records.toMutableList().apply {
-                            set(idx, st.records[idx].copy(confirmed = true, stepToken = ""))
+                            set(
+                                idx,
+                                st.records[idx].copy(
+                                    confirmed = true,
+                                    stepToken = "",
+                                    pendingRefireOsScheduleCount = 0,
+                                    pendingRefireScheduleAttempts = 0,
+                                    pendingRefireStepToken = ""
+                                )
+                            )
                         }
                         val fail = commitAndVerify(context, nextList)
                         if (fail != null) ConfirmationStatus.StorageUnverifiable(fail.reason) else null
@@ -887,7 +1329,9 @@ object WakeConfirmOccurrenceStore {
         alarmId: Long,
         scheduledAt: Long,
         currentRefireCount: Int,
-        workerStepToken: String
+        workerStepToken: String,
+        expectedGeneration: Int = -1,
+        restoreEpoch: Long = -1L
     ): RefireConsumeResult {
         val targetRefire = currentRefireCount + 1
         if (targetRefire !in 1..WakeConfirmWorker.MAX_REFIRES) {
@@ -925,14 +1369,45 @@ object WakeConfirmOccurrenceStore {
             } else if (!rec.legacyCompatSeeded || workerStepToken.isNotBlank()) {
                 return RefireConsumeResult.Rejected("No valid unconsumed stepToken")
             }
+            if (rec.expectedGeneration > 0 && expectedGeneration > 0 && rec.expectedGeneration != expectedGeneration) {
+                return RefireConsumeResult.Rejected(
+                    "Generation mismatch at refire consume: stored=${rec.expectedGeneration}, incoming=$expectedGeneration"
+                )
+            }
+            if (rec.restoreEpoch >= 0L && restoreEpoch >= 0L && rec.restoreEpoch != restoreEpoch) {
+                return RefireConsumeResult.Rejected(
+                    "RestoreEpoch mismatch at refire consume: stored=${rec.restoreEpoch}, incoming=$restoreEpoch"
+                )
+            }
+
+            val resolvedGeneration = when {
+                rec.expectedGeneration >= 0 -> rec.expectedGeneration
+                rec.legacyCompatSeeded -> -1
+                else -> expectedGeneration
+            }
+            val resolvedEpoch = when {
+                rec.restoreEpoch >= 0L -> rec.restoreEpoch
+                rec.legacyCompatSeeded -> -1L
+                else -> restoreEpoch
+            }
 
             val consumed = rec.copy(
                 highestClaimedRefire = targetRefire,
                 nextAuthorizedRefire = targetRefire + 1,
                 stepToken = "",
                 enqueueConfirmed = false,
+                startExactScheduled = false,
+                promptActivatedAtMillis = 0L,
+                promptDeadlineMillis = 0L,
+                timeoutClaimedRefireCount = -1,
                 scheduledDueAtMillis = 0L,
-                workRequestId = ""
+                workRequestId = "",
+                pendingRefireOsScheduleCount = targetRefire,
+                pendingRefireScheduleAttempts = 0,
+                pendingRefireStepToken = rec.stepToken,
+                expectedGeneration = resolvedGeneration,
+                restoreEpoch = resolvedEpoch,
+                lastFailureReason = ""
             )
             val nextList = current.toMutableList().apply { set(idx, consumed) }
             commitAndVerify(context, nextList)?.let { fail ->
@@ -942,6 +1417,392 @@ object WakeConfirmOccurrenceStore {
         }
     }
 
+    fun findPendingLegacyRefireRecovery(
+        context: Context,
+        alarmId: Long,
+        scheduledAt: Long,
+        currentRefireCount: Int,
+        workerStepToken: String
+    ): Record? {
+        val targetRefire = currentRefireCount + 1
+        if (alarmId <= 0L || scheduledAt <= 0L || targetRefire !in 1..WakeConfirmWorker.MAX_REFIRES) {
+            return null
+        }
+        synchronized(DirectBootStorageLock.lock) {
+            val st = inspectDeStorageState(context) as? StorageState.Valid ?: return null
+            if (st.records.any { it.alarmId == alarmId && it.scheduledAt > scheduledAt }) {
+                return null
+            }
+            val rec = st.records.firstOrNull { it.alarmId == alarmId && it.scheduledAt == scheduledAt }
+                ?: return null
+            if (!rec.parentDismissed || !rec.wakeConfirmEnabled || rec.confirmed || rec.cancelled) {
+                return null
+            }
+            if (rec.pendingRefireOsScheduleCount != targetRefire ||
+                rec.highestClaimedRefire != targetRefire ||
+                rec.nextAuthorizedRefire != targetRefire + 1 ||
+                rec.stepToken.isNotBlank() ||
+                rec.deliveredRefireCount >= targetRefire
+            ) {
+                return null
+            }
+            val tokenMatches = if (rec.pendingRefireStepToken.isNotBlank()) {
+                workerStepToken == rec.pendingRefireStepToken
+            } else {
+                rec.legacyCompatSeeded && workerStepToken.isBlank()
+            }
+            return if (tokenMatches) rec else null
+        }
+    }
+
+    fun findPendingPreConsumeTimeoutRecovery(
+        context: Context,
+        alarmId: Long,
+        scheduledAt: Long,
+        currentRefireCount: Int,
+        workerStepToken: String
+    ): Record? {
+        if (alarmId <= 0L || scheduledAt <= 0L || currentRefireCount !in 0 until WakeConfirmWorker.MAX_REFIRES) {
+            return null
+        }
+        synchronized(DirectBootStorageLock.lock) {
+            val st = inspectDeStorageState(context) as? StorageState.Valid ?: return null
+            if (st.records.any { it.alarmId == alarmId && it.scheduledAt > scheduledAt }) {
+                return null
+            }
+            val rec = st.records.firstOrNull { it.alarmId == alarmId && it.scheduledAt == scheduledAt }
+                ?: return null
+            if (!rec.parentDismissed || !rec.wakeConfirmEnabled || rec.confirmed || rec.cancelled) {
+                return null
+            }
+            if (rec.pendingRefireOsScheduleCount != 0 ||
+                rec.highestClaimedRefire != currentRefireCount ||
+                rec.nextAuthorizedRefire != currentRefireCount + 1 ||
+                rec.timeoutClaimedRefireCount != currentRefireCount + 1 ||
+                rec.deliveredRefireCount > currentRefireCount ||
+                rec.pendingRefireScheduleAttempts >= WakeConfirmWorker.MAX_REFIRE_SCHEDULE_RETRIES
+            ) {
+                return null
+            }
+            val tokenMatches = if (rec.stepToken.isNotBlank()) {
+                workerStepToken == rec.stepToken
+            } else {
+                rec.legacyCompatSeeded && workerStepToken.isBlank()
+            }
+            return if (tokenMatches) rec else null
+        }
+    }
+
+    fun markLegacyRefireOsScheduled(
+        context: Context,
+        alarmId: Long,
+        scheduledAt: Long,
+        refireCount: Int
+    ): Boolean {
+        if (alarmId <= 0L || scheduledAt <= 0L || refireCount !in 1..WakeConfirmWorker.MAX_REFIRES) {
+            return false
+        }
+        synchronized(DirectBootStorageLock.lock) {
+            val st = inspectDeStorageState(context) as? StorageState.Valid ?: return false
+            val idx = st.records.indexOfFirst { it.alarmId == alarmId && it.scheduledAt == scheduledAt }
+            if (idx < 0) return false
+            val rec = st.records[idx]
+            if (rec.confirmed || rec.cancelled) return false
+            if (rec.pendingRefireOsScheduleCount == 0 && rec.pendingRefireStepToken.isBlank()) {
+                return true
+            }
+            if (rec.pendingRefireOsScheduleCount != refireCount) return false
+            val updated = rec.copy(
+                pendingRefireOsScheduleCount = 0,
+                pendingRefireScheduleAttempts = 0,
+                pendingRefireStepToken = "",
+                lastFailureReason = ""
+            )
+            val nextList = st.records.toMutableList().apply { set(idx, updated) }
+            return commitAndVerify(context, nextList) == null
+        }
+    }
+
+    fun recordLegacyRefireOsScheduleFailureAttempt(
+        context: Context,
+        alarmId: Long,
+        scheduledAt: Long,
+        refireCount: Int,
+        permanent: Boolean,
+        maxAttempts: Int,
+        reasonCode: String = ""
+    ): Int {
+        if (alarmId <= 0L || scheduledAt <= 0L || refireCount !in 1..WakeConfirmWorker.MAX_REFIRES) {
+            return -1
+        }
+        synchronized(DirectBootStorageLock.lock) {
+            val st = inspectDeStorageState(context) as? StorageState.Valid ?: return -1
+            val idx = st.records.indexOfFirst { it.alarmId == alarmId && it.scheduledAt == scheduledAt }
+            if (idx < 0) return -1
+            val rec = st.records[idx]
+            if (rec.confirmed || rec.cancelled || rec.pendingRefireOsScheduleCount != refireCount) {
+                return -1
+            }
+            val nextAttempt = rec.pendingRefireScheduleAttempts + 1
+            val exhausted = permanent || nextAttempt >= maxAttempts
+            val resolvedReason = when {
+                !permanent && nextAttempt >= maxAttempts -> "WAKE_CONFIRM_REFIRE_RETRY_EXHAUSTED"
+                reasonCode.isNotBlank() -> reasonCode
+                permanent -> "WAKE_CONFIRM_REFIRE_PERMANENT_FAILURE"
+                else -> "WAKE_CONFIRM_REFIRE_TRANSIENT_FAILURE"
+            }
+            val updated = if (exhausted) {
+                rec.copy(
+                    cancelled = true,
+                    stepToken = "",
+                    pendingRefireOsScheduleCount = 0,
+                    pendingRefireScheduleAttempts = nextAttempt,
+                    pendingRefireStepToken = "",
+                    lastFailureReason = resolvedReason
+                )
+            } else {
+                rec.copy(
+                    pendingRefireScheduleAttempts = nextAttempt,
+                    lastFailureReason = resolvedReason
+                )
+            }
+            val nextList = st.records.toMutableList().apply { set(idx, updated) }
+            if (commitAndVerify(context, nextList) != null) return -1
+            return if (exhausted) -1 else nextAttempt
+        }
+    }
+
+    fun recordPreConsumeRefireFailureAttempt(
+        context: Context,
+        alarmId: Long,
+        scheduledAt: Long,
+        workerStepToken: String,
+        maxAttempts: Int,
+        reasonCode: String = "WAKE_CONFIRM_REFIRE_TRANSIENT_PRE_CONSUME_ERROR"
+    ): Int {
+        if (alarmId <= 0L || scheduledAt <= 0L) return -1
+        synchronized(DirectBootStorageLock.lock) {
+            val st = inspectDeStorageState(context) as? StorageState.Valid ?: return -1
+            val idx = st.records.indexOfFirst { it.alarmId == alarmId && it.scheduledAt == scheduledAt }
+            if (idx < 0) return -1
+            val rec = st.records[idx]
+            if (rec.confirmed || rec.cancelled) return -1
+            if (rec.stepToken.isNotBlank() && workerStepToken != rec.stepToken) return -1
+            val nextAttempt = rec.pendingRefireScheduleAttempts + 1
+            val exhausted = nextAttempt >= maxAttempts
+            val updated = if (exhausted) {
+                rec.copy(
+                    cancelled = true,
+                    stepToken = "",
+                    pendingRefireOsScheduleCount = 0,
+                    pendingRefireScheduleAttempts = nextAttempt,
+                    pendingRefireStepToken = "",
+                    lastFailureReason = "WAKE_CONFIRM_REFIRE_RETRY_EXHAUSTED"
+                )
+            } else {
+                rec.copy(
+                    pendingRefireScheduleAttempts = nextAttempt,
+                    lastFailureReason = reasonCode
+                )
+            }
+            val nextList = st.records.toMutableList().apply { set(idx, updated) }
+            if (commitAndVerify(context, nextList) != null) return -1
+            return if (exhausted) -1 else nextAttempt
+        }
+    }
+
+    fun cancelOccurrenceWithReason(
+        context: Context,
+        alarmId: Long,
+        scheduledAt: Long,
+        reasonCode: String
+    ): Boolean {
+        if (alarmId <= 0L || scheduledAt <= 0L) return false
+        synchronized(DirectBootStorageLock.lock) {
+            val st = inspectDeStorageState(context)
+            if (st !is StorageState.Valid) return false
+            val idx = st.records.indexOfFirst { it.alarmId == alarmId && it.scheduledAt == scheduledAt }
+            if (idx < 0) return false
+            val updated = st.records[idx].copy(
+                cancelled = true,
+                stepToken = "",
+                pendingRefireOsScheduleCount = 0,
+                pendingRefireStepToken = "",
+                lastFailureReason = reasonCode
+            )
+            val nextList = st.records.toMutableList().apply { set(idx, updated) }
+            return commitAndVerify(context, nextList) == null
+        }
+    }
+
+    fun tryClaimLegacyRefireDelivery(
+        context: Context,
+        alarmId: Long,
+        scheduledAt: Long,
+        refireCount: Int,
+        incomingFireId: String = "",
+        incomingExpectedGeneration: Int = -1,
+        incomingRestoreEpoch: Long = -1L
+    ): LegacyRefireDeliveryClaimResult {
+        if (alarmId <= 0L || scheduledAt <= 0L || refireCount !in 1..WakeConfirmWorker.MAX_REFIRES) {
+            return LegacyRefireDeliveryClaimResult.Rejected("Invalid refire delivery identity", isStale = true)
+        }
+        synchronized(DirectBootStorageLock.lock) {
+            val current = when (val st = inspectDeStorageState(context)) {
+                is StorageState.Valid -> st.records
+                is StorageState.Corrupt ->
+                    return LegacyRefireDeliveryClaimResult.Rejected("DE lineage corrupt: ${st.reason}")
+                is StorageState.UnsupportedSchema ->
+                    return LegacyRefireDeliveryClaimResult.Rejected("Unsupported DE schema: ${st.foundVersion}")
+                else ->
+                    return LegacyRefireDeliveryClaimResult.Rejected("No DE lineage record", isStale = true)
+            }
+            if (current.any { it.alarmId == alarmId && it.scheduledAt > scheduledAt }) {
+                return LegacyRefireDeliveryClaimResult.Rejected("Superseded by newer occurrence", isStale = true)
+            }
+            val idx = current.indexOfFirst { it.alarmId == alarmId && it.scheduledAt == scheduledAt }
+            if (idx < 0) {
+                return LegacyRefireDeliveryClaimResult.Rejected("Missing occurrence lineage", isStale = true)
+            }
+            val rec = current[idx]
+            if (!rec.parentDismissed || !rec.wakeConfirmEnabled || rec.confirmed || rec.cancelled) {
+                return LegacyRefireDeliveryClaimResult.Rejected(
+                    "Occurrence ineligible (confirmed=${rec.confirmed}, cancelled=${rec.cancelled})",
+                    isStale = true
+                )
+            }
+            if (rec.fireId.isNotBlank() && incomingFireId.isNotBlank() && rec.fireId != incomingFireId) {
+                return LegacyRefireDeliveryClaimResult.Rejected(
+                    "Stale or mismatched fireId: incoming=$incomingFireId, stored=${rec.fireId}",
+                    isStale = true
+                )
+            }
+            if (rec.expectedGeneration > 0 && incomingExpectedGeneration >= 0 && incomingExpectedGeneration != rec.expectedGeneration) {
+                return LegacyRefireDeliveryClaimResult.Rejected(
+                    "Stale generation: incoming=$incomingExpectedGeneration, stored=${rec.expectedGeneration}",
+                    isStale = true
+                )
+            }
+            if (rec.expectedGeneration == 0 && incomingExpectedGeneration > 0) {
+                return LegacyRefireDeliveryClaimResult.Rejected(
+                    "Stale non-zero generation against gen-0/quick record: incoming=$incomingExpectedGeneration",
+                    isStale = true
+                )
+            }
+            if (rec.restoreEpoch > 0L && incomingRestoreEpoch >= 0L && incomingRestoreEpoch != rec.restoreEpoch) {
+                return LegacyRefireDeliveryClaimResult.Rejected(
+                    "Stale restoreEpoch: incoming=$incomingRestoreEpoch, stored=${rec.restoreEpoch}",
+                    isStale = true
+                )
+            }
+            if (rec.restoreEpoch == 0L && incomingRestoreEpoch > 0L) {
+                return LegacyRefireDeliveryClaimResult.Rejected(
+                    "Stale non-zero restoreEpoch against recorded 0L: incoming=$incomingRestoreEpoch",
+                    isStale = true
+                )
+            }
+            if (rec.deliveredRefireCount >= refireCount) {
+                return LegacyRefireDeliveryClaimResult.Rejected(
+                    "Duplicate legacy refire delivery ($refireCount <= ${rec.deliveredRefireCount})",
+                    isDuplicate = true
+                )
+            }
+            if (refireCount != rec.highestClaimedRefire) {
+                return LegacyRefireDeliveryClaimResult.Rejected(
+                    "Stale or unconsumed refire step: incoming=$refireCount, highest=${rec.highestClaimedRefire}",
+                    isStale = true
+                )
+            }
+            val claimed = rec.copy(
+                deliveredRefireCount = refireCount,
+                pendingRefireOsScheduleCount = 0,
+                pendingRefireScheduleAttempts = 0,
+                pendingRefireStepToken = ""
+            )
+            val nextList = current.toMutableList().apply { set(idx, claimed) }
+            commitAndVerify(context, nextList)?.let { fail ->
+                return LegacyRefireDeliveryClaimResult.Rejected("DE claim commit failed: ${fail.reason}")
+            }
+            return LegacyRefireDeliveryClaimResult.Claimed(claimed)
+        }
+    }
+
+    fun isOccurrenceConfirmedInCe(context: Context, alarmId: Long, scheduledAt: Long): Boolean {
+        if (alarmId <= 0L || scheduledAt <= 0L) return false
+        return try {
+            ceReadbackBooleanSeam(cePrefs(context), confirmedKey(alarmId, scheduledAt))
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun isOccurrenceStaleOrTerminal(context: Context, alarmId: Long, scheduledAt: Long): Boolean {
+        if (alarmId <= 0L || scheduledAt <= 0L) return true
+        synchronized(DirectBootStorageLock.lock) {
+            val st = inspectDeStorageState(context) as? StorageState.Valid ?: return true
+            if (st.records.any { it.alarmId == alarmId && it.scheduledAt > scheduledAt }) return true
+            val rec = st.records.firstOrNull { it.alarmId == alarmId && it.scheduledAt == scheduledAt } ?: return true
+            return !rec.parentDismissed || !rec.wakeConfirmEnabled || rec.confirmed || rec.cancelled
+        }
+    }
+
+    fun findLegacyRefireDescriptorsForAlarm(context: Context, alarmId: Long): List<Pair<Long, String>> {
+        if (alarmId <= 0L) return emptyList()
+        synchronized(DirectBootStorageLock.lock) {
+            val st = inspectDeStorageState(context) as? StorageState.Valid ?: return emptyList()
+            return st.records
+                .filter { it.alarmId == alarmId }
+                .map { it.scheduledAt to it.fireId }
+        }
+    }
+
+    fun getPendingLegacyRefireOsSchedules(context: Context): List<Record> {
+        synchronized(DirectBootStorageLock.lock) {
+            val st = inspectDeStorageState(context) as? StorageState.Valid ?: return emptyList()
+            return st.records.filter { rec ->
+                val hasNewerOccurrence = st.records.any { other ->
+                    other.alarmId == rec.alarmId && other.scheduledAt > rec.scheduledAt
+                }
+                !hasNewerOccurrence &&
+                    rec.parentDismissed &&
+                    rec.wakeConfirmEnabled &&
+                    !rec.confirmed &&
+                    !rec.cancelled &&
+                    rec.pendingRefireOsScheduleCount in 1..WakeConfirmWorker.MAX_REFIRES &&
+                    rec.pendingRefireOsScheduleCount == rec.highestClaimedRefire &&
+                    rec.deliveredRefireCount < rec.pendingRefireOsScheduleCount &&
+                    rec.pendingRefireScheduleAttempts < WakeConfirmWorker.MAX_REFIRE_SCHEDULE_RETRIES
+            }
+        }
+    }
+
+    fun getPendingClaimedUnconsumedTimeouts(context: Context): List<Record> {
+        synchronized(DirectBootStorageLock.lock) {
+            val st = inspectDeStorageState(context) as? StorageState.Valid ?: return emptyList()
+            return st.records.filter { rec ->
+                val hasNewerOccurrence = st.records.any { other ->
+                    other.alarmId == rec.alarmId && other.scheduledAt > rec.scheduledAt
+                }
+                !hasNewerOccurrence &&
+                    rec.parentDismissed &&
+                    rec.wakeConfirmEnabled &&
+                    !rec.confirmed &&
+                    !rec.cancelled &&
+                    rec.pendingRefireOsScheduleCount == 0 &&
+                    rec.highestClaimedRefire in 0 until WakeConfirmWorker.MAX_REFIRES &&
+                    rec.nextAuthorizedRefire == rec.highestClaimedRefire + 1 &&
+                    rec.timeoutClaimedRefireCount == rec.highestClaimedRefire + 1 &&
+                    rec.deliveredRefireCount <= rec.highestClaimedRefire &&
+                    rec.pendingRefireScheduleAttempts < WakeConfirmWorker.MAX_REFIRE_SCHEDULE_RETRIES &&
+                    (rec.stepToken.isNotBlank() || rec.legacyCompatSeeded)
+            }
+        }
+    }
+
+    fun hasPendingLegacyRefireRecovery(context: Context): Boolean =
+        getPendingLegacyRefireOsSchedules(context).isNotEmpty() ||
+            getPendingClaimedUnconsumedTimeouts(context).isNotEmpty()
+
     fun cancelOccurrence(context: Context, alarmId: Long, scheduledAt: Long): Boolean {
         if (alarmId <= 0L || scheduledAt <= 0L) return false
         synchronized(DirectBootStorageLock.lock) {
@@ -949,7 +1810,14 @@ object WakeConfirmOccurrenceStore {
             if (st !is StorageState.Valid) return false
             val idx = st.records.indexOfFirst { it.alarmId == alarmId && it.scheduledAt == scheduledAt }
             if (idx < 0) return false
-            val updated = st.records[idx].copy(cancelled = true, stepToken = "")
+            val updated = st.records[idx].copy(
+                cancelled = true,
+                stepToken = "",
+                startExactScheduled = false,
+                pendingRefireOsScheduleCount = 0,
+                pendingRefireScheduleAttempts = 0,
+                pendingRefireStepToken = ""
+            )
             val nextList = st.records.toMutableList().apply { set(idx, updated) }
             return commitAndVerify(context, nextList) == null
         }
@@ -962,9 +1830,16 @@ object WakeConfirmOccurrenceStore {
             if (st !is StorageState.Valid) return false
             var changed = false
             val nextList = st.records.map { rec ->
-                if (rec.alarmId == alarmId && !rec.cancelled && !rec.confirmed) {
+                if (rec.alarmId == alarmId && (!rec.cancelled || rec.pendingRefireOsScheduleCount > 0 || rec.startExactScheduled)) {
                     changed = true
-                    rec.copy(cancelled = true, stepToken = "")
+                    rec.copy(
+                        cancelled = if (!rec.confirmed) true else rec.cancelled,
+                        stepToken = "",
+                        startExactScheduled = false,
+                        pendingRefireOsScheduleCount = 0,
+                        pendingRefireScheduleAttempts = 0,
+                        pendingRefireStepToken = ""
+                    )
                 } else {
                     rec
                 }
@@ -1430,9 +2305,32 @@ object WakeConfirmOccurrenceStore {
             return@withLock RecoveryResult(trigger = trigger)
         }
 
+        val refireOutcome = recoverPendingLegacyRefireSchedulesLocked(
+            context = context,
+            alarmRepository = alarmRepository,
+            trigger = trigger,
+            alarmIncidentRepository = alarmIncidentRepository,
+            nowMillis = nowMillis
+        )
+
+        if (trigger == RecoveryTrigger.REBOOT || trigger == RecoveryTrigger.UNLOCK) {
+            recoverLostExactPromptTimersLocked(
+                context = context,
+                alarmRepository = alarmRepository,
+                trigger = trigger,
+                alarmIncidentRepository = alarmIncidentRepository,
+                nowMillis = nowMillis
+            )
+        }
+
         val pending = getPendingRetryableEnqueues(context)
         if (pending.isEmpty()) {
-            return@withLock RecoveryResult(trigger = trigger)
+            return@withLock RecoveryResult(
+                trigger = trigger,
+                refireRecoveredCount = refireOutcome.recoveredCount,
+                refireRetryNeededCount = refireOutcome.retryNeededCount,
+                refireFailedCount = refireOutcome.failedCount
+            )
         }
 
         var enqueued = 0
@@ -1443,8 +2341,11 @@ object WakeConfirmOccurrenceStore {
         for (rec in pending) {
             val alarm = try {
                 alarmRepository.getById(rec.alarmId)
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {
-                null
+                failed++
+                continue
             }
             if (alarm == null || !alarm.wakeConfirmEnabled || (!alarm.isEnabled && alarm.isRecurringSchedule)) {
                 skipped++
@@ -1460,6 +2361,8 @@ object WakeConfirmOccurrenceStore {
 
             val hasRoomDismiss = try {
                 roomDismissChecker()
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {
                 false
             }
@@ -1604,8 +2507,796 @@ object WakeConfirmOccurrenceStore {
             enqueuedCount = enqueued,
             reusedCount = reused,
             skippedCount = skipped,
+            failedCount = failed,
+            refireRecoveredCount = refireOutcome.recoveredCount,
+            refireRetryNeededCount = refireOutcome.retryNeededCount,
+            refireFailedCount = refireOutcome.failedCount
+        )
+    }
+
+    internal suspend fun recoverPendingLegacyRefireSchedules(
+        context: Context,
+        alarmRepository: AlarmRepository,
+        trigger: RecoveryTrigger,
+        alarmIncidentRepository: AlarmIncidentRepository? = null,
+        nowMillis: Long = System.currentTimeMillis(),
+        showAlarmClockIconOverride: Boolean? = null
+    ): Int = recoveryMutex.withLock {
+        if (!UserManagerCompat.isUserUnlocked(context)) return@withLock 0
+        recoverPendingLegacyRefireSchedulesLocked(
+            context = context,
+            alarmRepository = alarmRepository,
+            trigger = trigger,
+            alarmIncidentRepository = alarmIncidentRepository,
+            nowMillis = nowMillis,
+            showAlarmClockIconOverride = showAlarmClockIconOverride
+        ).recoveredCount
+    }
+
+    private suspend fun recoverPendingLegacyRefireSchedulesLocked(
+        context: Context,
+        alarmRepository: AlarmRepository,
+        trigger: RecoveryTrigger,
+        alarmIncidentRepository: AlarmIncidentRepository?,
+        nowMillis: Long,
+        showAlarmClockIconOverride: Boolean? = null
+    ): LegacyRefireRecoveryOutcome {
+        val pendingRefires = getPendingLegacyRefireOsSchedules(context)
+        val pendingClaimedTimeouts = getPendingClaimedUnconsumedTimeouts(context)
+        if (pendingRefires.isEmpty() && pendingClaimedTimeouts.isEmpty()) return LegacyRefireRecoveryOutcome()
+
+        val showAlarmClockIcon = showAlarmClockIconOverride ?: runCatching {
+            dagger.hilt.android.EntryPointAccessors.fromApplication(
+                context.applicationContext,
+                com.sysadmindoc.alarmclock.AlarmClockApp.AppEntryPoint::class.java
+            ).preferencesManager().getCurrentSettings().showAlarmClockIcon
+        }.getOrDefault(false)
+
+        var recovered = 0
+        var retryNeeded = 0
+        var failed = 0
+        for (rec in pendingRefires) {
+            val targetRefire = rec.pendingRefireOsScheduleCount
+            val fireId = rec.fireId.ifBlank { AlarmIncidentEvent.fireIdFor(rec.alarmId, rec.scheduledAt) }
+            val alarm = try {
+                alarmRepository.getById(rec.alarmId)?.sanitized()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                val nextAttempt = recordLegacyRefireOsScheduleFailureAttempt(
+                    context = context,
+                    alarmId = rec.alarmId,
+                    scheduledAt = rec.scheduledAt,
+                    refireCount = targetRefire,
+                    permanent = false,
+                    maxAttempts = WakeConfirmWorker.MAX_REFIRE_SCHEDULE_RETRIES,
+                    reasonCode = "WAKE_CONFIRM_REFIRE_TRANSIENT_DB_ERROR"
+                )
+                if (nextAttempt in 1 until WakeConfirmWorker.MAX_REFIRE_SCHEDULE_RETRIES) {
+                    retryNeeded++
+                    runCatching {
+                        alarmIncidentRepository?.record(
+                            alarmId = rec.alarmId,
+                            fireId = fireId,
+                            scheduledAt = rec.scheduledAt,
+                            type = AlarmIncidentEvent.TYPE_SCHEDULE,
+                            status = AlarmIncidentEvent.STATUS_FAILED,
+                            reasonCode = "WAKE_CONFIRM_REFIRE_TRANSIENT_READ_RETRY_${trigger.name}",
+                            source = "WakeConfirmRecovery"
+                        )
+                    }
+                } else {
+                    failed++
+                    runCatching {
+                        alarmIncidentRepository?.record(
+                            alarmId = rec.alarmId,
+                            fireId = fireId,
+                            scheduledAt = rec.scheduledAt,
+                            type = AlarmIncidentEvent.TYPE_SCHEDULE,
+                            status = AlarmIncidentEvent.STATUS_FAILED,
+                            reasonCode = "WAKE_CONFIRM_REFIRE_RETRY_EXHAUSTED_${trigger.name}",
+                            source = "WakeConfirmRecovery"
+                        )
+                    }
+                }
+                continue
+            }
+            if (alarm == null) {
+                recordLegacyRefireOsScheduleFailureAttempt(
+                    context = context,
+                    alarmId = rec.alarmId,
+                    scheduledAt = rec.scheduledAt,
+                    refireCount = targetRefire,
+                    permanent = true,
+                    maxAttempts = WakeConfirmWorker.MAX_REFIRE_SCHEDULE_RETRIES,
+                    reasonCode = "WAKE_CONFIRM_REFIRE_CANCELLED_ALARM_MISSING"
+                )
+                runCatching {
+                    alarmIncidentRepository?.record(
+                        alarmId = rec.alarmId,
+                        fireId = fireId,
+                        scheduledAt = rec.scheduledAt,
+                        type = AlarmIncidentEvent.TYPE_SCHEDULE,
+                        status = AlarmIncidentEvent.STATUS_SKIPPED,
+                        reasonCode = "WAKE_CONFIRM_REFIRE_CANCELLED_ALARM_MISSING_${trigger.name}",
+                        source = "WakeConfirmRecovery"
+                    )
+                }
+                continue
+            }
+            val eligible = alarm.wakeConfirmEnabled && (alarm.isEnabled || !alarm.isRecurringSchedule)
+            if (!eligible) {
+                recordLegacyRefireOsScheduleFailureAttempt(
+                    context = context,
+                    alarmId = rec.alarmId,
+                    scheduledAt = rec.scheduledAt,
+                    refireCount = targetRefire,
+                    permanent = true,
+                    maxAttempts = WakeConfirmWorker.MAX_REFIRE_SCHEDULE_RETRIES,
+                    reasonCode = "WAKE_CONFIRM_REFIRE_CANCELLED_ALARM_INELIGIBLE"
+                )
+                runCatching {
+                    alarmIncidentRepository?.record(
+                        alarmId = rec.alarmId,
+                        fireId = fireId,
+                        scheduledAt = rec.scheduledAt,
+                        type = AlarmIncidentEvent.TYPE_SCHEDULE,
+                        status = AlarmIncidentEvent.STATUS_SKIPPED,
+                        reasonCode = "WAKE_CONFIRM_REFIRE_CANCELLED_ALARM_INELIGIBLE_${trigger.name}",
+                        source = "WakeConfirmRecovery"
+                    )
+                }
+                continue
+            }
+
+            if (!com.sysadmindoc.alarmclock.domain.AlarmScheduler.canScheduleExactAlarms(context)) {
+                recordLegacyRefireOsScheduleFailureAttempt(
+                    context = context,
+                    alarmId = rec.alarmId,
+                    scheduledAt = rec.scheduledAt,
+                    refireCount = targetRefire,
+                    permanent = true,
+                    maxAttempts = WakeConfirmWorker.MAX_REFIRE_SCHEDULE_RETRIES,
+                    reasonCode = "WAKE_CONFIRM_REFIRE_EXACT_ALARM_PERMISSION_DENIED"
+                )
+                failed++
+                runCatching {
+                    alarmIncidentRepository?.record(
+                        alarmId = rec.alarmId,
+                        fireId = fireId,
+                        scheduledAt = rec.scheduledAt,
+                        type = AlarmIncidentEvent.TYPE_SCHEDULE,
+                        status = AlarmIncidentEvent.STATUS_FAILED,
+                        reasonCode = "WAKE_CONFIRM_REFIRE_EXACT_ALARM_PERMISSION_DENIED_${trigger.name}",
+                        source = "WakeConfirmRecovery"
+                    )
+                }
+                continue
+            }
+
+            val epochResult = readRestoreEpoch(alarmRepository.database)
+            if (epochResult is RestoreEpochReadResult.ReadError) {
+                val nextAttempt = recordLegacyRefireOsScheduleFailureAttempt(
+                    context = context,
+                    alarmId = rec.alarmId,
+                    scheduledAt = rec.scheduledAt,
+                    refireCount = targetRefire,
+                    permanent = false,
+                    maxAttempts = WakeConfirmWorker.MAX_REFIRE_SCHEDULE_RETRIES,
+                    reasonCode = "WAKE_CONFIRM_REFIRE_TRANSIENT_EPOCH_READ_ERROR"
+                )
+                if (nextAttempt in 1 until WakeConfirmWorker.MAX_REFIRE_SCHEDULE_RETRIES) {
+                    retryNeeded++
+                } else {
+                    failed++
+                    runCatching {
+                        alarmIncidentRepository?.record(
+                            alarmId = rec.alarmId,
+                            fireId = fireId,
+                            scheduledAt = rec.scheduledAt,
+                            type = AlarmIncidentEvent.TYPE_SCHEDULE,
+                            status = AlarmIncidentEvent.STATUS_FAILED,
+                            reasonCode = "WAKE_CONFIRM_REFIRE_RETRY_EXHAUSTED_${trigger.name}",
+                            source = "WakeConfirmRecovery"
+                        )
+                    }
+                }
+                continue
+            }
+            val dbEpoch = when (epochResult) {
+                is RestoreEpochReadResult.Present -> epochResult.epoch
+                RestoreEpochReadResult.Absent -> 0L
+                is RestoreEpochReadResult.ReadError -> 0L
+            }
+
+            // Preserve originally recorded fireId/generation/restoreEpoch; NEVER re-tag past pending with newer DB values.
+            val staleGeneration = !alarm.isQuickAlarm && (
+                (rec.expectedGeneration > 0 && alarm.generation != rec.expectedGeneration) ||
+                    (rec.expectedGeneration == 0 && alarm.generation > 0)
+                )
+            val staleEpoch = rec.restoreEpoch >= 0L && rec.restoreEpoch != dbEpoch
+            if (staleGeneration || staleEpoch) {
+                val staleReason = if (staleEpoch) {
+                    "WAKE_CONFIRM_REFIRE_CANCELLED_STALE_RESTORE_EPOCH"
+                } else {
+                    "WAKE_CONFIRM_REFIRE_CANCELLED_STALE_GENERATION"
+                }
+                recordLegacyRefireOsScheduleFailureAttempt(
+                    context = context,
+                    alarmId = rec.alarmId,
+                    scheduledAt = rec.scheduledAt,
+                    refireCount = targetRefire,
+                    permanent = true,
+                    maxAttempts = WakeConfirmWorker.MAX_REFIRE_SCHEDULE_RETRIES,
+                    reasonCode = staleReason
+                )
+                runCatching {
+                    alarmIncidentRepository?.record(
+                        alarmId = rec.alarmId,
+                        fireId = fireId,
+                        scheduledAt = rec.scheduledAt,
+                        type = AlarmIncidentEvent.TYPE_SCHEDULE,
+                        status = AlarmIncidentEvent.STATUS_SKIPPED,
+                        reasonCode = "${staleReason}_${trigger.name}",
+                        source = "WakeConfirmRecovery"
+                    )
+                }
+                continue
+            }
+
+            val restoreEpoch = if (rec.restoreEpoch >= 0L) rec.restoreEpoch else dbEpoch
+            val expectedGeneration = if (rec.expectedGeneration >= 0) {
+                rec.expectedGeneration
+            } else {
+                alarm.generation.takeIf { !alarm.isQuickAlarm && it > 0 } ?: 0
+            }
+            try {
+                val scheduled = com.sysadmindoc.alarmclock.domain.AlarmScheduler.scheduleLegacyWakeCheckRefireExactAlarm(
+                    context = context,
+                    alarmId = rec.alarmId,
+                    scheduledAt = rec.scheduledAt,
+                    fireId = fireId,
+                    refireCount = targetRefire,
+                    triggerAtMs = nowMillis,
+                    showAlarmClockIcon = showAlarmClockIcon,
+                    expectedGeneration = expectedGeneration,
+                    restoreEpoch = restoreEpoch
+                )
+                if (scheduled && markLegacyRefireOsScheduled(context, rec.alarmId, rec.scheduledAt, targetRefire)) {
+                    recovered++
+                    runCatching {
+                        alarmIncidentRepository?.record(
+                            alarmId = rec.alarmId,
+                            fireId = fireId,
+                            scheduledAt = rec.scheduledAt,
+                            type = AlarmIncidentEvent.TYPE_SCHEDULE,
+                            status = AlarmIncidentEvent.STATUS_SUCCEEDED,
+                            reasonCode = "WAKE_CONFIRM_REFIRE_OS_RECOVERED_${trigger.name}",
+                            source = "WakeConfirmRecovery"
+                        )
+                    }
+                } else {
+                    recordLegacyRefireOsScheduleFailureAttempt(
+                        context = context,
+                        alarmId = rec.alarmId,
+                        scheduledAt = rec.scheduledAt,
+                        refireCount = targetRefire,
+                        permanent = true,
+                        maxAttempts = WakeConfirmWorker.MAX_REFIRE_SCHEDULE_RETRIES,
+                        reasonCode = "WAKE_CONFIRM_REFIRE_OS_UNAVAILABLE_OR_MARK_FAILED"
+                    )
+                    failed++
+                }
+            } catch (se: SecurityException) {
+                recordLegacyRefireOsScheduleFailureAttempt(
+                    context = context,
+                    alarmId = rec.alarmId,
+                    scheduledAt = rec.scheduledAt,
+                    refireCount = targetRefire,
+                    permanent = true,
+                    maxAttempts = WakeConfirmWorker.MAX_REFIRE_SCHEDULE_RETRIES,
+                    reasonCode = "WAKE_CONFIRM_REFIRE_OS_SECURITY_EXCEPTION"
+                )
+                failed++
+            } catch (_: Exception) {
+                val nextAttempt = recordLegacyRefireOsScheduleFailureAttempt(
+                    context = context,
+                    alarmId = rec.alarmId,
+                    scheduledAt = rec.scheduledAt,
+                    refireCount = targetRefire,
+                    permanent = false,
+                    maxAttempts = WakeConfirmWorker.MAX_REFIRE_SCHEDULE_RETRIES,
+                    reasonCode = "WAKE_CONFIRM_REFIRE_OS_SCHEDULE_TRANSIENT_FAILURE"
+                )
+                if (nextAttempt in 1 until WakeConfirmWorker.MAX_REFIRE_SCHEDULE_RETRIES) {
+                    retryNeeded++
+                } else {
+                    failed++
+                    runCatching {
+                        alarmIncidentRepository?.record(
+                            alarmId = rec.alarmId,
+                            fireId = fireId,
+                            scheduledAt = rec.scheduledAt,
+                            type = AlarmIncidentEvent.TYPE_SCHEDULE,
+                            status = AlarmIncidentEvent.STATUS_FAILED,
+                            reasonCode = "WAKE_CONFIRM_REFIRE_RETRY_EXHAUSTED_${trigger.name}",
+                            source = "WakeConfirmRecovery"
+                        )
+                    }
+                }
+            }
+        }
+
+        for (rec in pendingClaimedTimeouts) {
+            val fireId = rec.fireId.ifBlank { AlarmIncidentEvent.fireIdFor(rec.alarmId, rec.scheduledAt) }
+            val roomDismissChecker: suspend () -> Boolean = {
+                val db = alarmRepository.database
+                val eventCount = db.alarmEventDao().countDismissedByOccurrence(rec.alarmId, rec.scheduledAt)
+                val incidentCount = db.alarmIncidentEventDao().countDismissedIncidentsByOccurrence(rec.alarmId, rec.scheduledAt)
+                eventCount > 0 || incidentCount > 0
+            }
+            when (
+                checkAndMigrateConfirmation(
+                    context = context,
+                    alarmId = rec.alarmId,
+                    scheduledAt = rec.scheduledAt,
+                    roomDismissChecker = roomDismissChecker
+                )
+            ) {
+                is ConfirmationStatus.Confirmed -> {
+                    WakeConfirmWorker.cancelPrompt(context, rec.alarmId, rec.scheduledAt)
+                    runCatching {
+                        alarmIncidentRepository?.record(
+                            alarmId = rec.alarmId,
+                            fireId = fireId,
+                            scheduledAt = rec.scheduledAt,
+                            type = AlarmIncidentEvent.TYPE_WAKE_CONFIRM,
+                            status = AlarmIncidentEvent.STATUS_SUCCEEDED,
+                            reasonCode = "WAKE_CONFIRM_CONFIRMED_${trigger.name}",
+                            source = "WakeConfirmRecovery"
+                        )
+                    }
+                    continue
+                }
+                is ConfirmationStatus.StorageUnverifiable -> {
+                    failed++
+                    continue
+                }
+                is ConfirmationStatus.Unconfirmed -> Unit
+            }
+
+            val alarm = try {
+                alarmRepository.getById(rec.alarmId)?.sanitized()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                val nextAttempt = recordPreConsumeRefireFailureAttempt(
+                    context = context,
+                    alarmId = rec.alarmId,
+                    scheduledAt = rec.scheduledAt,
+                    workerStepToken = rec.stepToken,
+                    maxAttempts = WakeConfirmWorker.MAX_REFIRE_SCHEDULE_RETRIES,
+                    reasonCode = "WAKE_CONFIRM_REFIRE_TRANSIENT_DB_ERROR"
+                )
+                if (nextAttempt in 1 until WakeConfirmWorker.MAX_REFIRE_SCHEDULE_RETRIES) {
+                    retryNeeded++
+                    runCatching {
+                        alarmIncidentRepository?.record(
+                            alarmId = rec.alarmId,
+                            fireId = fireId,
+                            scheduledAt = rec.scheduledAt,
+                            type = AlarmIncidentEvent.TYPE_SCHEDULE,
+                            status = AlarmIncidentEvent.STATUS_FAILED,
+                            reasonCode = "WAKE_CONFIRM_REFIRE_TRANSIENT_READ_RETRY_${trigger.name}",
+                            source = "WakeConfirmRecovery"
+                        )
+                    }
+                } else {
+                    failed++
+                    runCatching {
+                        alarmIncidentRepository?.record(
+                            alarmId = rec.alarmId,
+                            fireId = fireId,
+                            scheduledAt = rec.scheduledAt,
+                            type = AlarmIncidentEvent.TYPE_SCHEDULE,
+                            status = AlarmIncidentEvent.STATUS_FAILED,
+                            reasonCode = "WAKE_CONFIRM_REFIRE_RETRY_EXHAUSTED_${trigger.name}",
+                            source = "WakeConfirmRecovery"
+                        )
+                    }
+                }
+                continue
+            }
+            if (alarm == null) {
+                WakeConfirmWorker.cancelPrompt(context, rec.alarmId, rec.scheduledAt)
+                cancelOccurrenceWithReason(
+                    context = context,
+                    alarmId = rec.alarmId,
+                    scheduledAt = rec.scheduledAt,
+                    reasonCode = "WAKE_CONFIRM_REFIRE_CANCELLED_ALARM_MISSING"
+                )
+                runCatching {
+                    alarmIncidentRepository?.record(
+                        alarmId = rec.alarmId,
+                        fireId = fireId,
+                        scheduledAt = rec.scheduledAt,
+                        type = AlarmIncidentEvent.TYPE_SCHEDULE,
+                        status = AlarmIncidentEvent.STATUS_SKIPPED,
+                        reasonCode = "WAKE_CONFIRM_REFIRE_CANCELLED_ALARM_MISSING_${trigger.name}",
+                        source = "WakeConfirmRecovery"
+                    )
+                }
+                continue
+            }
+            val eligible = alarm.wakeConfirmEnabled && (alarm.isEnabled || !alarm.isRecurringSchedule)
+            if (!eligible) {
+                WakeConfirmWorker.cancelPrompt(context, rec.alarmId, rec.scheduledAt)
+                cancelOccurrenceWithReason(
+                    context = context,
+                    alarmId = rec.alarmId,
+                    scheduledAt = rec.scheduledAt,
+                    reasonCode = "WAKE_CONFIRM_REFIRE_CANCELLED_ALARM_INELIGIBLE"
+                )
+                runCatching {
+                    alarmIncidentRepository?.record(
+                        alarmId = rec.alarmId,
+                        fireId = fireId,
+                        scheduledAt = rec.scheduledAt,
+                        type = AlarmIncidentEvent.TYPE_SCHEDULE,
+                        status = AlarmIncidentEvent.STATUS_SKIPPED,
+                        reasonCode = "WAKE_CONFIRM_REFIRE_CANCELLED_ALARM_INELIGIBLE_${trigger.name}",
+                        source = "WakeConfirmRecovery"
+                    )
+                }
+                continue
+            }
+            if (!com.sysadmindoc.alarmclock.domain.AlarmScheduler.canScheduleExactAlarms(context)) {
+                WakeConfirmWorker.cancelPrompt(context, rec.alarmId, rec.scheduledAt)
+                cancelOccurrenceWithReason(
+                    context = context,
+                    alarmId = rec.alarmId,
+                    scheduledAt = rec.scheduledAt,
+                    reasonCode = "WAKE_CONFIRM_REFIRE_EXACT_ALARM_PERMISSION_DENIED"
+                )
+                failed++
+                runCatching {
+                    alarmIncidentRepository?.record(
+                        alarmId = rec.alarmId,
+                        fireId = fireId,
+                        scheduledAt = rec.scheduledAt,
+                        type = AlarmIncidentEvent.TYPE_SCHEDULE,
+                        status = AlarmIncidentEvent.STATUS_FAILED,
+                        reasonCode = "WAKE_CONFIRM_REFIRE_EXACT_ALARM_PERMISSION_DENIED_${trigger.name}",
+                        source = "WakeConfirmRecovery"
+                    )
+                }
+                continue
+            }
+
+            val epochResult = readRestoreEpoch(alarmRepository.database)
+            if (epochResult is RestoreEpochReadResult.ReadError) {
+                val nextAttempt = recordPreConsumeRefireFailureAttempt(
+                    context = context,
+                    alarmId = rec.alarmId,
+                    scheduledAt = rec.scheduledAt,
+                    workerStepToken = rec.stepToken,
+                    maxAttempts = WakeConfirmWorker.MAX_REFIRE_SCHEDULE_RETRIES,
+                    reasonCode = "WAKE_CONFIRM_REFIRE_TRANSIENT_EPOCH_READ_ERROR"
+                )
+                if (nextAttempt in 1 until WakeConfirmWorker.MAX_REFIRE_SCHEDULE_RETRIES) {
+                    retryNeeded++
+                    runCatching {
+                        alarmIncidentRepository?.record(
+                            alarmId = rec.alarmId,
+                            fireId = fireId,
+                            scheduledAt = rec.scheduledAt,
+                            type = AlarmIncidentEvent.TYPE_SCHEDULE,
+                            status = AlarmIncidentEvent.STATUS_FAILED,
+                            reasonCode = "WAKE_CONFIRM_REFIRE_TRANSIENT_READ_RETRY_${trigger.name}",
+                            source = "WakeConfirmRecovery"
+                        )
+                    }
+                } else {
+                    failed++
+                    runCatching {
+                        alarmIncidentRepository?.record(
+                            alarmId = rec.alarmId,
+                            fireId = fireId,
+                            scheduledAt = rec.scheduledAt,
+                            type = AlarmIncidentEvent.TYPE_SCHEDULE,
+                            status = AlarmIncidentEvent.STATUS_FAILED,
+                            reasonCode = "WAKE_CONFIRM_REFIRE_RETRY_EXHAUSTED_${trigger.name}",
+                            source = "WakeConfirmRecovery"
+                        )
+                    }
+                }
+                continue
+            }
+            val dbEpoch = when (epochResult) {
+                is RestoreEpochReadResult.Present -> epochResult.epoch
+                RestoreEpochReadResult.Absent -> 0L
+                is RestoreEpochReadResult.ReadError -> 0L
+            }
+
+            val staleGeneration = !alarm.isQuickAlarm && (
+                (rec.expectedGeneration > 0 && alarm.generation != rec.expectedGeneration) ||
+                    (rec.expectedGeneration == 0 && alarm.generation > 0)
+                )
+            val staleEpoch = rec.restoreEpoch >= 0L && rec.restoreEpoch != dbEpoch
+            if (staleGeneration || staleEpoch) {
+                val staleReason = if (staleEpoch) {
+                    "WAKE_CONFIRM_REFIRE_CANCELLED_STALE_RESTORE_EPOCH"
+                } else {
+                    "WAKE_CONFIRM_REFIRE_CANCELLED_STALE_GENERATION"
+                }
+                WakeConfirmWorker.cancelPrompt(context, rec.alarmId, rec.scheduledAt)
+                cancelOccurrenceWithReason(
+                    context = context,
+                    alarmId = rec.alarmId,
+                    scheduledAt = rec.scheduledAt,
+                    reasonCode = staleReason
+                )
+                runCatching {
+                    alarmIncidentRepository?.record(
+                        alarmId = rec.alarmId,
+                        fireId = fireId,
+                        scheduledAt = rec.scheduledAt,
+                        type = AlarmIncidentEvent.TYPE_SCHEDULE,
+                        status = AlarmIncidentEvent.STATUS_SKIPPED,
+                        reasonCode = "${staleReason}_${trigger.name}",
+                        source = "WakeConfirmRecovery"
+                    )
+                }
+                continue
+            }
+
+            val restoreEpoch = if (rec.restoreEpoch >= 0L) rec.restoreEpoch else dbEpoch
+            val expectedGeneration = if (rec.expectedGeneration >= 0) {
+                rec.expectedGeneration
+            } else {
+                alarm.generation.takeIf { !alarm.isQuickAlarm && it > 0 } ?: 0
+            }
+            val consumeResult = consumeRefireStep(
+                context = context,
+                alarmId = rec.alarmId,
+                scheduledAt = rec.scheduledAt,
+                currentRefireCount = rec.highestClaimedRefire,
+                workerStepToken = rec.stepToken,
+                expectedGeneration = expectedGeneration,
+                restoreEpoch = restoreEpoch
+            )
+            if (consumeResult !is RefireConsumeResult.Consumed) {
+                continue
+            }
+            val targetRefire = consumeResult.nextRefireCount
+            val resolvedFireId = consumeResult.record.fireId.ifBlank { fireId }
+            WakeConfirmWorker.cancelPrompt(context, rec.alarmId, rec.scheduledAt)
+
+            try {
+                val scheduled = com.sysadmindoc.alarmclock.domain.AlarmScheduler.scheduleLegacyWakeCheckRefireExactAlarm(
+                    context = context,
+                    alarmId = rec.alarmId,
+                    scheduledAt = rec.scheduledAt,
+                    fireId = resolvedFireId,
+                    refireCount = targetRefire,
+                    triggerAtMs = nowMillis,
+                    showAlarmClockIcon = showAlarmClockIcon,
+                    expectedGeneration = expectedGeneration,
+                    restoreEpoch = restoreEpoch
+                )
+                if (scheduled && markLegacyRefireOsScheduled(context, rec.alarmId, rec.scheduledAt, targetRefire)) {
+                    recovered++
+                    runCatching {
+                        alarmIncidentRepository?.record(
+                            alarmId = rec.alarmId,
+                            fireId = resolvedFireId,
+                            scheduledAt = rec.scheduledAt,
+                            type = AlarmIncidentEvent.TYPE_SCHEDULE,
+                            status = AlarmIncidentEvent.STATUS_SUCCEEDED,
+                            reasonCode = "WAKE_CONFIRM_REFIRE_OS_RECOVERED_${trigger.name}",
+                            source = "WakeConfirmRecovery"
+                        )
+                    }
+                } else {
+                    recordLegacyRefireOsScheduleFailureAttempt(
+                        context = context,
+                        alarmId = rec.alarmId,
+                        scheduledAt = rec.scheduledAt,
+                        refireCount = targetRefire,
+                        permanent = true,
+                        maxAttempts = WakeConfirmWorker.MAX_REFIRE_SCHEDULE_RETRIES,
+                        reasonCode = "WAKE_CONFIRM_REFIRE_OS_UNAVAILABLE_OR_MARK_FAILED"
+                    )
+                    failed++
+                }
+            } catch (se: SecurityException) {
+                recordLegacyRefireOsScheduleFailureAttempt(
+                    context = context,
+                    alarmId = rec.alarmId,
+                    scheduledAt = rec.scheduledAt,
+                    refireCount = targetRefire,
+                    permanent = true,
+                    maxAttempts = WakeConfirmWorker.MAX_REFIRE_SCHEDULE_RETRIES,
+                    reasonCode = "WAKE_CONFIRM_REFIRE_OS_SECURITY_EXCEPTION"
+                )
+                failed++
+            } catch (_: Exception) {
+                val nextAttempt = recordLegacyRefireOsScheduleFailureAttempt(
+                    context = context,
+                    alarmId = rec.alarmId,
+                    scheduledAt = rec.scheduledAt,
+                    refireCount = targetRefire,
+                    permanent = false,
+                    maxAttempts = WakeConfirmWorker.MAX_REFIRE_SCHEDULE_RETRIES,
+                    reasonCode = "WAKE_CONFIRM_REFIRE_OS_SCHEDULE_TRANSIENT_FAILURE"
+                )
+                if (nextAttempt in 1 until WakeConfirmWorker.MAX_REFIRE_SCHEDULE_RETRIES) {
+                    retryNeeded++
+                } else {
+                    failed++
+                    runCatching {
+                        alarmIncidentRepository?.record(
+                            alarmId = rec.alarmId,
+                            fireId = resolvedFireId,
+                            scheduledAt = rec.scheduledAt,
+                            type = AlarmIncidentEvent.TYPE_SCHEDULE,
+                            status = AlarmIncidentEvent.STATUS_FAILED,
+                            reasonCode = "WAKE_CONFIRM_REFIRE_RETRY_EXHAUSTED_${trigger.name}",
+                            source = "WakeConfirmRecovery"
+                        )
+                    }
+                }
+            }
+        }
+        return LegacyRefireRecoveryOutcome(
+            recoveredCount = recovered,
+            retryNeededCount = retryNeeded,
             failedCount = failed
         )
+    }
+
+    private suspend fun recoverLostExactPromptTimersLocked(
+        context: Context,
+        alarmRepository: AlarmRepository,
+        trigger: RecoveryTrigger,
+        alarmIncidentRepository: AlarmIncidentRepository?,
+        nowMillis: Long
+    ) {
+        val records = synchronized(DirectBootStorageLock.lock) {
+            (inspectDeStorageState(context) as? StorageState.Valid)?.records.orEmpty()
+        }
+        if (records.isEmpty()) return
+
+        val showAlarmClockIcon = runCatching {
+            dagger.hilt.android.EntryPointAccessors.fromApplication(
+                context.applicationContext,
+                com.sysadmindoc.alarmclock.AlarmClockApp.AppEntryPoint::class.java
+            ).preferencesManager().getCurrentSettings().showAlarmClockIcon
+        }.getOrDefault(false)
+
+        for (rec in records) {
+            val hasNewerOccurrence = records.any { other ->
+                other.alarmId == rec.alarmId && other.scheduledAt > rec.scheduledAt
+            }
+            if (hasNewerOccurrence ||
+                !rec.parentDismissed ||
+                !rec.wakeConfirmEnabled ||
+                rec.confirmed ||
+                rec.cancelled ||
+                rec.highestClaimedRefire !in 0..WakeConfirmWorker.MAX_REFIRES ||
+                rec.nextAuthorizedRefire != rec.highestClaimedRefire + 1
+            ) {
+                continue
+            }
+
+            val needsStartRecovery = rec.startExactScheduled && rec.promptActivatedAtMillis == 0L
+            val needsTimeoutRecovery = rec.promptActivatedAtMillis > 0L &&
+                rec.promptDeadlineMillis > 0L &&
+                rec.timeoutClaimedRefireCount < rec.highestClaimedRefire + 1
+            if (!needsStartRecovery && !needsTimeoutRecovery) continue
+
+            val fireId = rec.fireId.ifBlank { AlarmIncidentEvent.fireIdFor(rec.alarmId, rec.scheduledAt) }
+            val alarm = try {
+                alarmRepository.getById(rec.alarmId)?.sanitized()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            } ?: continue
+            if (!alarm.wakeConfirmEnabled || (!alarm.isEnabled && alarm.isRecurringSchedule)) continue
+            if (isOccurrenceConfirmedInCe(context, rec.alarmId, rec.scheduledAt)) continue
+
+            val expectedGeneration = if (rec.expectedGeneration >= 0) {
+                rec.expectedGeneration
+            } else {
+                alarm.generation.takeIf { !alarm.isQuickAlarm && it > 0 } ?: 0
+            }
+            val restoreEpoch = rec.restoreEpoch.coerceAtLeast(0L)
+
+            if (needsStartRecovery) {
+                val existingPi = com.sysadmindoc.alarmclock.service.AlarmFireDismissContract
+                    .lookupLegacyWakeConfirmStartBroadcastPendingIntent(
+                        context = context,
+                        alarmId = rec.alarmId,
+                        scheduledAt = rec.scheduledAt,
+                        fireId = fireId,
+                        refireCount = rec.highestClaimedRefire
+                    )
+                if (trigger == RecoveryTrigger.REBOOT || existingPi == null) {
+                    val targetTrigger = (resolveOriginalDueAtMillis(rec, alarm) ?: nowMillis).coerceAtLeast(nowMillis)
+                    val scheduled = runCatching {
+                        com.sysadmindoc.alarmclock.domain.AlarmScheduler.scheduleLegacyWakeConfirmStartExactAlarm(
+                            context = context.applicationContext,
+                            alarmId = rec.alarmId,
+                            scheduledAt = rec.scheduledAt,
+                            fireId = fireId,
+                            refireCount = rec.highestClaimedRefire,
+                            stepToken = rec.stepToken,
+                            triggerAtMs = targetTrigger,
+                            showAlarmClockIcon = showAlarmClockIcon,
+                            expectedGeneration = expectedGeneration,
+                            restoreEpoch = restoreEpoch
+                        )
+                    }.getOrDefault(false)
+                    runCatching {
+                        alarmIncidentRepository?.record(
+                            alarmId = rec.alarmId,
+                            fireId = fireId,
+                            scheduledAt = rec.scheduledAt,
+                            type = AlarmIncidentEvent.TYPE_SCHEDULE,
+                            status = if (scheduled) AlarmIncidentEvent.STATUS_SUCCEEDED else AlarmIncidentEvent.STATUS_FAILED,
+                            reasonCode = if (scheduled) {
+                                "WAKE_CONFIRM_START_EXACT_RECOVERED_${trigger.name}"
+                            } else {
+                                "WAKE_CONFIRM_START_EXACT_RECOVERY_FAILED_${trigger.name}"
+                            },
+                            source = "WakeConfirmRecovery"
+                        )
+                    }
+                }
+            } else if (needsTimeoutRecovery) {
+                val existingPi = com.sysadmindoc.alarmclock.service.AlarmFireDismissContract
+                    .lookupLegacyWakeConfirmTimeoutBroadcastPendingIntent(
+                        context = context,
+                        alarmId = rec.alarmId,
+                        scheduledAt = rec.scheduledAt,
+                        fireId = fireId,
+                        refireCount = rec.highestClaimedRefire
+                    )
+                if (trigger == RecoveryTrigger.REBOOT || existingPi == null) {
+                    val targetTrigger = rec.promptDeadlineMillis.coerceAtLeast(nowMillis)
+                    val scheduled = runCatching {
+                        com.sysadmindoc.alarmclock.domain.AlarmScheduler.scheduleLegacyWakeConfirmTimeoutExactAlarm(
+                            context = context.applicationContext,
+                            alarmId = rec.alarmId,
+                            scheduledAt = rec.scheduledAt,
+                            fireId = fireId,
+                            refireCount = rec.highestClaimedRefire,
+                            stepToken = rec.stepToken,
+                            triggerAtMs = targetTrigger,
+                            showAlarmClockIcon = showAlarmClockIcon,
+                            expectedGeneration = expectedGeneration,
+                            restoreEpoch = restoreEpoch
+                        )
+                    }.getOrDefault(false)
+                    runCatching {
+                        alarmIncidentRepository?.record(
+                            alarmId = rec.alarmId,
+                            fireId = fireId,
+                            scheduledAt = rec.scheduledAt,
+                            type = AlarmIncidentEvent.TYPE_SCHEDULE,
+                            status = if (scheduled) AlarmIncidentEvent.STATUS_SUCCEEDED else AlarmIncidentEvent.STATUS_FAILED,
+                            reasonCode = if (scheduled) {
+                                "WAKE_CONFIRM_TIMEOUT_EXACT_RECOVERED_${trigger.name}"
+                            } else {
+                                "WAKE_CONFIRM_TIMEOUT_EXACT_RECOVERY_FAILED_${trigger.name}"
+                            },
+                            source = "WakeConfirmRecovery"
+                        )
+                    }
+                }
+            }
+        }
     }
 
     private fun commitAndVerify(context: Context, records: List<Record>): CommitResult.Failed? {

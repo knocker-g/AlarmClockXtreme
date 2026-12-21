@@ -323,6 +323,26 @@ class AlarmIncidentRepositoryTest {
             inserted.clear()
         }
 
+        override suspend fun countQuickOutputOrScheduleEvidence(
+            alarmId: Long,
+            scheduledAt: Long
+        ): Int = inserted.count {
+            it.alarmId == alarmId &&
+                it.scheduledAt == scheduledAt &&
+                (
+                    (it.type == AlarmIncidentEvent.TYPE_SCHEDULE &&
+                        it.status == AlarmIncidentEvent.STATUS_SUCCEEDED &&
+                        it.reasonCode.startsWith("QUICK_BOUNDED_LATE_REFIRE_")) ||
+                        (it.type == AlarmIncidentEvent.TYPE_BROADCAST && it.status == AlarmIncidentEvent.STATUS_RECEIVED) ||
+                        (it.type == AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE &&
+                            it.status in listOf(AlarmIncidentEvent.STATUS_REQUESTED, AlarmIncidentEvent.STATUS_SUCCEEDED)) ||
+                        (it.type == AlarmIncidentEvent.TYPE_NOTIFICATION &&
+                            it.status == AlarmIncidentEvent.STATUS_SUCCEEDED &&
+                            it.reasonCode == "ALARM_NOTIFICATION_POSTED") ||
+                        (it.type == AlarmIncidentEvent.TYPE_AUDIO && it.status == AlarmIncidentEvent.STATUS_SUCCEEDED)
+                    )
+        }
+
         private fun recent(limit: Int): List<AlarmIncidentEvent> {
             return inserted.sortedWith(
                 compareByDescending<AlarmIncidentEvent> { it.eventAt }

@@ -121,6 +121,7 @@ class WakeConfirmOccurrenceMigrationTest {
         context = ApplicationProvider.getApplicationContext()
         shadowOf(context as Application).grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
         org.robolectric.shadows.ShadowAlarmManager.setCanScheduleExactAlarms(true)
+        shadowOf(context.getSystemService(android.app.AlarmManager::class.java)).scheduledAlarms.clear()
         WorkManagerTestInitHelper.initializeTestWorkManager(context)
         AlarmServiceCallbackPolicy.resetState()
         AlarmService.activeAlarm.set(null)
@@ -202,8 +203,32 @@ class WakeConfirmOccurrenceMigrationTest {
         WakeConfirmOccurrenceStore.resetSeamsForTesting()
         AlarmServiceCallbackPolicy.resetState()
         AlarmService.activeAlarm.set(null)
+        val am = context.getSystemService(android.app.AlarmManager::class.java)
+        shadowOf(am).scheduledAlarms.forEach { it.operation?.let { pi -> am.cancel(pi) } }
+        org.robolectric.shadows.ShadowAlarmManager.setCanScheduleExactAlarms(true)
         gate.arbiter.clearForTesting()
         clearPrefs()
+    }
+
+    private fun deliverScheduledLegacyRefireAlarm(): Intent? {
+        val am = context.getSystemService(android.app.AlarmManager::class.java)
+        val shadowAm = shadowOf(am)
+        val scheduled = shadowAm.scheduledAlarms.firstOrNull {
+            shadowOf(it.operation).savedIntent.action == AlarmService.ACTION_LEGACY_WAKE_CHECK_REFIRE
+        } ?: return null
+        val piIntent = shadowOf(scheduled.operation).savedIntent
+        scheduled.operation?.let { am.cancel(it) }
+        com.sysadmindoc.alarmclock.receiver.testAlarmRepository = alarmRepository
+        com.sysadmindoc.alarmclock.receiver.testIncidentRepository = alarmIncidentRepository
+        com.sysadmindoc.alarmclock.receiver.outputAuthorityGateSeam = gate
+        try {
+            com.sysadmindoc.alarmclock.receiver.AlarmReceiver().onReceive(context, piIntent)
+        } finally {
+            com.sysadmindoc.alarmclock.receiver.testAlarmRepository = null
+            com.sysadmindoc.alarmclock.receiver.testIncidentRepository = null
+            com.sysadmindoc.alarmclock.receiver.outputAuthorityGateSeam = null
+        }
+        return shadowOf(context as Application).nextStartedService
     }
 
     private fun clearPrefs() {
@@ -483,19 +508,24 @@ class WakeConfirmOccurrenceMigrationTest {
     @Test
     fun `07 enqueue failure preserves durable stepToken and enqueueConfirmed=false and succeeds on retry`() = runBlocking {
         val service = createInjectedService()
+        org.robolectric.shadows.ShadowAlarmManager.setCanScheduleExactAlarms(false)
         io.mockk.mockkStatic(WorkManager::class)
         try {
             every { WorkManager.getInstance(any()) } throws IllegalStateException("Simulated WorkManager enqueue failure")
             runCatching { startAndDismiss(service, recurringAlarm, trig1) }
         } finally {
             io.mockk.unmockkStatic(WorkManager::class)
+            org.robolectric.shadows.ShadowAlarmManager.setCanScheduleExactAlarms(true)
         }
 
         val pendingRec = WakeConfirmOccurrenceStore.findRecord(context, 42L, trig1)
         assertNotNull("Durable DE WakeConfirm lineage MUST be committed BEFORE WorkManager enqueue", pendingRec)
-        assertFalse("enqueueConfirmed MUST remain false after failed enqueue", pendingRec!!.enqueueConfirmed)
+        assertFalse("enqueueConfirmed MUST remain false after failed start schedule", pendingRec!!.enqueueConfirmed)
         assertTrue("stepToken MUST remain durable for retry", pendingRec.stepToken.isNotBlank())
-        assertTrue(recordedIncidents.contains("WAKE_CONFIRM_ENQUEUE_FAILED_PENDING_RETRY"))
+        assertTrue(
+            "Start schedule failure MUST record explicit permission denied reason ($recordedIncidents)",
+            recordedIncidents.contains("WAKE_CONFIRM_START_EXACT_ALARM_PERMISSION_DENIED")
+        )
 
         // Retry outside locks using preserved stepToken
         assertTrue(WakeConfirmOccurrenceStore.retryPendingWakeConfirmEnqueue(context, recurringAlarm, trig1))
@@ -560,30 +590,30 @@ class WakeConfirmOccurrenceMigrationTest {
         val service = createInjectedService()
         startAndDismiss(service, recurringAlarm, trig1, refireCount = 0)
 
-        // Step 0 -> timeouts -> consumes stepToken -> requests refire 1
+        // Step 0 -> timeouts -> consumes stepToken -> schedules exact alarm -> AlarmReceiver starts refire 1
         val w0 = buildWorker(42L, trig1, refireCount = 0, confirmWaitMsOverride = 60L, pollIntervalMsOverride = 10L)
         assertEquals(ListenableWorker.Result.success(), w0.doWork())
-        val intent1 = shadowOf(context as Application).nextStartedService
+        val intent1 = deliverScheduledLegacyRefireAlarm()
         assertNotNull("Timeout at refireCount=0 MUST start refire 1", intent1)
-        assertEquals(1, intent1.getIntExtra(AlarmService.EXTRA_WAKE_CONFIRM_REFIRE_COUNT, -1))
+        assertEquals(1, intent1!!.getIntExtra(AlarmService.EXTRA_WAKE_CONFIRM_REFIRE_COUNT, -1))
 
         // Refire 1 dismissed -> refireCount=1 scheduled -> timeouts -> requests refire 2
         val svc1 = createInjectedService()
         startAndDismiss(svc1, recurringAlarm, trig1, refireCount = 1)
         val w1 = buildWorker(42L, trig1, refireCount = 1, confirmWaitMsOverride = 60L, pollIntervalMsOverride = 10L)
         assertEquals(ListenableWorker.Result.success(), w1.doWork())
-        val intent2 = shadowOf(context as Application).nextStartedService
+        val intent2 = deliverScheduledLegacyRefireAlarm()
         assertNotNull("Timeout at refireCount=1 MUST start refire 2", intent2)
-        assertEquals(2, intent2.getIntExtra(AlarmService.EXTRA_WAKE_CONFIRM_REFIRE_COUNT, -1))
+        assertEquals(2, intent2!!.getIntExtra(AlarmService.EXTRA_WAKE_CONFIRM_REFIRE_COUNT, -1))
 
         // Refire 2 dismissed -> refireCount=2 scheduled -> timeouts -> requests refire 3
         val svc2 = createInjectedService()
         startAndDismiss(svc2, recurringAlarm, trig1, refireCount = 2)
         val w2 = buildWorker(42L, trig1, refireCount = 2, confirmWaitMsOverride = 60L, pollIntervalMsOverride = 10L)
         assertEquals(ListenableWorker.Result.success(), w2.doWork())
-        val intent3 = shadowOf(context as Application).nextStartedService
+        val intent3 = deliverScheduledLegacyRefireAlarm()
         assertNotNull("Timeout at refireCount=2 MUST start refire 3", intent3)
-        assertEquals(3, intent3.getIntExtra(AlarmService.EXTRA_WAKE_CONFIRM_REFIRE_COUNT, -1))
+        assertEquals(3, intent3!!.getIntExtra(AlarmService.EXTRA_WAKE_CONFIRM_REFIRE_COUNT, -1))
 
         // Refire 3 dismissed -> refireCount=3 scheduled -> timeouts -> cap reached, NO refire 4
         val svc3 = createInjectedService()
@@ -591,6 +621,9 @@ class WakeConfirmOccurrenceMigrationTest {
         recordedIncidents.clear()
         val w3 = buildWorker(42L, trig1, refireCount = 3, confirmWaitMsOverride = 60L, pollIntervalMsOverride = 10L)
         assertEquals(ListenableWorker.Result.success(), w3.doWork())
+        val hasFourthRefire = shadowOf(context.getSystemService(android.app.AlarmManager::class.java))
+            .scheduledAlarms.any { shadowOf(it.operation).savedIntent.action == AlarmService.ACTION_LEGACY_WAKE_CHECK_REFIRE }
+        assertFalse("Cap 3 MUST NOT schedule a 4th refire exact alarm", hasFourthRefire)
         assertNull("Cap 3 MUST NOT start a 4th refire", shadowOf(context as Application).nextStartedService)
         assertTrue(recordedIncidents.contains("WAKE_CONFIRM_REFIRE_CAP_REACHED"))
     }
@@ -639,7 +672,7 @@ class WakeConfirmOccurrenceMigrationTest {
             pollIntervalMsOverride = 10L
         )
         assertEquals(ListenableWorker.Result.success(), worker1.doWork())
-        val firstIntent = shadowOf(context as Application).nextStartedService
+        val firstIntent = deliverScheduledLegacyRefireAlarm()
         assertNotNull("First execution must trigger refire 1", firstIntent)
 
         // Second execution reusing same stepToken MUST fail closed without duplicate refire
@@ -653,6 +686,9 @@ class WakeConfirmOccurrenceMigrationTest {
             pollIntervalMsOverride = 10L
         )
         assertEquals(ListenableWorker.Result.success(), replayWorker.doWork())
+        val hasReplayRefire = shadowOf(context.getSystemService(android.app.AlarmManager::class.java))
+            .scheduledAlarms.any { shadowOf(it.operation).savedIntent.action == AlarmService.ACTION_LEGACY_WAKE_CHECK_REFIRE }
+        assertFalse("Replayed stepToken MUST NOT schedule AlarmManager exact alarm", hasReplayRefire)
         assertNull("Replayed stepToken MUST NOT start AlarmService again", shadowOf(context as Application).nextStartedService)
         assertTrue(recordedIncidents.contains("WAKE_CONFIRM_UNAUTHORIZED"))
     }
@@ -668,7 +704,7 @@ class WakeConfirmOccurrenceMigrationTest {
         // Timeout worker 0 to advance DE lineage to highestClaimedRefire=1
         val w0 = buildWorker(55L, trig1, refireCount = 0, confirmWaitMsOverride = 60L, pollIntervalMsOverride = 10L)
         w0.doWork()
-        assertNotNull(shadowOf(context as Application).nextStartedService)
+        assertNotNull(deliverScheduledLegacyRefireAlarm())
 
         // Room now reflects disabled ONE_TIME alarm after handleAlarmFired()
         coEvery { alarmRepository.getById(55L) } returns oneShotDisabledAlarm
@@ -744,18 +780,42 @@ class WakeConfirmOccurrenceMigrationTest {
         awaitLatchWithIdle(snoozeDone)
 
         val infos1 = wm.getWorkInfosForUniqueWork(work1Name).get()
-        val infos2 = wm.getWorkInfosForUniqueWork(work2Name).get()
+        val shadowAm = shadowOf(context.getSystemService(android.app.AlarmManager::class.java))
         assertTrue(
             "Target occurrence trig1 WakeConfirm work MUST be cancelled on snooze (found $infos1)",
             infos1.isEmpty() || infos1.all { it.state == WorkInfo.State.CANCELLED }
+        )
+        assertNull(
+            "Target occurrence trig1 WakeConfirm start exact alarm MUST be cancelled on snooze",
+            com.sysadmindoc.alarmclock.service.AlarmFireDismissContract.lookupLegacyWakeConfirmStartBroadcastPendingIntent(
+                context,
+                42L,
+                trig1,
+                AlarmIncidentEvent.fireIdFor(42L, trig1),
+                0
+            )
         )
         assertTrue(
             "Target occurrence trig1 DE lineage MUST be marked cancelled on snooze",
             WakeConfirmOccurrenceStore.findRecord(context, 42L, trig1)!!.cancelled
         )
+        assertNotNull(
+            "Separate occurrence trig2 WakeConfirm start exact alarm MUST remain armed",
+            com.sysadmindoc.alarmclock.service.AlarmFireDismissContract.lookupLegacyWakeConfirmStartBroadcastPendingIntent(
+                context,
+                42L,
+                trig2,
+                AlarmIncidentEvent.fireIdFor(42L, trig2),
+                0
+            )
+        )
         assertTrue(
-            "Separate occurrence trig2 WakeConfirm work MUST remain ENQUEUED (found $infos2)",
-            infos2.any { it.state == WorkInfo.State.ENQUEUED }
+            "Separate occurrence trig2 WakeConfirm start alarm must remain in AlarmManager",
+            shadowAm.scheduledAlarms.any {
+                val i = shadowOf(it.operation).savedIntent
+                i.action == "com.sysadmindoc.alarmclock.ACTION_LEGACY_WAKE_CONFIRM_START" &&
+                    i.getLongExtra(AlarmScheduler.EXTRA_SCHEDULED_AT, -1L) == trig2
+            }
         )
         assertFalse(
             "Separate occurrence trig2 DE lineage MUST remain uncancelled",
@@ -770,13 +830,17 @@ class WakeConfirmOccurrenceMigrationTest {
         startAndDismiss(service, recurringAlarm, trig1)
         startAndDismiss(service, recurringAlarm, trig2)
 
-        val wm = WorkManager.getInstance(context)
-        val allTagInfos = wm.getWorkInfosByTag("wake_confirm_42").get()
-        val activeInfos = allTagInfos.filter { it.state == WorkInfo.State.ENQUEUED || it.state == WorkInfo.State.RUNNING }
+        val shadowAm = shadowOf(context.getSystemService(android.app.AlarmManager::class.java))
+        val startAlarms = shadowAm.scheduledAlarms.filter {
+            shadowOf(it.operation).savedIntent.action == "com.sysadmindoc.alarmclock.ACTION_LEGACY_WAKE_CONFIRM_START"
+        }
+        val scheduledTimes = startAlarms.map {
+            shadowOf(it.operation).savedIntent.getLongExtra(AlarmScheduler.EXTRA_SCHEDULED_AT, -1L)
+        }.toSet()
         assertEquals(
-            "Both trig1 and trig2 WakeConfirm workers must have distinct WorkManager entries without overwriting each other",
-            2,
-            activeInfos.size
+            "Both trig1 and trig2 WakeConfirm start exact alarms must exist distinctly without overwriting each other",
+            setOf(trig1, trig2),
+            scheduledTimes
         )
     }
 
@@ -788,11 +852,16 @@ class WakeConfirmOccurrenceMigrationTest {
         val service = createInjectedService()
         startAndDismiss(service, recurringAlarm, trig1)
 
-        val wm = WorkManager.getInstance(context)
-        val infos = wm.getWorkInfosByTag("wake_confirm_42").get()
-        assertTrue(
-            "Flag OFF dismiss must schedule WakeConfirm work without requiring OutputAuthorityGate enabled",
-            infos.any { it.state == WorkInfo.State.ENQUEUED }
+        val startPi = com.sysadmindoc.alarmclock.service.AlarmFireDismissContract.lookupLegacyWakeConfirmStartBroadcastPendingIntent(
+            context,
+            42L,
+            trig1,
+            AlarmIncidentEvent.fireIdFor(42L, trig1),
+            0
+        )
+        assertNotNull(
+            "Flag OFF dismiss must schedule exact WakeConfirm start alarm without requiring OutputAuthorityGate enabled",
+            startPi
         )
 
         // Pre-S5-D worker upgrade path: DE lineage absent, blank stepToken, Room dismiss present
@@ -861,9 +930,9 @@ class WakeConfirmOccurrenceMigrationTest {
             authorityGateOverride = gate
         )
         assertEquals(ListenableWorker.Result.success(), w0.doWork())
-        val refireIntent = shadowOf(context as Application).nextStartedService
+        val refireIntent = deliverScheduledLegacyRefireAlarm()
         assertNotNull("Flag ON refire MUST start AlarmService", refireIntent)
-        val refireNonce = refireIntent.getStringExtra(AlarmService.EXTRA_CLAIM_NONCE)
+        val refireNonce = refireIntent!!.getStringExtra(AlarmService.EXTRA_CLAIM_NONCE)
         assertFalse("Flag ON refire MUST carry reserved EXTRA_CLAIM_NONCE", refireNonce.isNullOrBlank())
 
         // confirmWakeAwake rejects before confirmOccurrence and authorizes after

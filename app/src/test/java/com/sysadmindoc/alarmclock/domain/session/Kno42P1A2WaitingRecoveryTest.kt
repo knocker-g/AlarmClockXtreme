@@ -912,4 +912,170 @@ class Kno42P1A2WaitingRecoveryTest {
         val postSession = sessionRepository.getSessionById(activeSession.sessionId)!!
         assertEquals(AlarmSessionState.WAKE_CHECK_ACTIVE.name, postSession.sessionState)
     }
+
+    @Test
+    fun `f58 boot reschedule worker recovers unexpired WAKE_CHECK_ACTIVE session by re-enqueuing timeout`() = runBlocking {
+        val alarm = insertTestAlarm(
+            id = 4407L,
+            repeatDays = setOf(DayOfWeek.SUNDAY),
+            wakeConfirmEnabled = true,
+            wakeConfirmDelayMinutes = 3
+        )
+        val (waiting, controller) = admitAndStopToWaiting(alarm, baseWallMs, baseElapsedMs)
+        controller.destroy()
+
+        val activateWall = waiting.refireEpochMs
+        val activateElapsed = baseElapsedMs + 180_000L
+        val deadlineElapsed = activateElapsed + 60_000L
+        val deadlineEpoch = activateWall + 60_000L
+
+        db.openHelper.writableDatabase.execSQL(
+            """
+            UPDATE alarm_sessions SET
+                sessionState = ?,
+                sessionVersion = ?,
+                wakeCheckDeadlineElapsedMs = ?,
+                wakeCheckDeadlineEpochMs = ?,
+                wakeCheckBootCount = ?
+            WHERE sessionId = ?
+            """.trimIndent(),
+            arrayOf<Any>(
+                AlarmSessionState.WAKE_CHECK_ACTIVE.name,
+                waiting.sessionVersion + 1L,
+                deadlineElapsed,
+                deadlineEpoch,
+                baseBootCount,
+                waiting.sessionId
+            )
+        )
+        val activeSession = sessionRepository.getSessionById(waiting.sessionId)!!
+        enqueuedRequests.clear()
+
+        val worker = TestListenableWorkerBuilder<BootRescheduleWorker>(context)
+            .setWorkerFactory(object : WorkerFactory() {
+                override fun createWorker(
+                    appContext: Context,
+                    workerClassName: String,
+                    workerParameters: WorkerParameters
+                ): ListenableWorker = BootRescheduleWorker(
+                    context = appContext,
+                    workerParams = workerParameters,
+                    alarmScheduler = buildRealScheduler(),
+                    alarmRepository = alarmRepository,
+                    sessionRuntimeBridgeAuthority = activeAuthority,
+                    alarmSessionRepository = sessionRepository,
+                    alarmSessionTransitionEngine = AlarmSessionTransitionEngine(sessionRepository),
+                    alarmSessionRuntimeBridge = activeBridge,
+                    scheduleAuthorityOwnerProvider = javax.inject.Provider {
+                        ScheduleAuthorityOwner(
+                            authorityDao = db.scheduleAuthorityDao(),
+                            mainSlotApplier = MainSlotApplier { true },
+                            exactPermissionChecker = { true }
+                        )
+                    },
+                    preferencesManager = appEntryPoint.preferencesManager()
+                )
+            })
+            .build()
+        worker.allowPartialCanonicalTestHarness = true
+        worker.testCanonicalBridgeAuthorityOverride = activeAuthority
+        worker.canonicalWallClockProvider = { activateWall + 20_000L }
+        worker.canonicalElapsedRealtimeProvider = { activateElapsed + 20_000L }
+        worker.canonicalBootCountProvider = { baseBootCount }
+
+        val result = worker.doWork()
+        assertEquals(ListenableWorker.Result.success(), result)
+
+        val expectedCycleKey = WakeConfirmWorker.canonicalCycleKey(activeSession.sessionId, activeSession.sessionVersion)
+        val timeoutReq = enqueuedRequests.firstOrNull { it.first == "${expectedCycleKey}_timeout" }
+        assertNotNull("BootRescheduleWorker must re-enqueue _timeout work for unexpired WAKE_CHECK_ACTIVE session", timeoutReq)
+
+        val postSession = sessionRepository.getSessionById(activeSession.sessionId)!!
+        assertEquals(AlarmSessionState.WAKE_CHECK_ACTIVE.name, postSession.sessionState)
+        assertEquals(activeSession.sessionVersion, postSession.sessionVersion)
+    }
+
+    @Test
+    fun `f58 boot reschedule worker transitions expired WAKE_CHECK_ACTIVE session to FIRING via WakeCheckTimeout`() = runBlocking {
+        val alarm = insertTestAlarm(
+            id = 4408L,
+            repeatDays = setOf(DayOfWeek.MONDAY),
+            wakeConfirmEnabled = true,
+            wakeConfirmDelayMinutes = 3
+        )
+        val (waiting, controller) = admitAndStopToWaiting(alarm, baseWallMs, baseElapsedMs)
+        controller.destroy()
+
+        val activateWall = waiting.refireEpochMs
+        val activateElapsed = baseElapsedMs + 180_000L
+        val deadlineElapsed = activateElapsed + 60_000L
+        val deadlineEpoch = activateWall + 60_000L
+
+        db.openHelper.writableDatabase.execSQL(
+            """
+            UPDATE alarm_sessions SET
+                sessionState = ?,
+                sessionVersion = ?,
+                wakeCheckDeadlineElapsedMs = ?,
+                wakeCheckDeadlineEpochMs = ?,
+                wakeCheckBootCount = ?
+            WHERE sessionId = ?
+            """.trimIndent(),
+            arrayOf<Any>(
+                AlarmSessionState.WAKE_CHECK_ACTIVE.name,
+                waiting.sessionVersion + 1L,
+                deadlineElapsed,
+                deadlineEpoch,
+                baseBootCount,
+                waiting.sessionId
+            )
+        )
+        val activeSession = sessionRepository.getSessionById(waiting.sessionId)!!
+        enqueuedRequests.clear()
+
+        val worker = TestListenableWorkerBuilder<BootRescheduleWorker>(context)
+            .setWorkerFactory(object : WorkerFactory() {
+                override fun createWorker(
+                    appContext: Context,
+                    workerClassName: String,
+                    workerParameters: WorkerParameters
+                ): ListenableWorker = BootRescheduleWorker(
+                    context = appContext,
+                    workerParams = workerParameters,
+                    alarmScheduler = buildRealScheduler(),
+                    alarmRepository = alarmRepository,
+                    sessionRuntimeBridgeAuthority = activeAuthority,
+                    alarmSessionRepository = sessionRepository,
+                    alarmSessionTransitionEngine = AlarmSessionTransitionEngine(sessionRepository),
+                    alarmSessionRuntimeBridge = activeBridge,
+                    scheduleAuthorityOwnerProvider = javax.inject.Provider {
+                        ScheduleAuthorityOwner(
+                            authorityDao = db.scheduleAuthorityDao(),
+                            mainSlotApplier = MainSlotApplier { true },
+                            exactPermissionChecker = { true }
+                        )
+                    },
+                    preferencesManager = appEntryPoint.preferencesManager()
+                )
+            })
+            .build()
+        worker.allowPartialCanonicalTestHarness = true
+        worker.testCanonicalBridgeAuthorityOverride = activeAuthority
+        worker.canonicalWallClockProvider = { deadlineEpoch + 5_000L }
+        worker.canonicalElapsedRealtimeProvider = { deadlineElapsed + 5_000L }
+        worker.canonicalBootCountProvider = { baseBootCount }
+
+        val result = worker.doWork()
+        assertEquals(ListenableWorker.Result.success(), result)
+
+        val summary = worker.lastCanonicalRecoverySummary
+        assertNotNull(summary)
+        assertEquals(0, summary!!.sessionCasFailedCount)
+        assertTrue(summary.sessionCasSucceededCount >= 1)
+
+        val postSession = sessionRepository.getSessionById(activeSession.sessionId)!!
+        assertEquals(AlarmSessionState.FIRING.name, postSession.sessionState)
+        assertEquals(activeSession.sessionVersion + 1L, postSession.sessionVersion)
+        assertEquals("RUNNING", postSession.fgTimerState)
+    }
 }

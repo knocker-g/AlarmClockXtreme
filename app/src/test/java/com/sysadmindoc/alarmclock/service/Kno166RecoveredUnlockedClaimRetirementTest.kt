@@ -725,6 +725,147 @@ class Kno166RecoveredUnlockedClaimRetirementTest {
         }
     }
 
+    // R01d: Snooze refire -> WAKE_CHECK_WAITING clears stale service nonce -> ACTION_WAKE_UP in same service retires snooze claim via canonical witness
+    @Test
+    fun R01d_snoozeRefireThenWakeCheckWaiting_clearsStaleNonce_andWakeUpInSameServiceRetiresClaim() = runBlocking {
+        var nowWall = baseWallMs
+        var nowElapsed = baseElapsedMs
+        val alarmA = saveTestAlarm(
+            alarmId = 98_093L,
+            nextTriggerTime = nowWall,
+            repeating = false,
+            wakeConfirmEnabled = true
+        )
+        val fireA = AlarmFireDismissContract.fireId(alarmA.id, nowWall)
+        val nonceInitial = reserveUnlockedNormalClaimOrThrow(alarmA.id, nowWall, "unlocked-r01d-init")
+
+        val (controller1, svc1) = buildService(clockProvider = { Triple(nowWall, nowElapsed, baseBootCount) })
+        val l1 = CompletableDeferred<Unit>()
+        svc1.testStartAlarmCompletionLatch = l1
+        svc1.onStartCommand(
+            AlarmFireDismissContract.startServiceIntent(
+                context, alarmA.id, nowWall, fireA, restoreEpoch = 7L, expectedGeneration = 1
+            ).apply {
+                putExtra(AlarmService.EXTRA_UNLOCKED_CLAIM_NONCE, nonceInitial)
+            },
+            0, 1
+        )
+        awaitLatch(l1)
+
+        val firingEnv1 = AlarmService.activeCanonicalEnvelope.value!!
+        nowWall += 2_000L
+        nowElapsed += 2_000L
+        val snoozeLatch = CompletableDeferred<Unit>()
+        svc1.testOnSnoozeActionCompletionLatch = snoozeLatch
+        svc1.onStartCommand(
+            AlarmFireDismissContract.snoozeServiceIntent(
+                context = context,
+                alarmId = alarmA.id,
+                scheduledAt = baseWallMs,
+                fireId = fireA,
+                snoozeAtMillis = nowWall + 300_000L,
+                canonicalEnvelope = firingEnv1
+            ),
+            0, 2
+        )
+        awaitLatch(snoozeLatch)
+        controller1.destroy()
+
+        val snoozedSession = sessionRepository.getSessionById(firingEnv1.sessionId)!!
+        assertEquals(AlarmSessionState.SNOOZED.name, snoozedSession.sessionState)
+        val snoozeAt = snoozedSession.refireEpochMs
+        assertTrue(snoozeAt > baseWallMs)
+
+        // Advance to snooze refire and reserve snooze DE claim
+        nowWall = snoozeAt
+        nowElapsed = baseElapsedMs + (snoozeAt - baseWallMs)
+        val snoozeIssueToken = activeBridge.findActiveSnoozeTokenForSession(snoozedSession)
+        val nonceSnooze = reserveUnlockedNormalClaimOrThrow(alarmA.id, snoozeAt, "unlocked-r01d-snooze")
+        val (controller2, svc2) = buildService(clockProvider = { Triple(nowWall, nowElapsed, baseBootCount) })
+        try {
+            val l2 = CompletableDeferred<Unit>()
+            svc2.testStartAlarmCompletionLatch = l2
+            svc2.onStartCommand(
+                AlarmFireDismissContract.startServiceIntent(
+                    context,
+                    alarmA.id,
+                    snoozeAt,
+                    fireA,
+                    restoreEpoch = 7L,
+                    expectedGeneration = 1,
+                    issueToken = snoozeIssueToken
+                ).apply {
+                    putExtra(AlarmService.EXTRA_UNLOCKED_CLAIM_NONCE, nonceSnooze)
+                },
+                0, 3
+            )
+            awaitLatch(l2)
+
+            val firingEnv2 = AlarmService.activeCanonicalEnvelope.value!!
+            nowWall += 2_000L
+            nowElapsed += 2_000L
+            val dLatch = CompletableDeferred<Unit>()
+            setFieldIfPresent(svc2, "testOnDismissActionCompletionLatch", dLatch)
+            svc2.onStartCommand(
+                AlarmFireDismissContract.dismissServiceIntent(
+                    context = context,
+                    alarmId = alarmA.id,
+                    scheduledAt = baseWallMs,
+                    fireId = fireA,
+                    canonicalEnvelope = firingEnv2
+                ),
+                0, 4
+            )
+            awaitLatch(dLatch)
+
+            val waiting = sessionRepository.getSessionById(firingEnv2.sessionId)!!
+            assertEquals(AlarmSessionState.WAKE_CHECK_WAITING.name, waiting.sessionState)
+            assertNull(
+                "WAKE_CHECK_WAITING transition must clear stale in-memory unlocked claim nonce on AlarmService",
+                svc2.currentUnlockedClaimNonce
+            )
+
+            nowWall += 180_000L
+            nowElapsed += 180_000L
+            val activateWorker = buildWakeConfirmWorker(
+                sessionId = waiting.sessionId,
+                phase = WakeConfirmWorker.PHASE_ACTIVATE,
+                version = waiting.sessionVersion,
+                wallClock = { nowWall },
+                elapsedClock = { nowElapsed }
+            )
+            assertEquals(ListenableWorker.Result.success(), activateWorker.doWork())
+            val activeEnv = AlarmService.activeCanonicalEnvelope.value!!
+
+            // Dispatch ACTION_WAKE_UP into the SAME live service instance with baseWallMs
+            nowWall += 5_000L
+            nowElapsed += 5_000L
+            val wLatch = CompletableDeferred<Unit>()
+            svc2.testOnWakeUpActionCompletionLatch = wLatch
+            svc2.onStartCommand(
+                AlarmFireDismissContract.wakeUpServiceIntent(
+                    context = context,
+                    alarmId = alarmA.id,
+                    scheduledAt = baseWallMs,
+                    fireId = fireA,
+                    canonicalEnvelope = activeEnv,
+                    actionRequestId = "wake-r01d"
+                ),
+                0, 5
+            )
+            awaitLatch(wLatch)
+
+            val completed = sessionRepository.getSessionById(waiting.sessionId)!!
+            assertEquals(AlarmSessionState.COMPLETED.name, completed.sessionState)
+            assertTrue(
+                "R01d: ACTION_WAKE_UP in same service must retire snooze unlocked claim via canonical witness",
+                inspectUnlockedRecords().none { it.alarmId == alarmA.id }
+            )
+        } finally {
+            controller2.destroy()
+        }
+    }
+
     // R02: LIFO preemption & promotion resets currentUnlockedClaimNonce = null; dismissing B and A retires both claims
     @Test
     fun R02_lifoPreemptionAndPromotion_clearsNonceAndDismissRetiresBothClaims() = runBlocking {
