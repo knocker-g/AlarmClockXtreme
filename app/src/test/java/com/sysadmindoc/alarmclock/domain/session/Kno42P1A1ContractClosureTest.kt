@@ -653,8 +653,17 @@ class Kno42P1A1ContractClosureTest {
         ).doWork()
         assertEquals(ListenableWorker.Result.success(), actRes)
         val activeWc = sessionRepository.getSessionById(waiting.sessionId)!!
+        val notifTag = WakeConfirmWorker.canonicalNotificationTag(activeWc.sessionId, activeWc.sessionVersion)
+        val notifId = WakeConfirmWorker.canonicalNotificationId(activeWc.sessionId, activeWc.sessionVersion)
         val nm = context.getSystemService(NotificationManager::class.java)
-        assertEquals(1, shadowOf(nm).allNotifications.size)
+        val shadowNm = shadowOf(nm)
+        val activatedNotification = shadowNm.getNotification(notifTag, notifId)
+        assertNotNull("Wake check notification must be posted for active cycle", activatedNotification)
+        assertEquals(WakeConfirmWorker.CHANNEL_WAKE_CONFIRM, activatedNotification!!.channelId)
+        val wakeCheckNotifsAfterActivate = shadowNm.allNotifications.filter {
+            it.channelId == WakeConfirmWorker.CHANNEL_WAKE_CONFIRM
+        }
+        assertEquals(1, wakeCheckNotifsAfterActivate.size)
 
         // Early PHASE_TIMEOUT (20s before wakeCheckDeadlineEpochMs) -> preserves prompt & reschedules timeout
         enqueuedRequests.clear()
@@ -670,10 +679,19 @@ class Kno42P1A1ContractClosureTest {
             AlarmSessionState.WAKE_CHECK_ACTIVE.name,
             sessionRepository.getSessionById(waiting.sessionId)!!.sessionState
         )
+        val preservedNotification = shadowNm.getNotification(notifTag, notifId)
+        assertNotNull(
+            "Early timeout callback MUST preserve canonical Wake Check notification prompt",
+            preservedNotification
+        )
+        assertEquals(WakeConfirmWorker.CHANNEL_WAKE_CONFIRM, preservedNotification!!.channelId)
+        val wakeCheckNotifsAfterEarlyTimeout = shadowNm.allNotifications.filter {
+            it.channelId == WakeConfirmWorker.CHANNEL_WAKE_CONFIRM
+        }
         assertEquals(
             "Early timeout callback MUST preserve canonical Wake Check notification prompt",
             1,
-            shadowOf(nm).allNotifications.size
+            wakeCheckNotifsAfterEarlyTimeout.size
         )
         assertEquals(
             "${WakeConfirmWorker.canonicalCycleKey(activeWc.sessionId, activeWc.sessionVersion)}_timeout",
