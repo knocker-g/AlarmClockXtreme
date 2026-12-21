@@ -110,6 +110,8 @@ class WakeConfirmRecoveryClosureTest {
     fun setUp() {
         context = ApplicationProvider.getApplicationContext()
         shadowOf(context as Application).grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
+        org.robolectric.shadows.ShadowAlarmManager.setCanScheduleExactAlarms(true)
+        shadowOf(context.getSystemService(android.app.AlarmManager::class.java)).scheduledAlarms.clear()
         val userManager = context.getSystemService(UserManager::class.java)
         shadowOf(userManager).setUserUnlocked(true)
         WorkManagerTestInitHelper.initializeTestWorkManager(context)
@@ -158,6 +160,7 @@ class WakeConfirmRecoveryClosureTest {
 
     @After
     fun tearDown() {
+        shadowOf(context.getSystemService(android.app.AlarmManager::class.java)).scheduledAlarms.clear()
         WakeConfirmOccurrenceStore.resetSeamsForTesting()
         clearPrefs()
     }
@@ -680,7 +683,21 @@ class WakeConfirmRecoveryClosureTest {
             shadowOf(nm).getNotification(targetId)
         )
 
-        // 12c: Flag OFF refire compatibility — must start AlarmService with refireCount=1
+        // 12c: Flag OFF refire compatibility — schedules exact alarm -> AlarmReceiver starts AlarmService with refireCount=1
+        val shadowAm = shadowOf(context.getSystemService(android.app.AlarmManager::class.java))
+        val scheduled = shadowAm.nextScheduledAlarm
+        assertNotNull("Flag OFF WakeConfirm timeout MUST schedule exact alarm for refire #1", scheduled)
+        val piIntent = shadowOf(scheduled!!.operation).savedIntent
+        assertEquals(AlarmService.ACTION_LEGACY_WAKE_CHECK_REFIRE, piIntent.action)
+        shadowAm.scheduledAlarms.clear()
+        com.sysadmindoc.alarmclock.receiver.testAlarmRepository = alarmRepository
+        com.sysadmindoc.alarmclock.receiver.testIncidentRepository = alarmIncidentRepository
+        try {
+            com.sysadmindoc.alarmclock.receiver.AlarmReceiver().onReceive(context, piIntent)
+        } finally {
+            com.sysadmindoc.alarmclock.receiver.testAlarmRepository = null
+            com.sysadmindoc.alarmclock.receiver.testIncidentRepository = null
+        }
         val startedIntent = shadowOf(context as Application).nextStartedService
         assertNotNull("Flag OFF WakeConfirm timeout MUST start AlarmService for refire #1", startedIntent)
         assertEquals(AlarmService.ACTION_START_ALARM, startedIntent.action)

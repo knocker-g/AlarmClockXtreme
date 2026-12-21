@@ -1103,7 +1103,10 @@ class Kno42P1A1ContractClosureTest {
             scheduledAt = alarm.nextTriggerTime,
             fireId = waiting.fireId,
             sessionId = waiting.sessionId,
-            cycleVersion = waiting.sessionVersion // waiting, NOT firing!
+            cycleVersion = waiting.sessionVersion, // waiting, NOT firing!
+            generation = waiting.generation,
+            revision = waiting.revision,
+            occurrenceKey = waiting.occurrenceKey
         )
         staleServiceCtrl.withIntent(staleRefireIntent).startCommand(0, 1)
         val fgNotification: Notification? = shadowOf(staleSvc).lastForegroundNotification

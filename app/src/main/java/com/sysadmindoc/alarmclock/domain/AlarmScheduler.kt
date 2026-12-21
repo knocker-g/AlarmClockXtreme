@@ -479,6 +479,463 @@ class AlarmScheduler @Inject constructor(
                 }
             }
         }
+
+        @org.jetbrains.annotations.VisibleForTesting
+        internal var testWakeCheckRefireOsScheduleOverride: ((PendingIntent, Long, Boolean) -> Unit)? = null
+
+        internal fun canScheduleExactAlarms(
+            context: Context,
+            alarmManagerOverride: AlarmManager? = null
+        ): Boolean {
+            val am = alarmManagerOverride ?: context.getSystemService(AlarmManager::class.java) ?: return false
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                am.canScheduleExactAlarms()
+            } else {
+                true
+            }
+        }
+
+        internal fun createShowIntent(context: Context, alarmId: Long): PendingIntent {
+            val launch = context.packageManager.getLaunchIntentForPackage(context.packageName)
+                ?: Intent().setClassName(
+                    context.packageName,
+                    "com.sysadmindoc.alarmclock.MainActivity"
+                ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+            return PendingIntent.getActivity(
+                context,
+                alarmId.toInt(),
+                launch,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        }
+
+        internal fun scheduleWakeCheckRefireExactAlarm(
+            context: Context,
+            session: com.sysadmindoc.alarmclock.data.local.entity.AlarmSessionEntity,
+            triggerAtMs: Long,
+            showAlarmClockIcon: Boolean
+        ): Boolean {
+            if (session.sessionId.isBlank() ||
+                session.sessionVersion <= 0L ||
+                session.generation < 0 ||
+                session.revision < 0 ||
+                session.occurrenceKey.isBlank() ||
+                session.alarmId <= 0L ||
+                session.canonicalBaseTriggerMs <= 0L ||
+                session.fireId.isBlank() ||
+                triggerAtMs <= 0L
+            ) {
+                return false
+            }
+            if (!canScheduleExactAlarms(context)) {
+                return false
+            }
+            val preExisting = com.sysadmindoc.alarmclock.service.AlarmFireDismissContract.lookupWakeCheckRefireBroadcastPendingIntent(
+                context = context,
+                alarmId = session.alarmId,
+                scheduledAt = session.canonicalBaseTriggerMs,
+                fireId = session.fireId,
+                sessionId = session.sessionId,
+                cycleVersion = session.sessionVersion,
+                generation = session.generation,
+                revision = session.revision,
+                occurrenceKey = session.occurrenceKey
+            )
+            val pendingIntent = com.sysadmindoc.alarmclock.service.AlarmFireDismissContract.wakeCheckRefireBroadcastPendingIntent(
+                context = context,
+                alarmId = session.alarmId,
+                scheduledAt = session.canonicalBaseTriggerMs,
+                fireId = session.fireId,
+                sessionId = session.sessionId,
+                cycleVersion = session.sessionVersion,
+                generation = session.generation,
+                revision = session.revision,
+                occurrenceKey = session.occurrenceKey
+            )
+            return try {
+                val scheduled = scheduleExactBroadcastPendingIntent(
+                    context = context,
+                    alarmId = session.alarmId,
+                    pendingIntent = pendingIntent,
+                    triggerAtMs = triggerAtMs,
+                    showAlarmClockIcon = showAlarmClockIcon
+                )
+                if (!scheduled && preExisting == null) {
+                    pendingIntent.cancel()
+                }
+                scheduled
+            } catch (t: Throwable) {
+                if (preExisting == null) {
+                    runCatching { pendingIntent.cancel() }
+                }
+                throw t
+            }
+        }
+
+        internal fun scheduleLegacyWakeCheckRefireExactAlarm(
+            context: Context,
+            alarmId: Long,
+            scheduledAt: Long,
+            fireId: String,
+            refireCount: Int,
+            triggerAtMs: Long,
+            showAlarmClockIcon: Boolean,
+            expectedGeneration: Int = 0,
+            restoreEpoch: Long = 0L
+        ): Boolean {
+            if (alarmId <= 0L ||
+                scheduledAt <= 0L ||
+                refireCount !in 1..com.sysadmindoc.alarmclock.worker.WakeConfirmWorker.MAX_REFIRES ||
+                triggerAtMs <= 0L
+            ) {
+                return false
+            }
+            val resolvedFireId = fireId.ifBlank { AlarmIncidentEvent.fireIdFor(alarmId, scheduledAt) }
+            val pendingIntent = com.sysadmindoc.alarmclock.service.AlarmFireDismissContract.legacyWakeCheckRefireBroadcastPendingIntent(
+                context = context,
+                alarmId = alarmId,
+                scheduledAt = scheduledAt,
+                fireId = resolvedFireId,
+                refireCount = refireCount,
+                expectedGeneration = expectedGeneration,
+                restoreEpoch = restoreEpoch
+            )
+            return scheduleExactBroadcastPendingIntent(
+                context = context,
+                alarmId = alarmId,
+                pendingIntent = pendingIntent,
+                triggerAtMs = triggerAtMs,
+                showAlarmClockIcon = showAlarmClockIcon
+            )
+        }
+
+        private fun scheduleExactBroadcastPendingIntent(
+            context: Context,
+            alarmId: Long,
+            pendingIntent: PendingIntent,
+            triggerAtMs: Long,
+            showAlarmClockIcon: Boolean
+        ): Boolean {
+            if (!canScheduleExactAlarms(context)) {
+                return false
+            }
+            val override = testWakeCheckRefireOsScheduleOverride
+            if (override != null) {
+                override.invoke(pendingIntent, triggerAtMs, showAlarmClockIcon)
+                return true
+            }
+            val am = context.getSystemService(AlarmManager::class.java) ?: return false
+            if (showAlarmClockIcon) {
+                am.setAlarmClock(
+                    AlarmManager.AlarmClockInfo(triggerAtMs, createShowIntent(context, alarmId)),
+                    pendingIntent
+                )
+            } else {
+                am.setExactAndAllowWhileIdle(
+                    AlarmManager.RTC_WAKEUP,
+                    triggerAtMs,
+                    pendingIntent
+                )
+            }
+            return true
+        }
+
+        internal fun cancelWakeCheckRefireExactAlarm(
+            context: Context,
+            session: com.sysadmindoc.alarmclock.data.local.entity.AlarmSessionEntity
+        ): Boolean {
+            if (session.sessionId.isBlank() ||
+                session.sessionVersion <= 0L ||
+                session.generation < 0 ||
+                session.revision < 0 ||
+                session.occurrenceKey.isBlank() ||
+                session.alarmId <= 0L ||
+                session.canonicalBaseTriggerMs <= 0L ||
+                session.fireId.isBlank()
+            ) {
+                return true
+            }
+            val pendingIntent = com.sysadmindoc.alarmclock.service.AlarmFireDismissContract.lookupWakeCheckRefireBroadcastPendingIntent(
+                context = context,
+                alarmId = session.alarmId,
+                scheduledAt = session.canonicalBaseTriggerMs,
+                fireId = session.fireId,
+                sessionId = session.sessionId,
+                cycleVersion = session.sessionVersion,
+                generation = session.generation,
+                revision = session.revision,
+                occurrenceKey = session.occurrenceKey
+            ) ?: return true
+            val am = context.getSystemService(AlarmManager::class.java) ?: return false
+            return try {
+                am.cancel(pendingIntent)
+                pendingIntent.cancel()
+                true
+            } catch (e: Exception) {
+                Log.e("AlarmScheduler", "cancelWakeCheckRefireExactAlarm failed for session ${session.sessionId}", e)
+                false
+            }
+        }
+
+        internal fun cancelLegacyWakeCheckRefireExactAlarm(
+            context: Context,
+            alarmId: Long,
+            scheduledAt: Long,
+            fireId: String,
+            refireCount: Int
+        ): Boolean {
+            if (alarmId <= 0L ||
+                scheduledAt <= 0L ||
+                refireCount !in 1..com.sysadmindoc.alarmclock.worker.WakeConfirmWorker.MAX_REFIRES
+            ) {
+                return true
+            }
+            val resolvedFireId = fireId.ifBlank { AlarmIncidentEvent.fireIdFor(alarmId, scheduledAt) }
+            val pendingIntent = com.sysadmindoc.alarmclock.service.AlarmFireDismissContract.lookupLegacyWakeCheckRefireBroadcastPendingIntent(
+                context = context,
+                alarmId = alarmId,
+                scheduledAt = scheduledAt,
+                fireId = resolvedFireId,
+                refireCount = refireCount
+            ) ?: return true
+            val am = context.getSystemService(AlarmManager::class.java) ?: return false
+            return try {
+                am.cancel(pendingIntent)
+                pendingIntent.cancel()
+                true
+            } catch (e: Exception) {
+                Log.e(
+                    "AlarmScheduler",
+                    "cancelLegacyWakeCheckRefireExactAlarm failed for ($alarmId, $scheduledAt, r=$refireCount)",
+                    e
+                )
+                false
+            }
+        }
+
+        internal fun scheduleLegacyWakeConfirmStartExactAlarm(
+            context: Context,
+            alarmId: Long,
+            scheduledAt: Long,
+            fireId: String,
+            refireCount: Int,
+            stepToken: String,
+            triggerAtMs: Long,
+            showAlarmClockIcon: Boolean,
+            expectedGeneration: Int = 0,
+            restoreEpoch: Long = 0L
+        ): Boolean {
+            if (alarmId <= 0L ||
+                scheduledAt <= 0L ||
+                refireCount !in 0..com.sysadmindoc.alarmclock.worker.WakeConfirmWorker.MAX_REFIRES ||
+                triggerAtMs <= 0L
+            ) {
+                return false
+            }
+            val resolvedFireId = fireId.ifBlank { AlarmIncidentEvent.fireIdFor(alarmId, scheduledAt) }
+            val pendingIntent = com.sysadmindoc.alarmclock.service.AlarmFireDismissContract.legacyWakeConfirmStartBroadcastPendingIntent(
+                context = context,
+                alarmId = alarmId,
+                scheduledAt = scheduledAt,
+                fireId = resolvedFireId,
+                refireCount = refireCount,
+                stepToken = stepToken,
+                expectedGeneration = expectedGeneration,
+                restoreEpoch = restoreEpoch
+            )
+            return scheduleExactBroadcastPendingIntent(
+                context = context,
+                alarmId = alarmId,
+                pendingIntent = pendingIntent,
+                triggerAtMs = triggerAtMs,
+                showAlarmClockIcon = showAlarmClockIcon
+            )
+        }
+
+        internal fun scheduleLegacyWakeConfirmTimeoutExactAlarm(
+            context: Context,
+            alarmId: Long,
+            scheduledAt: Long,
+            fireId: String,
+            refireCount: Int,
+            stepToken: String,
+            triggerAtMs: Long,
+            showAlarmClockIcon: Boolean,
+            expectedGeneration: Int = 0,
+            restoreEpoch: Long = 0L
+        ): Boolean {
+            if (alarmId <= 0L ||
+                scheduledAt <= 0L ||
+                refireCount !in 0..com.sysadmindoc.alarmclock.worker.WakeConfirmWorker.MAX_REFIRES ||
+                triggerAtMs <= 0L
+            ) {
+                return false
+            }
+            val resolvedFireId = fireId.ifBlank { AlarmIncidentEvent.fireIdFor(alarmId, scheduledAt) }
+            val pendingIntent = com.sysadmindoc.alarmclock.service.AlarmFireDismissContract.legacyWakeConfirmTimeoutBroadcastPendingIntent(
+                context = context,
+                alarmId = alarmId,
+                scheduledAt = scheduledAt,
+                fireId = resolvedFireId,
+                refireCount = refireCount,
+                stepToken = stepToken,
+                expectedGeneration = expectedGeneration,
+                restoreEpoch = restoreEpoch
+            )
+            return scheduleExactBroadcastPendingIntent(
+                context = context,
+                alarmId = alarmId,
+                pendingIntent = pendingIntent,
+                triggerAtMs = triggerAtMs,
+                showAlarmClockIcon = showAlarmClockIcon
+            )
+        }
+
+        internal fun cancelLegacyWakeConfirmStartExactAlarm(
+            context: Context,
+            alarmId: Long,
+            scheduledAt: Long,
+            fireId: String,
+            refireCount: Int
+        ): Boolean {
+            if (alarmId <= 0L ||
+                scheduledAt <= 0L ||
+                refireCount !in 0..com.sysadmindoc.alarmclock.worker.WakeConfirmWorker.MAX_REFIRES
+            ) {
+                return true
+            }
+            val resolvedFireId = fireId.ifBlank { AlarmIncidentEvent.fireIdFor(alarmId, scheduledAt) }
+            val pendingIntent = com.sysadmindoc.alarmclock.service.AlarmFireDismissContract.lookupLegacyWakeConfirmStartBroadcastPendingIntent(
+                context = context,
+                alarmId = alarmId,
+                scheduledAt = scheduledAt,
+                fireId = resolvedFireId,
+                refireCount = refireCount
+            ) ?: return true
+            val am = context.getSystemService(AlarmManager::class.java) ?: return false
+            return try {
+                am.cancel(pendingIntent)
+                pendingIntent.cancel()
+                true
+            } catch (e: Exception) {
+                Log.e(
+                    "AlarmScheduler",
+                    "cancelLegacyWakeConfirmStartExactAlarm failed for ($alarmId, $scheduledAt, r=$refireCount)",
+                    e
+                )
+                false
+            }
+        }
+
+        internal fun cancelLegacyWakeConfirmTimeoutExactAlarm(
+            context: Context,
+            alarmId: Long,
+            scheduledAt: Long,
+            fireId: String,
+            refireCount: Int
+        ): Boolean {
+            if (alarmId <= 0L ||
+                scheduledAt <= 0L ||
+                refireCount !in 0..com.sysadmindoc.alarmclock.worker.WakeConfirmWorker.MAX_REFIRES
+            ) {
+                return true
+            }
+            val resolvedFireId = fireId.ifBlank { AlarmIncidentEvent.fireIdFor(alarmId, scheduledAt) }
+            val pendingIntent = com.sysadmindoc.alarmclock.service.AlarmFireDismissContract.lookupLegacyWakeConfirmTimeoutBroadcastPendingIntent(
+                context = context,
+                alarmId = alarmId,
+                scheduledAt = scheduledAt,
+                fireId = resolvedFireId,
+                refireCount = refireCount
+            ) ?: return true
+            val am = context.getSystemService(AlarmManager::class.java) ?: return false
+            return try {
+                am.cancel(pendingIntent)
+                pendingIntent.cancel()
+                true
+            } catch (e: Exception) {
+                Log.e(
+                    "AlarmScheduler",
+                    "cancelLegacyWakeConfirmTimeoutExactAlarm failed for ($alarmId, $scheduledAt, r=$refireCount)",
+                    e
+                )
+                false
+            }
+        }
+
+        internal fun cancelLegacyWakeCheckRefireExactAlarmsForOccurrence(
+            context: Context,
+            alarmId: Long,
+            scheduledAt: Long,
+            fireId: String = ""
+        ): Boolean {
+            if (alarmId <= 0L || scheduledAt <= 0L) return true
+            val candidateFireIds = buildList {
+                if (fireId.isNotBlank()) add(fireId)
+                val defaultFireId = AlarmIncidentEvent.fireIdFor(alarmId, scheduledAt)
+                if (defaultFireId !in this) add(defaultFireId)
+            }
+            var allOk = true
+            for (candidateFireId in candidateFireIds) {
+                for (step in 0..com.sysadmindoc.alarmclock.worker.WakeConfirmWorker.MAX_REFIRES) {
+                    if (!cancelLegacyWakeConfirmStartExactAlarm(
+                            context = context,
+                            alarmId = alarmId,
+                            scheduledAt = scheduledAt,
+                            fireId = candidateFireId,
+                            refireCount = step
+                        )
+                    ) {
+                        allOk = false
+                    }
+                    if (!cancelLegacyWakeConfirmTimeoutExactAlarm(
+                            context = context,
+                            alarmId = alarmId,
+                            scheduledAt = scheduledAt,
+                            fireId = candidateFireId,
+                            refireCount = step
+                        )
+                    ) {
+                        allOk = false
+                    }
+                }
+                for (step in 1..com.sysadmindoc.alarmclock.worker.WakeConfirmWorker.MAX_REFIRES) {
+                    if (!cancelLegacyWakeCheckRefireExactAlarm(
+                            context = context,
+                            alarmId = alarmId,
+                            scheduledAt = scheduledAt,
+                            fireId = candidateFireId,
+                            refireCount = step
+                        )
+                    ) {
+                        allOk = false
+                    }
+                }
+            }
+            return allOk
+        }
+
+        internal fun cancelLegacyWakeCheckRefireExactAlarmsForAlarm(
+            context: Context,
+            alarmId: Long
+        ): Boolean {
+            if (alarmId <= 0L) return true
+            val descriptors = com.sysadmindoc.alarmclock.worker.WakeConfirmOccurrenceStore
+                .findLegacyRefireDescriptorsForAlarm(context, alarmId)
+            var allOk = true
+            for ((scheduledAt, fireId) in descriptors) {
+                if (!cancelLegacyWakeCheckRefireExactAlarmsForOccurrence(
+                        context = context,
+                        alarmId = alarmId,
+                        scheduledAt = scheduledAt,
+                        fireId = fireId
+                    )
+                ) {
+                    allOk = false
+                }
+            }
+            return allOk
+        }
     }
 
     /**
@@ -2326,13 +2783,8 @@ class AlarmScheduler @Inject constructor(
 
 
 
-    internal fun canScheduleExactAlarms(): Boolean {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            alarmManager.canScheduleExactAlarms()
-        } else {
-            true
-        }
-    }
+    internal fun canScheduleExactAlarms(): Boolean =
+        Companion.canScheduleExactAlarms(context, alarmManager)
 
     private fun requestWidgetUpdateIfNeeded(requestWidgetUpdate: Boolean) {
         if (requestWidgetUpdate) {
@@ -3255,6 +3707,7 @@ class AlarmScheduler @Inject constructor(
                 }
                 workManager.cancelUniqueWork("wake_confirm_$alarmId")
                 workManager.cancelAllWorkByTag("wake_confirm_$alarmId")
+                cancelLegacyWakeCheckRefireExactAlarmsForAlarm(context, alarmId)
                 com.sysadmindoc.alarmclock.worker.WakeConfirmOccurrenceStore.cancelAllForAlarm(context, alarmId)
             }
             smartCancelOk && hueCancelStatus == HueCancelRequestStatus.REQUESTED_ASYNC_OPERATION_OBTAINED
@@ -4802,17 +5255,5 @@ class AlarmScheduler @Inject constructor(
      * Falls back to an explicit MainActivity launch if the package launch intent
      * is unavailable (e.g., on devices that strip MAIN/LAUNCHER from system rebuilds).
      */
-    private fun createShowIntent(alarmId: Long): PendingIntent {
-        val launch = context.packageManager.getLaunchIntentForPackage(context.packageName)
-            ?: Intent().setClassName(
-                context.packageName,
-                "com.sysadmindoc.alarmclock.MainActivity"
-            ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
-        return PendingIntent.getActivity(
-            context,
-            alarmId.toInt(),
-            launch,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-    }
+    private fun createShowIntent(alarmId: Long): PendingIntent = Companion.createShowIntent(context, alarmId)
 }

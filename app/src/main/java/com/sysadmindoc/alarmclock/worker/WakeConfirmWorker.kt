@@ -329,7 +329,8 @@ class WakeConfirmWorker @AssistedInject constructor(
         internal fun cancelCanonicalWork(
             context: Context,
             sessionId: String,
-            cycleVersion: Long = 0L
+            cycleVersion: Long = 0L,
+            session: AlarmSessionEntity? = null
         ) {
             if (sessionId.isBlank()) return
             runCatching {
@@ -339,6 +340,11 @@ class WakeConfirmWorker @AssistedInject constructor(
                     wm.cancelUniqueWork("${canonicalCycleKey(sessionId, cycleVersion)}_timeout")
                 } else {
                     wm.cancelAllWorkByTag(canonicalSessionTag(sessionId))
+                }
+            }
+            if (session != null) {
+                runCatching {
+                    AlarmScheduler.cancelWakeCheckRefireExactAlarm(context.applicationContext, session)
                 }
             }
         }
@@ -358,6 +364,96 @@ class WakeConfirmWorker @AssistedInject constructor(
         private const val CONFIRM_WAIT_MS = CONFIRM_WAIT_SECONDS * 1_000L
         private const val POLL_INTERVAL_MS = 1_000L
         const val MAX_REFIRES = 3
+        const val MAX_REFIRE_SCHEDULE_RETRIES = 3
+
+        internal fun ensureChannel(context: Context) {
+            val nm = context.getSystemService(NotificationManager::class.java) ?: return
+            if (nm.getNotificationChannel(CHANNEL_WAKE_CONFIRM) == null) {
+                nm.createNotificationChannel(
+                    NotificationChannel(
+                        CHANNEL_WAKE_CONFIRM,
+                        context.getString(R.string.notif_wake_confirm_channel_name),
+                        NotificationManager.IMPORTANCE_HIGH
+                    ).apply {
+                        description = context.getString(R.string.notif_wake_confirm_channel_description)
+                        enableVibration(true)
+                        setBypassDnd(true)
+                    }
+                )
+            }
+        }
+
+        internal fun postPrompt(
+            context: Context,
+            alarmId: Long,
+            label: String,
+            hideLabel: Boolean,
+            fireId: String,
+            scheduledAt: Long,
+            refireCount: Int,
+            deadlineMillis: Long
+        ): Boolean {
+            val nm = context.getSystemService(NotificationManager::class.java) ?: return false
+            val notifId = notificationId(alarmId, scheduledAt)
+            val notifTag = notificationTag(alarmId, scheduledAt)
+            val activityIntent = Intent(context, WakeConfirmActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                data = Uri.parse("acx://wake-confirm/$alarmId/$scheduledAt")
+                putExtra(WakeConfirmActivity.EXTRA_ALARM_ID, alarmId)
+                putExtra(WakeConfirmActivity.EXTRA_ALARM_FIRE_ID, fireId)
+                putExtra(WakeConfirmActivity.EXTRA_SCHEDULED_AT, scheduledAt)
+                putExtra(WakeConfirmActivity.EXTRA_COUNTDOWN_SECONDS, CONFIRM_WAIT_SECONDS)
+                putExtra(WakeConfirmActivity.EXTRA_DEADLINE_MILLIS, deadlineMillis)
+                putExtra(WakeConfirmActivity.EXTRA_REFIRE_COUNT, refireCount)
+            }
+            val fullScreenPi = PendingIntent.getActivity(
+                context,
+                notifId,
+                activityIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            val title = AlarmPublicText.wakeConfirmTitle(label, hideLabel)
+            val remainingAttempts = MAX_REFIRES - refireCount
+            val contentText = if (remainingAttempts > 0) {
+                "Confirm within ${CONFIRM_WAIT_SECONDS}s or the alarm rings again ($remainingAttempts left)."
+            } else {
+                "Final check — confirm within ${CONFIRM_WAIT_SECONDS}s."
+            }
+            val publicNotification = NotificationCompat.Builder(context, CHANNEL_WAKE_CONFIRM)
+                .setSmallIcon(R.drawable.ic_alarm)
+                .setContentTitle(AlarmPublicText.GENERIC_ALARM_LABEL)
+                .setContentText(AlarmPublicText.GENERIC_ALARM_LABEL)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_ALARM)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .build()
+
+            val notification = NotificationCompat.Builder(context, CHANNEL_WAKE_CONFIRM)
+                .setSmallIcon(R.drawable.ic_alarm)
+                .setContentTitle(title)
+                .setContentText(contentText)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_ALARM)
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .setPublicVersion(publicNotification)
+                .setFullScreenIntent(fullScreenPi, true)
+                .setContentIntent(fullScreenPi)
+                .setAutoCancel(true)
+                .setOngoing(true)
+                .build()
+
+            nm.notify(notifTag, notifId, notification)
+            return true
+        }
+
+        internal fun cancelPrompt(context: Context, alarmId: Long, scheduledAt: Long, cancelLegacyUntagged: Boolean = false) {
+            val nm = context.getSystemService(NotificationManager::class.java) ?: return
+            nm.cancel(notificationTag(alarmId, scheduledAt), notificationId(alarmId, scheduledAt))
+            if (cancelLegacyUntagged) {
+                nm.cancel(notificationId(alarmId, 0L))
+            }
+        }
     }
 
     override suspend fun doWork(): Result {
@@ -405,18 +501,31 @@ class WakeConfirmWorker @AssistedInject constructor(
         val fireId: String
         if (wasLegacyMissingScheduledAt) {
             val db = alarmRepository.database
-            val resolution = WakeConfirmOccurrenceStore.resolveLegacyMissingScheduledAt(
-                context = context,
-                alarmId = alarmId,
-                workerFireId = rawFireId,
-                workerStepToken = stepToken,
-                roomDismissedTimesFetcher = { aid ->
-                    (db.alarmEventDao().findRecentDismissedScheduledTimes(aid) +
-                        db.alarmIncidentEventDao().findRecentDismissedScheduledTimes(aid))
-                        .filter { it > 0L }
-                        .distinct()
-                }
-            )
+            val resolution = try {
+                WakeConfirmOccurrenceStore.resolveLegacyMissingScheduledAt(
+                    context = context,
+                    alarmId = alarmId,
+                    workerFireId = rawFireId,
+                    workerStepToken = stepToken,
+                    roomDismissedTimesFetcher = { aid ->
+                        (db.alarmEventDao().findRecentDismissedScheduledTimes(aid) +
+                            db.alarmIncidentEventDao().findRecentDismissedScheduledTimes(aid))
+                            .filter { it > 0L }
+                            .distinct()
+                    }
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                recordIncident(
+                    alarmId = alarmId,
+                    fireId = rawFireId.ifBlank { AlarmIncidentEvent.fireIdFor(alarmId, 0L) },
+                    scheduledAt = 0L,
+                    status = AlarmIncidentEvent.STATUS_FAILED,
+                    reasonCode = "WAKE_CONFIRM_TRANSIENT_RESOLVE_ERROR_${e.javaClass.simpleName}"
+                )
+                return if (runAttemptCount + 1 < MAX_REFIRE_SCHEDULE_RETRIES) Result.retry() else Result.failure()
+            }
             if (resolution !is WakeConfirmOccurrenceStore.LegacyOccurrenceResolution.Resolved) {
                 recordIncident(
                     alarmId = alarmId,
@@ -447,7 +556,88 @@ class WakeConfirmWorker @AssistedInject constructor(
             return Result.success()
         }
 
-        val alarm = alarmRepository.getById(alarmId) ?: run {
+        val pendingOsRefireRecovery = WakeConfirmOccurrenceStore.findPendingLegacyRefireRecovery(
+            context = context,
+            alarmId = alarmId,
+            scheduledAt = scheduledAt,
+            currentRefireCount = refireCount,
+            workerStepToken = stepToken
+        )
+        val pendingPreConsumeRecovery = if (pendingOsRefireRecovery == null) {
+            WakeConfirmOccurrenceStore.findPendingPreConsumeTimeoutRecovery(
+                context = context,
+                alarmId = alarmId,
+                scheduledAt = scheduledAt,
+                currentRefireCount = refireCount,
+                workerStepToken = stepToken
+            )
+        } else {
+            null
+        }
+
+        val alarm = try {
+            alarmRepository.getById(alarmId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val nextAttempt = if (pendingOsRefireRecovery != null) {
+                WakeConfirmOccurrenceStore.recordLegacyRefireOsScheduleFailureAttempt(
+                    context = context,
+                    alarmId = alarmId,
+                    scheduledAt = scheduledAt,
+                    refireCount = pendingOsRefireRecovery.pendingRefireOsScheduleCount,
+                    permanent = false,
+                    maxAttempts = MAX_REFIRE_SCHEDULE_RETRIES,
+                    reasonCode = "WAKE_CONFIRM_REFIRE_TRANSIENT_DB_ERROR"
+                )
+            } else {
+                WakeConfirmOccurrenceStore.recordPreConsumeRefireFailureAttempt(
+                    context = context,
+                    alarmId = alarmId,
+                    scheduledAt = scheduledAt,
+                    workerStepToken = stepToken,
+                    maxAttempts = MAX_REFIRE_SCHEDULE_RETRIES,
+                    reasonCode = "WAKE_CONFIRM_REFIRE_TRANSIENT_DB_ERROR"
+                )
+            }
+            val exhausted = if (pendingOsRefireRecovery != null || WakeConfirmOccurrenceStore.findRecord(context, alarmId, scheduledAt) != null) {
+                nextAttempt !in 1 until MAX_REFIRE_SCHEDULE_RETRIES
+            } else {
+                runAttemptCount + 1 >= MAX_REFIRE_SCHEDULE_RETRIES
+            }
+            recordIncident(
+                alarmId = alarmId,
+                fireId = fireId,
+                scheduledAt = scheduledAt,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = if (exhausted) {
+                    "WAKE_CONFIRM_REFIRE_RETRY_EXHAUSTED"
+                } else {
+                    "WAKE_CONFIRM_TRANSIENT_DB_ERROR_${e.javaClass.simpleName}"
+                }
+            )
+            return if (exhausted) Result.failure() else Result.retry()
+        }
+
+        if (alarm == null) {
+            if (pendingOsRefireRecovery != null) {
+                WakeConfirmOccurrenceStore.recordLegacyRefireOsScheduleFailureAttempt(
+                    context = context,
+                    alarmId = alarmId,
+                    scheduledAt = scheduledAt,
+                    refireCount = pendingOsRefireRecovery.pendingRefireOsScheduleCount,
+                    permanent = true,
+                    maxAttempts = MAX_REFIRE_SCHEDULE_RETRIES,
+                    reasonCode = "WAKE_CONFIRM_ALARM_ROW_MISSING"
+                )
+            } else {
+                WakeConfirmOccurrenceStore.cancelOccurrenceWithReason(
+                    context = context,
+                    alarmId = alarmId,
+                    scheduledAt = scheduledAt,
+                    reasonCode = "WAKE_CONFIRM_ALARM_ROW_MISSING"
+                )
+            }
             recordIncident(
                 alarmId = alarmId,
                 fireId = fireId,
@@ -464,6 +654,24 @@ class WakeConfirmWorker @AssistedInject constructor(
         // users need it most.
         val isOneShot = !alarm.isRecurringSchedule
         if (!alarm.isEnabled && !isOneShot) {
+            if (pendingOsRefireRecovery != null) {
+                WakeConfirmOccurrenceStore.recordLegacyRefireOsScheduleFailureAttempt(
+                    context = context,
+                    alarmId = alarmId,
+                    scheduledAt = scheduledAt,
+                    refireCount = pendingOsRefireRecovery.pendingRefireOsScheduleCount,
+                    permanent = true,
+                    maxAttempts = MAX_REFIRE_SCHEDULE_RETRIES,
+                    reasonCode = "WAKE_CONFIRM_ALARM_DISABLED"
+                )
+            } else {
+                WakeConfirmOccurrenceStore.cancelOccurrenceWithReason(
+                    context = context,
+                    alarmId = alarmId,
+                    scheduledAt = scheduledAt,
+                    reasonCode = "WAKE_CONFIRM_ALARM_DISABLED"
+                )
+            }
             recordIncident(
                 alarmId = alarmId,
                 fireId = fireId,
@@ -479,6 +687,181 @@ class WakeConfirmWorker @AssistedInject constructor(
             val eventCount = db.alarmEventDao().countDismissedByOccurrence(alarmId, scheduledAt)
             val incidentCount = db.alarmIncidentEventDao().countDismissedIncidentsByOccurrence(alarmId, scheduledAt)
             eventCount > 0 || incidentCount > 0
+        }
+
+        if (pendingOsRefireRecovery != null) {
+            when (
+                WakeConfirmOccurrenceStore.checkAndMigrateConfirmation(
+                    context = context,
+                    alarmId = alarmId,
+                    scheduledAt = scheduledAt,
+                    roomDismissChecker = roomDismissChecker
+                )
+            ) {
+                is WakeConfirmOccurrenceStore.ConfirmationStatus.Confirmed -> {
+                    cancelPrompt(alarmId, scheduledAt, wasLegacyMissingScheduledAt)
+                    recordIncident(
+                        alarmId = alarmId,
+                        fireId = fireId,
+                        scheduledAt = scheduledAt,
+                        status = AlarmIncidentEvent.STATUS_SUCCEEDED,
+                        reasonCode = "WAKE_CONFIRM_CONFIRMED"
+                    )
+                    return Result.success()
+                }
+                is WakeConfirmOccurrenceStore.ConfirmationStatus.StorageUnverifiable -> {
+                    cancelPrompt(alarmId, scheduledAt, wasLegacyMissingScheduledAt)
+                    recordIncident(
+                        alarmId = alarmId,
+                        fireId = fireId,
+                        scheduledAt = scheduledAt,
+                        status = AlarmIncidentEvent.STATUS_FAILED,
+                        reasonCode = "WAKE_CONFIRM_STORAGE_UNVERIFIABLE"
+                    )
+                    return Result.failure()
+                }
+                is WakeConfirmOccurrenceStore.ConfirmationStatus.Unconfirmed -> Unit
+            }
+            cancelPrompt(alarmId, scheduledAt, wasLegacyMissingScheduledAt)
+            return scheduleLegacyWakeCheckRefireExactAlarmAndFinalize(
+                alarm = alarm,
+                scheduledAt = scheduledAt,
+                fireId = pendingOsRefireRecovery.fireId.ifBlank { fireId },
+                nextRefire = pendingOsRefireRecovery.pendingRefireOsScheduleCount,
+                recordedLineage = pendingOsRefireRecovery
+            )
+        }
+
+        if (pendingPreConsumeRecovery != null) {
+            when (
+                WakeConfirmOccurrenceStore.checkAndMigrateConfirmation(
+                    context = context,
+                    alarmId = alarmId,
+                    scheduledAt = scheduledAt,
+                    roomDismissChecker = roomDismissChecker
+                )
+            ) {
+                is WakeConfirmOccurrenceStore.ConfirmationStatus.Confirmed -> {
+                    cancelPrompt(alarmId, scheduledAt, wasLegacyMissingScheduledAt)
+                    recordIncident(
+                        alarmId = alarmId,
+                        fireId = fireId,
+                        scheduledAt = scheduledAt,
+                        status = AlarmIncidentEvent.STATUS_SUCCEEDED,
+                        reasonCode = "WAKE_CONFIRM_CONFIRMED"
+                    )
+                    return Result.success()
+                }
+                is WakeConfirmOccurrenceStore.ConfirmationStatus.StorageUnverifiable -> {
+                    cancelPrompt(alarmId, scheduledAt, wasLegacyMissingScheduledAt)
+                    recordIncident(
+                        alarmId = alarmId,
+                        fireId = fireId,
+                        scheduledAt = scheduledAt,
+                        status = AlarmIncidentEvent.STATUS_FAILED,
+                        reasonCode = "WAKE_CONFIRM_STORAGE_UNVERIFIABLE"
+                    )
+                    return Result.failure()
+                }
+                is WakeConfirmOccurrenceStore.ConfirmationStatus.Unconfirmed -> Unit
+            }
+            cancelPrompt(alarmId, scheduledAt, wasLegacyMissingScheduledAt)
+            if (!AlarmScheduler.canScheduleExactAlarms(context)) {
+                WakeConfirmOccurrenceStore.cancelOccurrenceWithReason(
+                    context = context,
+                    alarmId = alarmId,
+                    scheduledAt = scheduledAt,
+                    reasonCode = "WAKE_CONFIRM_REFIRE_EXACT_ALARM_PERMISSION_DENIED"
+                )
+                recordIncident(
+                    alarmId = alarmId,
+                    fireId = fireId,
+                    scheduledAt = scheduledAt,
+                    type = AlarmIncidentEvent.TYPE_SCHEDULE,
+                    status = AlarmIncidentEvent.STATUS_FAILED,
+                    reasonCode = "WAKE_CONFIRM_REFIRE_EXACT_ALARM_PERMISSION_DENIED"
+                )
+                return Result.failure()
+            }
+            val epochResult = WakeConfirmOccurrenceStore.readRestoreEpoch(alarmRepository.database)
+            if (epochResult is WakeConfirmOccurrenceStore.RestoreEpochReadResult.ReadError) {
+                val nextAttempt = WakeConfirmOccurrenceStore.recordPreConsumeRefireFailureAttempt(
+                    context = context,
+                    alarmId = alarmId,
+                    scheduledAt = scheduledAt,
+                    workerStepToken = stepToken,
+                    maxAttempts = MAX_REFIRE_SCHEDULE_RETRIES,
+                    reasonCode = "WAKE_CONFIRM_REFIRE_TRANSIENT_EPOCH_READ_ERROR"
+                )
+                val exhausted = nextAttempt !in 1 until MAX_REFIRE_SCHEDULE_RETRIES
+                recordIncident(
+                    alarmId = alarmId,
+                    fireId = fireId,
+                    scheduledAt = scheduledAt,
+                    status = AlarmIncidentEvent.STATUS_FAILED,
+                    reasonCode = if (exhausted) {
+                        "WAKE_CONFIRM_REFIRE_RETRY_EXHAUSTED"
+                    } else {
+                        "WAKE_CONFIRM_REFIRE_TRANSIENT_EPOCH_READ_ERROR"
+                    }
+                )
+                return if (exhausted) Result.failure() else Result.retry()
+            }
+            val dbEpoch = (epochResult as? WakeConfirmOccurrenceStore.RestoreEpochReadResult.Present)?.epoch ?: 0L
+            val staleGen = !alarm.isQuickAlarm && (
+                (pendingPreConsumeRecovery.expectedGeneration > 0 && alarm.generation != pendingPreConsumeRecovery.expectedGeneration) ||
+                    (pendingPreConsumeRecovery.expectedGeneration == 0 && alarm.generation > 0)
+                )
+            val staleEpoch = pendingPreConsumeRecovery.restoreEpoch >= 0L && pendingPreConsumeRecovery.restoreEpoch != dbEpoch
+            if (staleGen || staleEpoch) {
+                val staleReason = if (staleEpoch) {
+                    "WAKE_CONFIRM_REFIRE_CANCELLED_STALE_RESTORE_EPOCH"
+                } else {
+                    "WAKE_CONFIRM_REFIRE_CANCELLED_STALE_GENERATION"
+                }
+                WakeConfirmOccurrenceStore.cancelOccurrenceWithReason(
+                    context = context,
+                    alarmId = alarmId,
+                    scheduledAt = scheduledAt,
+                    reasonCode = staleReason
+                )
+                recordIncident(
+                    alarmId = alarmId,
+                    fireId = fireId,
+                    scheduledAt = scheduledAt,
+                    type = AlarmIncidentEvent.TYPE_SCHEDULE,
+                    status = AlarmIncidentEvent.STATUS_SKIPPED,
+                    reasonCode = staleReason
+                )
+                return Result.failure()
+            }
+            val alarmGeneration = alarm.generation.takeIf { !alarm.isQuickAlarm && it > 0 } ?: 0
+            val consumeResult = WakeConfirmOccurrenceStore.consumeRefireStep(
+                context = context,
+                alarmId = alarmId,
+                scheduledAt = scheduledAt,
+                currentRefireCount = refireCount,
+                workerStepToken = stepToken,
+                expectedGeneration = alarmGeneration,
+                restoreEpoch = dbEpoch
+            )
+            if (consumeResult !is WakeConfirmOccurrenceStore.RefireConsumeResult.Consumed) {
+                recordIncident(
+                    alarmId = alarmId,
+                    fireId = fireId,
+                    scheduledAt = scheduledAt,
+                    status = AlarmIncidentEvent.STATUS_SKIPPED,
+                    reasonCode = "WAKE_CONFIRM_REFIRE_STEP_REJECTED"
+                )
+                return Result.success()
+            }
+            return scheduleLegacyWakeCheckRefireExactAlarmAndFinalize(
+                alarm = alarm,
+                scheduledAt = scheduledAt,
+                fireId = consumeResult.record.fireId.ifBlank { fireId },
+                nextRefire = consumeResult.nextRefireCount,
+                recordedLineage = consumeResult.record
+            )
         }
 
         // Fail-closed authorization against DE WakeConfirm lineage (or Room dismiss proof for pre-S5-D workers)
@@ -533,6 +916,33 @@ class WakeConfirmWorker @AssistedInject constructor(
             is WakeConfirmOccurrenceStore.ConfirmationStatus.Unconfirmed -> Unit
         }
 
+        val waitMs = confirmWaitMsOverride ?: CONFIRM_WAIT_MS
+        val pollMs = (pollIntervalMsOverride ?: POLL_INTERVAL_MS).coerceAtLeast(10L)
+        val deadline = System.currentTimeMillis() + waitMs
+
+        val activationClaim = WakeConfirmOccurrenceStore.tryClaimLegacyPromptActivation(
+            context = context,
+            alarmId = alarmId,
+            scheduledAt = scheduledAt,
+            refireCount = refireCount,
+            workerOrBroadcastStepToken = stepToken,
+            incomingFireId = fireId,
+            deadlineMillis = deadline
+        )
+        if (activationClaim is WakeConfirmOccurrenceStore.LegacyPromptActivationClaimResult.Rejected) {
+            if (activationClaim.isDuplicate) {
+                return Result.success()
+            }
+            recordIncident(
+                alarmId = alarmId,
+                fireId = fireId,
+                scheduledAt = scheduledAt,
+                status = AlarmIncidentEvent.STATUS_SKIPPED,
+                reasonCode = "WAKE_CONFIRM_UNAUTHORIZED"
+            )
+            return Result.success()
+        }
+
         ensureChannel()
         recordIncident(
             alarmId = alarmId,
@@ -545,9 +955,6 @@ class WakeConfirmWorker @AssistedInject constructor(
         // restarted whenever the activity happened to open, so a user who
         // tapped the notification 40 seconds in was told they had a full minute
         // while the alarm was 20 seconds from re-firing.
-        val waitMs = confirmWaitMsOverride ?: CONFIRM_WAIT_MS
-        val pollMs = (pollIntervalMsOverride ?: POLL_INTERVAL_MS).coerceAtLeast(10L)
-        val deadline = System.currentTimeMillis() + waitMs
         val promptPosted = postPrompt(
             alarmId = alarmId,
             label = alarm.label,
@@ -623,6 +1030,9 @@ class WakeConfirmWorker @AssistedInject constructor(
                 )
                 return Result.success()
             }
+            if (latestRec != null && latestRec.timeoutClaimedRefireCount >= refireCount + 1) {
+                return Result.success()
+            }
 
             delay(pollMs)
         }
@@ -661,6 +1071,22 @@ class WakeConfirmWorker @AssistedInject constructor(
             is WakeConfirmOccurrenceStore.ConfirmationStatus.Unconfirmed -> Unit
         }
 
+        val timeoutClaim = WakeConfirmOccurrenceStore.tryClaimLegacyPromptTimeout(
+            context = context,
+            alarmId = alarmId,
+            scheduledAt = scheduledAt,
+            refireCount = refireCount,
+            broadcastStepToken = stepToken,
+            incomingFireId = fireId,
+            nowMillis = System.currentTimeMillis().coerceAtLeast(deadline)
+        )
+        if (timeoutClaim is WakeConfirmOccurrenceStore.LegacyPromptTimeoutClaimResult.Rejected) {
+            if (!timeoutClaim.isDuplicate) {
+                cancelPrompt(alarmId, scheduledAt, wasLegacyMissingScheduledAt)
+            }
+            return Result.success()
+        }
+
         // No confirmation in time: clear the prompt and re-fire the alarm
         // unless the repeat cap has been reached.
         cancelPrompt(alarmId, scheduledAt, wasLegacyMissingScheduledAt)
@@ -683,22 +1109,94 @@ class WakeConfirmWorker @AssistedInject constructor(
             return Result.success()
         }
 
-        val latestAlarmBeforeRefire = alarmRepository.getById(alarmId)
+        val latestAlarmBeforeRefire = try {
+            alarmRepository.getById(alarmId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val nextAttempt = WakeConfirmOccurrenceStore.recordPreConsumeRefireFailureAttempt(
+                context = context,
+                alarmId = alarmId,
+                scheduledAt = scheduledAt,
+                workerStepToken = stepToken,
+                maxAttempts = MAX_REFIRE_SCHEDULE_RETRIES,
+                reasonCode = "WAKE_CONFIRM_REFIRE_TRANSIENT_DB_ERROR"
+            )
+            val exhausted = nextAttempt !in 1 until MAX_REFIRE_SCHEDULE_RETRIES
+            recordIncident(
+                alarmId = alarmId,
+                fireId = fireId,
+                scheduledAt = scheduledAt,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = if (exhausted) {
+                    "WAKE_CONFIRM_REFIRE_RETRY_EXHAUSTED"
+                } else {
+                    "WAKE_CONFIRM_REFIRE_TRANSIENT_DB_ERROR_${e.javaClass.simpleName}"
+                }
+            )
+            return if (exhausted) Result.failure() else Result.retry()
+        }
         val stillEligible = latestAlarmBeforeRefire != null &&
             (latestAlarmBeforeRefire.isEnabled || !latestAlarmBeforeRefire.isRecurringSchedule)
         if (!stillEligible) {
+            val reason = if (latestAlarmBeforeRefire == null) {
+                "WAKE_CONFIRM_ALARM_ROW_MISSING"
+            } else {
+                "WAKE_CONFIRM_ALARM_DISABLED"
+            }
+            WakeConfirmOccurrenceStore.cancelOccurrenceWithReason(
+                context = context,
+                alarmId = alarmId,
+                scheduledAt = scheduledAt,
+                reasonCode = reason
+            )
             recordIncident(
                 alarmId = alarmId,
                 fireId = fireId,
                 scheduledAt = scheduledAt,
                 status = AlarmIncidentEvent.STATUS_SKIPPED,
-                reasonCode = if (latestAlarmBeforeRefire == null) {
-                    "WAKE_CONFIRM_ALARM_ROW_MISSING"
-                } else {
-                    "WAKE_CONFIRM_ALARM_DISABLED"
-                }
+                reasonCode = reason
             )
             return Result.success()
+        }
+
+        val epochBeforeConsumeResult = WakeConfirmOccurrenceStore.readRestoreEpoch(alarmRepository.database)
+        if (epochBeforeConsumeResult is WakeConfirmOccurrenceStore.RestoreEpochReadResult.ReadError) {
+            val nextAttempt = WakeConfirmOccurrenceStore.recordPreConsumeRefireFailureAttempt(
+                context = context,
+                alarmId = alarmId,
+                scheduledAt = scheduledAt,
+                workerStepToken = stepToken,
+                maxAttempts = MAX_REFIRE_SCHEDULE_RETRIES,
+                reasonCode = "WAKE_CONFIRM_REFIRE_TRANSIENT_EPOCH_READ_ERROR"
+            )
+            val exhausted = nextAttempt !in 1 until MAX_REFIRE_SCHEDULE_RETRIES
+            recordIncident(
+                alarmId = alarmId,
+                fireId = fireId,
+                scheduledAt = scheduledAt,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = if (exhausted) {
+                    "WAKE_CONFIRM_REFIRE_RETRY_EXHAUSTED"
+                } else {
+                    "WAKE_CONFIRM_REFIRE_TRANSIENT_EPOCH_READ_ERROR"
+                }
+            )
+            return if (exhausted) Result.failure() else Result.retry()
+        }
+        val dbEpochBeforeConsume = (epochBeforeConsumeResult as? WakeConfirmOccurrenceStore.RestoreEpochReadResult.Present)?.epoch ?: 0L
+        val alarmGenerationBeforeConsume = latestAlarmBeforeRefire!!.generation.takeIf { !latestAlarmBeforeRefire.isQuickAlarm && it > 0 } ?: 0
+
+        if (!AlarmScheduler.canScheduleExactAlarms(context)) {
+            recordIncident(
+                alarmId = alarmId,
+                fireId = fireId,
+                scheduledAt = scheduledAt,
+                type = AlarmIncidentEvent.TYPE_SCHEDULE,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = "WAKE_CONFIRM_REFIRE_EXACT_ALARM_PERMISSION_DENIED"
+            )
+            return Result.failure()
         }
 
         val consumeResult = WakeConfirmOccurrenceStore.consumeRefireStep(
@@ -706,7 +1204,9 @@ class WakeConfirmWorker @AssistedInject constructor(
             alarmId = alarmId,
             scheduledAt = scheduledAt,
             currentRefireCount = refireCount,
-            workerStepToken = stepToken
+            workerStepToken = stepToken,
+            expectedGeneration = alarmGenerationBeforeConsume,
+            restoreEpoch = dbEpochBeforeConsume
         )
         if (consumeResult !is WakeConfirmOccurrenceStore.RefireConsumeResult.Consumed) {
             recordIncident(
@@ -720,100 +1220,236 @@ class WakeConfirmWorker @AssistedInject constructor(
         }
         val nextRefire = consumeResult.nextRefireCount
 
-        val gate = authorityGateOverride ?: SharedOutputAuthorityGate.getInstance(context)
-        val occKey = OutputOccurrenceKey(alarmId, scheduledAt, nextRefire)
-        var claimNonceForRefire: String? = null
-        if (gate.isEnabled) {
-            val gateAuth = gate.reserveWakeConfirmRefire(context, occKey)
-            if (gateAuth !is OutputAuthorizationResult.Authorized) {
-                recordIncident(
-                    alarmId = alarmId,
-                    fireId = fireId,
-                    scheduledAt = scheduledAt,
-                    type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
-                    status = AlarmIncidentEvent.STATUS_FAILED,
-                    reasonCode = "WAKE_CONFIRM_REFIRE_GATE_DENIED"
-                )
-                return Result.success()
-            }
-            claimNonceForRefire = gateAuth.activeNonce
-        }
-
-        val startIntent = Intent(context, AlarmService::class.java).apply {
-            action = AlarmService.ACTION_START_ALARM
-            putExtra(AlarmScheduler.EXTRA_ALARM_ID, alarmId)
-            putExtra(AlarmScheduler.EXTRA_SCHEDULED_AT, scheduledAt)
-            putExtra(AlarmScheduler.EXTRA_ALARM_FIRE_ID, fireId)
-            putExtra(AlarmService.EXTRA_WAKE_CONFIRM_REFIRE_COUNT, nextRefire)
-            claimNonceForRefire?.let { putExtra(AlarmService.EXTRA_CLAIM_NONCE, it) }
-        }
-        try {
-            context.startForegroundService(startIntent)
-            recordIncident(
-                alarmId = alarmId,
-                fireId = fireId,
-                scheduledAt = scheduledAt,
-                type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
-                status = AlarmIncidentEvent.STATUS_REQUESTED,
-                reasonCode = "WAKE_CONFIRM_REFIRE_REQUESTED"
-            )
-        } catch (_: Exception) {
-            // Same background foreground-service restriction as the fire
-            // watchdog: fall back to a full-screen intent so a user who never
-            // confirmed still gets woken.
-            val latestAlarm = alarmRepository.getById(alarmId)
-            val fallbackPosted = latestAlarm != null && AlarmFullScreenFallback.post(
-                context = context,
-                alarmId = latestAlarm.id,
-                scheduledAt = scheduledAt,
-                fireId = fireId,
-                hideLabel = preferencesManager.getCurrentSettings()
-                    .hideAlarmLabelsOnPublicSurfaces,
-                label = latestAlarm.label,
-                claimNonce = claimNonceForRefire,
-                refireCount = nextRefire,
-                roomReceiptChecker = if (gate.isEnabled) {
-                    { aid, sched ->
-                        alarmRepository.database.directBootOccurrenceReceiptDao()
-                            .findByAlarmId(aid)
-                            .any { it.triggerTime == sched }
-                    }
-                } else null,
-                authorityGate = gate
-            )
-            if (gate.isEnabled && !fallbackPosted && claimNonceForRefire != null) {
-                gate.abortClaim(context, occKey, claimNonceForRefire, LegacyTerminalOutcome.REJECTED_NO_OUTPUT)
-            }
-            recordIncident(
-                alarmId = alarmId,
-                fireId = fireId,
-                scheduledAt = scheduledAt,
-                type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
-                status = if (fallbackPosted) AlarmIncidentEvent.STATUS_SUCCEEDED
-                else AlarmIncidentEvent.STATUS_FAILED,
-                reasonCode = if (fallbackPosted) "WAKE_CONFIRM_FSI_FALLBACK"
-                else "WAKE_CONFIRM_REFIRE_START_FAILED"
-            )
-        }
-        return Result.success()
+        return scheduleLegacyWakeCheckRefireExactAlarmAndFinalize(
+            alarm = latestAlarmBeforeRefire,
+            scheduledAt = scheduledAt,
+            fireId = consumeResult.record.fireId.ifBlank { fireId },
+            nextRefire = nextRefire,
+            recordedLineage = consumeResult.record
+        )
     }
 
-    private fun ensureChannel() {
-        val nm = context.getSystemService(NotificationManager::class.java) ?: return
-        if (nm.getNotificationChannel(CHANNEL_WAKE_CONFIRM) == null) {
-            nm.createNotificationChannel(
-                NotificationChannel(
-                    CHANNEL_WAKE_CONFIRM,
-                    context.getString(R.string.notif_wake_confirm_channel_name),
-                    NotificationManager.IMPORTANCE_HIGH
-                ).apply {
-                    description = context.getString(R.string.notif_wake_confirm_channel_description)
-                    enableVibration(true)
-                    setBypassDnd(true)
+    private suspend fun scheduleLegacyWakeCheckRefireExactAlarmAndFinalize(
+        alarm: com.sysadmindoc.alarmclock.data.model.Alarm,
+        scheduledAt: Long,
+        fireId: String,
+        nextRefire: Int,
+        recordedLineage: WakeConfirmOccurrenceStore.Record? = null
+    ): Result {
+        val alarmId = alarm.id
+        if (isStopped) {
+            val nextAttempt = WakeConfirmOccurrenceStore.recordLegacyRefireOsScheduleFailureAttempt(
+                context = context,
+                alarmId = alarmId,
+                scheduledAt = scheduledAt,
+                refireCount = nextRefire,
+                permanent = false,
+                maxAttempts = MAX_REFIRE_SCHEDULE_RETRIES,
+                reasonCode = "WAKE_CONFIRM_REFIRE_WORKER_STOPPED_BEFORE_OS_SCHEDULE"
+            )
+            val exhausted = nextAttempt !in 1 until MAX_REFIRE_SCHEDULE_RETRIES
+            recordIncident(
+                alarmId = alarmId,
+                fireId = fireId,
+                scheduledAt = scheduledAt,
+                type = AlarmIncidentEvent.TYPE_SCHEDULE,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = if (exhausted) {
+                    "WAKE_CONFIRM_REFIRE_RETRY_EXHAUSTED"
+                } else {
+                    "WAKE_CONFIRM_REFIRE_WORKER_STOPPED_BEFORE_OS_SCHEDULE"
                 }
             )
+            return if (exhausted) Result.failure() else Result.retry()
+        }
+        if (!AlarmScheduler.canScheduleExactAlarms(context)) {
+            WakeConfirmOccurrenceStore.recordLegacyRefireOsScheduleFailureAttempt(
+                context = context,
+                alarmId = alarmId,
+                scheduledAt = scheduledAt,
+                refireCount = nextRefire,
+                permanent = true,
+                maxAttempts = MAX_REFIRE_SCHEDULE_RETRIES,
+                reasonCode = "WAKE_CONFIRM_REFIRE_EXACT_ALARM_PERMISSION_DENIED"
+            )
+            recordIncident(
+                alarmId = alarmId,
+                fireId = fireId,
+                scheduledAt = scheduledAt,
+                type = AlarmIncidentEvent.TYPE_SCHEDULE,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = "WAKE_CONFIRM_REFIRE_EXACT_ALARM_PERMISSION_DENIED"
+            )
+            return Result.failure()
+        }
+
+        val epochResult = WakeConfirmOccurrenceStore.readRestoreEpoch(alarmRepository.database)
+        if (epochResult is WakeConfirmOccurrenceStore.RestoreEpochReadResult.ReadError) {
+            val nextAttempt = WakeConfirmOccurrenceStore.recordLegacyRefireOsScheduleFailureAttempt(
+                context = context,
+                alarmId = alarmId,
+                scheduledAt = scheduledAt,
+                refireCount = nextRefire,
+                permanent = false,
+                maxAttempts = MAX_REFIRE_SCHEDULE_RETRIES,
+                reasonCode = "WAKE_CONFIRM_REFIRE_TRANSIENT_EPOCH_READ_ERROR"
+            )
+            val exhausted = nextAttempt !in 1 until MAX_REFIRE_SCHEDULE_RETRIES
+            recordIncident(
+                alarmId = alarmId,
+                fireId = fireId,
+                scheduledAt = scheduledAt,
+                type = AlarmIncidentEvent.TYPE_SCHEDULE,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = if (exhausted) {
+                    "WAKE_CONFIRM_REFIRE_RETRY_EXHAUSTED"
+                } else {
+                    "WAKE_CONFIRM_REFIRE_TRANSIENT_EPOCH_READ_ERROR"
+                }
+            )
+            return if (exhausted) Result.failure() else Result.retry()
+        }
+        val dbEpoch = (epochResult as? WakeConfirmOccurrenceStore.RestoreEpochReadResult.Present)?.epoch ?: 0L
+
+        val rec = recordedLineage ?: WakeConfirmOccurrenceStore.findRecord(context, alarmId, scheduledAt)
+        val staleGeneration = rec != null && !alarm.isQuickAlarm && (
+            (rec.expectedGeneration > 0 && alarm.generation != rec.expectedGeneration) ||
+                (rec.expectedGeneration == 0 && alarm.generation > 0)
+            )
+        val staleEpoch = rec != null && rec.restoreEpoch >= 0L && rec.restoreEpoch != dbEpoch
+        if (staleGeneration || staleEpoch) {
+            val staleReason = if (staleEpoch) {
+                "WAKE_CONFIRM_REFIRE_CANCELLED_STALE_RESTORE_EPOCH"
+            } else {
+                "WAKE_CONFIRM_REFIRE_CANCELLED_STALE_GENERATION"
+            }
+            WakeConfirmOccurrenceStore.recordLegacyRefireOsScheduleFailureAttempt(
+                context = context,
+                alarmId = alarmId,
+                scheduledAt = scheduledAt,
+                refireCount = nextRefire,
+                permanent = true,
+                maxAttempts = MAX_REFIRE_SCHEDULE_RETRIES,
+                reasonCode = staleReason
+            )
+            recordIncident(
+                alarmId = alarmId,
+                fireId = fireId,
+                scheduledAt = scheduledAt,
+                type = AlarmIncidentEvent.TYPE_SCHEDULE,
+                status = AlarmIncidentEvent.STATUS_SKIPPED,
+                reasonCode = staleReason
+            )
+            return Result.failure()
+        }
+
+        val showAlarmClockIcon = preferencesManager.getCurrentSettings().showAlarmClockIcon
+        val restoreEpoch = if (rec != null && rec.restoreEpoch >= 0L) rec.restoreEpoch else dbEpoch
+        val expectedGeneration = if (rec != null && rec.expectedGeneration >= 0) {
+            rec.expectedGeneration
+        } else {
+            alarm.generation.takeIf { !alarm.isQuickAlarm && it > 0 } ?: 0
+        }
+        val effectiveFireId = rec?.fireId?.takeIf { it.isNotBlank() } ?: fireId
+
+        return try {
+            val scheduled = AlarmScheduler.scheduleLegacyWakeCheckRefireExactAlarm(
+                context = context,
+                alarmId = alarmId,
+                scheduledAt = scheduledAt,
+                fireId = effectiveFireId,
+                refireCount = nextRefire,
+                triggerAtMs = System.currentTimeMillis(),
+                showAlarmClockIcon = showAlarmClockIcon,
+                expectedGeneration = expectedGeneration,
+                restoreEpoch = restoreEpoch
+            )
+            if (!scheduled) {
+                WakeConfirmOccurrenceStore.recordLegacyRefireOsScheduleFailureAttempt(
+                    context = context,
+                    alarmId = alarmId,
+                    scheduledAt = scheduledAt,
+                    refireCount = nextRefire,
+                    permanent = true,
+                    maxAttempts = MAX_REFIRE_SCHEDULE_RETRIES,
+                    reasonCode = "WAKE_CONFIRM_REFIRE_EXACT_ALARM_UNAVAILABLE"
+                )
+                recordIncident(
+                    alarmId = alarmId,
+                    fireId = effectiveFireId,
+                    scheduledAt = scheduledAt,
+                    type = AlarmIncidentEvent.TYPE_SCHEDULE,
+                    status = AlarmIncidentEvent.STATUS_FAILED,
+                    reasonCode = "WAKE_CONFIRM_REFIRE_EXACT_ALARM_UNAVAILABLE"
+                )
+                return Result.failure()
+            }
+            WakeConfirmOccurrenceStore.markLegacyRefireOsScheduled(
+                context = context,
+                alarmId = alarmId,
+                scheduledAt = scheduledAt,
+                refireCount = nextRefire
+            )
+            recordIncident(
+                alarmId = alarmId,
+                fireId = effectiveFireId,
+                scheduledAt = scheduledAt,
+                type = AlarmIncidentEvent.TYPE_SCHEDULE,
+                status = AlarmIncidentEvent.STATUS_SUCCEEDED,
+                reasonCode = if (showAlarmClockIcon) {
+                    "WAKE_CHECK_REFIRE_SET_ALARM_CLOCK"
+                } else {
+                    "WAKE_CHECK_REFIRE_SET_EXACT_ALLOW_WHILE_IDLE"
+                }
+            )
+            Result.success()
+        } catch (se: SecurityException) {
+            WakeConfirmOccurrenceStore.recordLegacyRefireOsScheduleFailureAttempt(
+                context = context,
+                alarmId = alarmId,
+                scheduledAt = scheduledAt,
+                refireCount = nextRefire,
+                permanent = true,
+                maxAttempts = MAX_REFIRE_SCHEDULE_RETRIES,
+                reasonCode = "WAKE_CONFIRM_REFIRE_OS_SECURITY_EXCEPTION"
+            )
+            recordIncident(
+                alarmId = alarmId,
+                fireId = effectiveFireId,
+                scheduledAt = scheduledAt,
+                type = AlarmIncidentEvent.TYPE_SCHEDULE,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = "WAKE_CONFIRM_REFIRE_OS_SECURITY_EXCEPTION"
+            )
+            Result.failure()
+        } catch (e: Exception) {
+            val nextAttempt = WakeConfirmOccurrenceStore.recordLegacyRefireOsScheduleFailureAttempt(
+                context = context,
+                alarmId = alarmId,
+                scheduledAt = scheduledAt,
+                refireCount = nextRefire,
+                permanent = false,
+                maxAttempts = MAX_REFIRE_SCHEDULE_RETRIES,
+                reasonCode = "WAKE_CONFIRM_REFIRE_OS_SCHEDULE_FAILED_${e.javaClass.simpleName}"
+            )
+            val exhausted = nextAttempt !in 1 until MAX_REFIRE_SCHEDULE_RETRIES
+            recordIncident(
+                alarmId = alarmId,
+                fireId = effectiveFireId,
+                scheduledAt = scheduledAt,
+                type = AlarmIncidentEvent.TYPE_SCHEDULE,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = if (exhausted) {
+                    "WAKE_CONFIRM_REFIRE_RETRY_EXHAUSTED"
+                } else {
+                    "WAKE_CONFIRM_REFIRE_OS_SCHEDULE_FAILED_${e.javaClass.simpleName}"
+                }
+            )
+            if (exhausted) Result.failure() else Result.retry()
         }
     }
+
+    private fun ensureChannel() = ensureChannel(context)
 
     private fun postPrompt(
         alarmId: Long,
@@ -823,60 +1459,16 @@ class WakeConfirmWorker @AssistedInject constructor(
         scheduledAt: Long,
         refireCount: Int,
         deadlineMillis: Long
-    ): Boolean {
-        val nm = context.getSystemService(NotificationManager::class.java) ?: return false
-        val notifId = notificationId(alarmId, scheduledAt)
-        val notifTag = notificationTag(alarmId, scheduledAt)
-        val activityIntent = Intent(context, WakeConfirmActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-            data = Uri.parse("acx://wake-confirm/$alarmId/$scheduledAt")
-            putExtra(WakeConfirmActivity.EXTRA_ALARM_ID, alarmId)
-            putExtra(WakeConfirmActivity.EXTRA_ALARM_FIRE_ID, fireId)
-            putExtra(WakeConfirmActivity.EXTRA_SCHEDULED_AT, scheduledAt)
-            putExtra(WakeConfirmActivity.EXTRA_COUNTDOWN_SECONDS, CONFIRM_WAIT_SECONDS)
-            putExtra(WakeConfirmActivity.EXTRA_DEADLINE_MILLIS, deadlineMillis)
-            putExtra(WakeConfirmActivity.EXTRA_REFIRE_COUNT, refireCount)
-        }
-        val fullScreenPi = PendingIntent.getActivity(
-            context,
-            notifId,
-            activityIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        val title = AlarmPublicText.wakeConfirmTitle(label, hideLabel)
-        val remainingAttempts = MAX_REFIRES - refireCount
-        val contentText = if (remainingAttempts > 0) {
-            "Confirm within ${CONFIRM_WAIT_SECONDS}s or the alarm rings again ($remainingAttempts left)."
-        } else {
-            "Final check — confirm within ${CONFIRM_WAIT_SECONDS}s."
-        }
-        val publicNotification = NotificationCompat.Builder(context, CHANNEL_WAKE_CONFIRM)
-            .setSmallIcon(R.drawable.ic_alarm)
-            .setContentTitle(AlarmPublicText.GENERIC_ALARM_LABEL)
-            .setContentText(AlarmPublicText.GENERIC_ALARM_LABEL)
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setCategory(NotificationCompat.CATEGORY_ALARM)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .build()
-
-        val notification = NotificationCompat.Builder(context, CHANNEL_WAKE_CONFIRM)
-            .setSmallIcon(R.drawable.ic_alarm)
-            .setContentTitle(title)
-            .setContentText(contentText)
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setCategory(NotificationCompat.CATEGORY_ALARM)
-            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-            .setPublicVersion(publicNotification)
-            .setFullScreenIntent(fullScreenPi, true)
-            .setContentIntent(fullScreenPi)
-            .setAutoCancel(true)
-            .setOngoing(true)
-            .build()
-
-        nm.notify(notifTag, notifId, notification)
-        return true
-    }
+    ): Boolean = postPrompt(
+        context = context,
+        alarmId = alarmId,
+        label = label,
+        hideLabel = hideLabel,
+        fireId = fireId,
+        scheduledAt = scheduledAt,
+        refireCount = refireCount,
+        deadlineMillis = deadlineMillis
+    )
 
     private fun resolveCanonicalClockAndBoot(): Triple<Long, Long, Long> {
         testClockAndBootProvider?.invoke()?.let { return it }
@@ -1092,101 +1684,140 @@ class WakeConfirmWorker @AssistedInject constructor(
             }
 
             PHASE_TIMEOUT -> {
-                if (currentSession.sessionVersion != expectedVersion ||
-                    currentSession.sessionState != AlarmSessionState.WAKE_CHECK_ACTIVE.name
-                ) {
-                    cancelCanonicalPrompt(context, sessionId, expectedVersion)
-                    return Result.success()
+                val isPostTimeoutRecovery =
+                    currentSession.sessionState == AlarmSessionState.FIRING.name &&
+                        currentSession.sessionVersion == expectedVersion + 1L
+                if (!isPostTimeoutRecovery) {
+                    if (currentSession.sessionVersion != expectedVersion ||
+                        currentSession.sessionState != AlarmSessionState.WAKE_CHECK_ACTIVE.name
+                    ) {
+                        cancelCanonicalPrompt(context, sessionId, expectedVersion)
+                        return Result.success()
+                    }
+                    if (currentSession.wakeCheckDeadlineEpochMs <= 0L) {
+                        recordIncident(
+                            alarmId = currentSession.alarmId,
+                            fireId = currentSession.fireId,
+                            scheduledAt = currentSession.canonicalBaseTriggerMs,
+                            status = AlarmIncidentEvent.STATUS_FAILED,
+                            reasonCode = "WAKE_CHECK_MISSING_DURABLE_DEADLINE"
+                        )
+                        return Result.failure()
+                    }
+                    val hasValidMonotonicDeadline = currentSession.wakeCheckDeadlineElapsedMs > 0L &&
+                        currentSession.wakeCheckBootCount > 0L &&
+                        bootCount == currentSession.wakeCheckBootCount &&
+                        elapsedMs >= 0L
+                    val isEarly = if (hasValidMonotonicDeadline) {
+                        elapsedMs < currentSession.wakeCheckDeadlineElapsedMs
+                    } else {
+                        nowWallMs < currentSession.wakeCheckDeadlineEpochMs
+                    }
+                    // F58: Early timeout callback — preserve the prompt and re-enqueue for remaining time!
+                    if (isEarly) {
+                        val remainingDelayMs = if (hasValidMonotonicDeadline) {
+                            (currentSession.wakeCheckDeadlineElapsedMs - elapsedMs).coerceAtLeast(0L)
+                        } else {
+                            (currentSession.wakeCheckDeadlineEpochMs - nowWallMs).coerceAtLeast(0L)
+                        }
+                        return when (
+                            val reEnqueue = enqueueCanonicalWakeCheckTimeout(
+                                context = context.applicationContext,
+                                session = currentSession,
+                                nowWallMs = nowWallMs,
+                                remainingDelayMs = remainingDelayMs
+                            )
+                        ) {
+                            is CanonicalEnqueueOutcome.Enqueued,
+                            is CanonicalEnqueueOutcome.RecoveryRegistered -> Result.success()
+                            is CanonicalEnqueueOutcome.Failed -> {
+                                recordIncident(
+                                    alarmId = currentSession.alarmId,
+                                    fireId = currentSession.fireId,
+                                    scheduledAt = currentSession.canonicalBaseTriggerMs,
+                                    status = AlarmIncidentEvent.STATUS_FAILED,
+                                    reasonCode = "WAKE_CHECK_TIMEOUT_REENQUEUE_FAILED_${reEnqueue.reason}"
+                                )
+                                if (reEnqueue.isTransient) Result.retry() else Result.failure()
+                            }
+                            is CanonicalEnqueueOutcome.Blocked -> {
+                                recordIncident(
+                                    alarmId = currentSession.alarmId,
+                                    fireId = currentSession.fireId,
+                                    scheduledAt = currentSession.canonicalBaseTriggerMs,
+                                    status = AlarmIncidentEvent.STATUS_FAILED,
+                                    reasonCode = "WAKE_CHECK_TIMEOUT_REENQUEUE_BLOCKED_${reEnqueue.reason}"
+                                )
+                                Result.failure()
+                            }
+                        }
+                    }
                 }
-                if (currentSession.wakeCheckDeadlineEpochMs <= 0L) {
+                if (!AlarmScheduler.canScheduleExactAlarms(context)) {
+                    cancelCanonicalPrompt(context, sessionId, expectedVersion)
+                    AlarmService.clearExternalCanonicalEnvelopeIfMatching(currentSession.sessionId)
+                    terminateWakeCheckRefireFailure(
+                        activeBridge = activeBridge,
+                        session = currentSession,
+                        reason = "WAKE_CHECK_REFIRE_EXACT_ALARM_PERMISSION_DENIED",
+                        nowWallMs = nowWallMs,
+                        elapsedMs = elapsedMs,
+                        bootCount = bootCount
+                    )
                     recordIncident(
                         alarmId = currentSession.alarmId,
                         fireId = currentSession.fireId,
                         scheduledAt = currentSession.canonicalBaseTriggerMs,
                         status = AlarmIncidentEvent.STATUS_FAILED,
-                        reasonCode = "WAKE_CHECK_MISSING_DURABLE_DEADLINE"
+                        reasonCode = "WAKE_CHECK_REFIRE_EXACT_ALARM_PERMISSION_DENIED"
                     )
                     return Result.failure()
                 }
-                val hasValidMonotonicDeadline = currentSession.wakeCheckDeadlineElapsedMs > 0L &&
-                    currentSession.wakeCheckBootCount > 0L &&
-                    bootCount == currentSession.wakeCheckBootCount &&
-                    elapsedMs >= 0L
-                val isEarly = if (hasValidMonotonicDeadline) {
-                    elapsedMs < currentSession.wakeCheckDeadlineElapsedMs
+                val refiredSession = if (isPostTimeoutRecovery) {
+                    // P3-C: Timeout CAS already committed FIRING; recover exact-alarm refire registration
+                    // strictly from persisted state without re-executing onWakeCheckTimeout.
+                    currentSession
                 } else {
-                    nowWallMs < currentSession.wakeCheckDeadlineEpochMs
-                }
-                // F58: Early timeout callback — preserve the prompt and re-enqueue for remaining time!
-                if (isEarly) {
-                    val remainingDelayMs = if (hasValidMonotonicDeadline) {
-                        (currentSession.wakeCheckDeadlineElapsedMs - elapsedMs).coerceAtLeast(0L)
-                    } else {
-                        (currentSession.wakeCheckDeadlineEpochMs - nowWallMs).coerceAtLeast(0L)
-                    }
-                    return when (
-                        val reEnqueue = enqueueCanonicalWakeCheckTimeout(
-                            context = context.applicationContext,
-                            session = currentSession,
-                            nowWallMs = nowWallMs,
-                            remainingDelayMs = remainingDelayMs
+                    val timeoutOutcome = activeBridge.onWakeCheckTimeout(
+                        BridgeTerminalRequest(
+                            sessionId = currentSession.sessionId,
+                            expectedVersion = currentSession.sessionVersion,
+                            expectedState = currentSession.sessionState,
+                            expectedAdmissionKey = currentSession.admissionKey,
+                            expectedGeneration = currentSession.generation,
+                            expectedRevision = currentSession.revision,
+                            nowWallClockMs = nowWallMs,
+                            elapsedRealtimeMs = elapsedMs,
+                            bootCount = bootCount
                         )
-                    ) {
-                        is CanonicalEnqueueOutcome.Enqueued,
-                        is CanonicalEnqueueOutcome.RecoveryRegistered -> Result.success()
-                        is CanonicalEnqueueOutcome.Failed -> {
-                            recordIncident(
-                                alarmId = currentSession.alarmId,
-                                fireId = currentSession.fireId,
-                                scheduledAt = currentSession.canonicalBaseTriggerMs,
-                                status = AlarmIncidentEvent.STATUS_FAILED,
-                                reasonCode = "WAKE_CHECK_TIMEOUT_REENQUEUE_FAILED_${reEnqueue.reason}"
-                            )
-                            if (reEnqueue.isTransient) Result.retry() else Result.failure()
-                        }
-                        is CanonicalEnqueueOutcome.Blocked -> {
-                            recordIncident(
-                                alarmId = currentSession.alarmId,
-                                fireId = currentSession.fireId,
-                                scheduledAt = currentSession.canonicalBaseTriggerMs,
-                                status = AlarmIncidentEvent.STATUS_FAILED,
-                                reasonCode = "WAKE_CHECK_TIMEOUT_REENQUEUE_BLOCKED_${reEnqueue.reason}"
-                            )
-                            Result.failure()
-                        }
-                    }
-                }
-                val timeoutOutcome = activeBridge.onWakeCheckTimeout(
-                    BridgeTerminalRequest(
-                        sessionId = currentSession.sessionId,
-                        expectedVersion = currentSession.sessionVersion,
-                        expectedState = currentSession.sessionState,
-                        expectedAdmissionKey = currentSession.admissionKey,
-                        expectedGeneration = currentSession.generation,
-                        expectedRevision = currentSession.revision,
-                        nowWallClockMs = nowWallMs,
-                        elapsedRealtimeMs = elapsedMs,
-                        bootCount = bootCount
                     )
-                )
-                val refiredSession = when (timeoutOutcome) {
-                    is SessionBridgeOutcome.CanonicalResult -> when (val tOutcome = timeoutOutcome.outcome) {
-                        is SessionTransitionOutcome.Success -> tOutcome.session
-                        is SessionTransitionOutcome.RepositoryWriteFailed -> return Result.retry()
-                        else -> {
-                            val latest = activeBridge.getSessionById(sessionId)
-                            if (latest == null ||
-                                latest.sessionState != AlarmSessionState.WAKE_CHECK_ACTIVE.name ||
-                                latest.sessionVersion != expectedVersion
-                            ) {
-                                cancelCanonicalPrompt(context, sessionId, expectedVersion)
-                                return Result.success()
+                    when (timeoutOutcome) {
+                        is SessionBridgeOutcome.CanonicalResult -> when (val tOutcome = timeoutOutcome.outcome) {
+                            is SessionTransitionOutcome.Success -> tOutcome.session
+                            is SessionTransitionOutcome.RepositoryWriteFailed -> return Result.retry()
+                            else -> {
+                                val latest = activeBridge.getSessionById(sessionId)
+                                if (latest != null &&
+                                    latest.sessionState == AlarmSessionState.FIRING.name &&
+                                    latest.sessionVersion == expectedVersion + 1L
+                                ) {
+                                    // P3-C: Another recovery path (e.g., BootRescheduleWorker CAS) committed
+                                    // WakeCheckTimeout -> FIRING concurrently; recover exact-alarm refire registration.
+                                    latest
+                                } else if (latest == null ||
+                                    latest.sessionState != AlarmSessionState.WAKE_CHECK_ACTIVE.name ||
+                                    latest.sessionVersion != expectedVersion
+                                ) {
+                                    cancelCanonicalPrompt(context, sessionId, expectedVersion)
+                                    return Result.success()
+                                } else {
+                                    return Result.retry()
+                                }
                             }
-                            return Result.retry()
                         }
+                        is SessionBridgeOutcome.FailClosedRejected -> return Result.retry()
+                        else -> return Result.success()
                     }
-                    is SessionBridgeOutcome.FailClosedRejected -> return Result.retry()
-                    else -> return Result.success()
                 }
                 cancelCanonicalPrompt(context, sessionId, expectedVersion)
                 AlarmService.clearExternalCanonicalEnvelopeIfMatching(refiredSession.sessionId)
@@ -1203,7 +1834,7 @@ class WakeConfirmWorker @AssistedInject constructor(
                     postElection.session.sessionId == refiredSession.sessionId &&
                     postElection.session.sessionVersion == refiredSession.sessionVersion
                 ) {
-                    // F61: Re-verify FG owner, cycle, and lease immediately before starting service or fallback.
+                    // F61: Re-verify FG owner, cycle, and lease immediately before scheduling exact alarm refire.
                     val latestBeforeStart = activeBridge.getSessionById(refiredSession.sessionId)
                     val startAuthorized = latestBeforeStart != null &&
                         latestBeforeStart.sessionVersion == refiredSession.sessionVersion &&
@@ -1215,45 +1846,81 @@ class WakeConfirmWorker @AssistedInject constructor(
                     if (!startAuthorized) {
                         return Result.success()
                     }
-                    val refireIntent = AlarmFireDismissContract.wakeCheckRefireServiceIntent(
-                        context = context,
-                        alarmId = refiredSession.alarmId,
-                        scheduledAt = refiredSession.canonicalBaseTriggerMs,
-                        fireId = refiredSession.fireId,
-                        sessionId = refiredSession.sessionId,
-                        cycleVersion = refiredSession.sessionVersion
-                    )
-                    val launcher = testStartForegroundServiceOverride
-                    if (launcher != null) {
-                        launcher.invoke(refireIntent)
-                    } else {
-                        try {
-                            context.startForegroundService(refireIntent)
-                        } catch (_: Exception) {
-                            val alarm = alarmRepository.getById(refiredSession.alarmId)?.sanitized()
-                            if (alarm != null) {
-                                AlarmFullScreenFallback.postCanonical(
-                                    context = context,
-                                    alarmId = alarm.id,
-                                    scheduledAt = refiredSession.canonicalBaseTriggerMs,
-                                    fireId = refiredSession.fireId,
-                                    hideLabel = preferencesManager.getCurrentSettings().hideAlarmLabelsOnPublicSurfaces,
-                                    label = alarm.label,
-                                    canonicalEnvelope = AlarmFireDismissContract.CanonicalEnvelope.fromSession(refiredSession),
-                                    alarmState = AlarmSessionState.FIRING.name,
-                                    preNotifyCanonicalVerifier = {
-                                        val latest = activeBridge.getSessionById(refiredSession.sessionId)
-                                        latest != null &&
-                                            latest.sessionState == AlarmSessionState.FIRING.name &&
-                                            latest.sessionVersion == refiredSession.sessionVersion &&
-                                            activeBridge.verifyCanonicalForegroundOwnerStillCurrent(
-                                                expectedSessionId = refiredSession.sessionId,
-                                                expectedLease = postElection.ownerLease
-                                            )
-                                    }
-                                )
-                            }
+                    val showAlarmClockIcon = preferencesManager.getCurrentSettings().showAlarmClockIcon
+                    try {
+                        val scheduled = AlarmScheduler.scheduleWakeCheckRefireExactAlarm(
+                            context = context,
+                            session = refiredSession,
+                            triggerAtMs = nowWallMs,
+                            showAlarmClockIcon = showAlarmClockIcon
+                        )
+                        if (!scheduled) {
+                            terminateWakeCheckRefireFailure(
+                                activeBridge = activeBridge,
+                                session = refiredSession,
+                                reason = "WAKE_CHECK_REFIRE_EXACT_ALARM_UNAVAILABLE",
+                                nowWallMs = nowWallMs,
+                                elapsedMs = elapsedMs,
+                                bootCount = bootCount
+                            )
+                            recordIncident(
+                                alarmId = refiredSession.alarmId,
+                                fireId = refiredSession.fireId,
+                                scheduledAt = refiredSession.canonicalBaseTriggerMs,
+                                status = AlarmIncidentEvent.STATUS_FAILED,
+                                reasonCode = "WAKE_CHECK_REFIRE_EXACT_ALARM_UNAVAILABLE"
+                            )
+                            return Result.failure()
                         }
+                        recordIncident(
+                            alarmId = refiredSession.alarmId,
+                            fireId = refiredSession.fireId,
+                            scheduledAt = refiredSession.canonicalBaseTriggerMs,
+                            type = AlarmIncidentEvent.TYPE_SCHEDULE,
+                            status = AlarmIncidentEvent.STATUS_SUCCEEDED,
+                            reasonCode = if (showAlarmClockIcon) {
+                                "WAKE_CHECK_REFIRE_SET_ALARM_CLOCK"
+                            } else {
+                                "WAKE_CHECK_REFIRE_SET_EXACT_ALLOW_WHILE_IDLE"
+                            }
+                        )
+                    } catch (se: SecurityException) {
+                        terminateWakeCheckRefireFailure(
+                            activeBridge = activeBridge,
+                            session = refiredSession,
+                            reason = "WAKE_CHECK_REFIRE_OS_SECURITY_EXCEPTION",
+                            nowWallMs = nowWallMs,
+                            elapsedMs = elapsedMs,
+                            bootCount = bootCount
+                        )
+                        recordIncident(
+                            alarmId = refiredSession.alarmId,
+                            fireId = refiredSession.fireId,
+                            scheduledAt = refiredSession.canonicalBaseTriggerMs,
+                            status = AlarmIncidentEvent.STATUS_FAILED,
+                            reasonCode = "WAKE_CHECK_REFIRE_OS_SECURITY_EXCEPTION"
+                        )
+                        return Result.failure()
+                    } catch (e: Exception) {
+                        recordIncident(
+                            alarmId = refiredSession.alarmId,
+                            fireId = refiredSession.fireId,
+                            scheduledAt = refiredSession.canonicalBaseTriggerMs,
+                            status = AlarmIncidentEvent.STATUS_FAILED,
+                            reasonCode = "WAKE_CHECK_REFIRE_OS_SCHEDULE_FAILED_${e.javaClass.simpleName}"
+                        )
+                        if (runAttemptCount < MAX_REFIRE_SCHEDULE_RETRIES) {
+                            return Result.retry()
+                        }
+                        terminateWakeCheckRefireFailure(
+                            activeBridge = activeBridge,
+                            session = refiredSession,
+                            reason = "WAKE_CHECK_REFIRE_OS_SCHEDULE_RETRY_EXHAUSTED",
+                            nowWallMs = nowWallMs,
+                            elapsedMs = elapsedMs,
+                            bootCount = bootCount
+                        )
+                        return Result.failure()
                     }
                 }
                 return Result.success()
@@ -1310,11 +1977,39 @@ class WakeConfirmWorker @AssistedInject constructor(
         return true
     }
 
-    private fun cancelPrompt(alarmId: Long, scheduledAt: Long, cancelLegacyUntagged: Boolean = false) {
-        val nm = context.getSystemService(NotificationManager::class.java) ?: return
-        nm.cancel(notificationTag(alarmId, scheduledAt), notificationId(alarmId, scheduledAt))
-        if (cancelLegacyUntagged) {
-            nm.cancel(notificationId(alarmId, 0L))
+    private fun cancelPrompt(alarmId: Long, scheduledAt: Long, cancelLegacyUntagged: Boolean = false) =
+        cancelPrompt(context, alarmId, scheduledAt, cancelLegacyUntagged)
+
+    private suspend fun terminateWakeCheckRefireFailure(
+        activeBridge: AlarmSessionRuntimeBridge,
+        session: AlarmSessionEntity,
+        reason: String,
+        nowWallMs: Long,
+        elapsedMs: Long,
+        bootCount: Long
+    ) {
+        val outcome = activeBridge.onAbsoluteTimeout(
+            request = BridgeTerminalRequest(
+                sessionId = session.sessionId,
+                expectedVersion = session.sessionVersion,
+                expectedState = session.sessionState,
+                expectedAdmissionKey = session.admissionKey,
+                expectedGeneration = session.generation,
+                expectedRevision = session.revision,
+                nowWallClockMs = nowWallMs,
+                elapsedRealtimeMs = elapsedMs,
+                bootCount = bootCount
+            ),
+            reason = reason
+        )
+        if (outcome is SessionBridgeOutcome.CanonicalResult &&
+            outcome.outcome is SessionTransitionOutcome.Success
+        ) {
+            activeBridge.electForegroundOwner(
+                nowWallClockMs = nowWallMs,
+                elapsedRealtimeMs = elapsedMs,
+                bootCount = bootCount
+            )
         }
     }
 

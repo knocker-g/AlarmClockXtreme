@@ -177,6 +177,11 @@ class Kno42CanonicalWakeCheckTest {
         db.openHelper.writableDatabase.execSQL("DELETE FROM alarm_incident_events")
         clearScheduledAlarms()
         WakeConfirmOccurrenceStore.resetSeamsForTesting()
+        com.sysadmindoc.alarmclock.receiver.testWakeCheckRefireServiceStarter = null
+        com.sysadmindoc.alarmclock.receiver.testWakeCheckRefireBridgeProvider = null
+        com.sysadmindoc.alarmclock.receiver.testWakeCheckRefirePreferencesManager = null
+        com.sysadmindoc.alarmclock.receiver.testCanonicalBridgeAuthorityOverride = null
+        AlarmScheduler.testWakeCheckRefireOsScheduleOverride = null
         AlarmService.activeAlarm.set(null)
         AlarmService.activeCanonicalEnvelope.value = null
         AlarmService.clearUiGuardsForTesting()
@@ -200,6 +205,11 @@ class Kno42CanonicalWakeCheckTest {
         clearAllCanonicalTables()
         clearScheduledAlarms()
         WakeConfirmOccurrenceStore.resetSeamsForTesting()
+        com.sysadmindoc.alarmclock.receiver.testWakeCheckRefireServiceStarter = null
+        com.sysadmindoc.alarmclock.receiver.testWakeCheckRefireBridgeProvider = null
+        com.sysadmindoc.alarmclock.receiver.testWakeCheckRefirePreferencesManager = null
+        com.sysadmindoc.alarmclock.receiver.testCanonicalBridgeAuthorityOverride = null
+        AlarmScheduler.testWakeCheckRefireOsScheduleOverride = null
         AlarmService.activeAlarm.set(null)
         AlarmService.activeCanonicalEnvelope.value = null
         AlarmService.clearUiGuardsForTesting()
@@ -380,6 +390,34 @@ class Kno42CanonicalWakeCheckTest {
         worker.testClockAndBootProvider = { Triple(wallClock(), elapsedClock(), bootClock()) }
         worker.testStartForegroundServiceOverride = { intent -> startedServiceIntents.add(intent) }
         return worker
+    }
+
+    private fun scheduledWakeCheckRefireBroadcasts(): List<Intent> {
+        val shadowAm = shadowOf(context.getSystemService(AlarmManager::class.java))
+        return shadowAm.scheduledAlarms.mapNotNull { scheduled ->
+            val saved = shadowOf(scheduled.operation).savedIntent
+            if (saved.action == AlarmService.ACTION_WAKE_CHECK_REFIRE) saved else null
+        }
+    }
+
+    private fun dispatchScheduledWakeCheckRefiresViaReceiver(): List<Intent> {
+        val broadcasts = scheduledWakeCheckRefireBroadcasts()
+        val startedServices = mutableListOf<Intent>()
+        val prevAuthority = com.sysadmindoc.alarmclock.receiver.testCanonicalBridgeAuthorityOverride
+        val prevStarter = com.sysadmindoc.alarmclock.receiver.testWakeCheckRefireServiceStarter
+        com.sysadmindoc.alarmclock.receiver.testCanonicalBridgeAuthorityOverride = activeAuthority
+        com.sysadmindoc.alarmclock.receiver.testWakeCheckRefireServiceStarter = { svcIntent ->
+            startedServices.add(svcIntent)
+        }
+        try {
+            broadcasts.forEach { broadcastIntent ->
+                com.sysadmindoc.alarmclock.receiver.AlarmReceiver().onReceive(context, broadcastIntent)
+            }
+        } finally {
+            com.sysadmindoc.alarmclock.receiver.testWakeCheckRefireServiceStarter = prevStarter
+            com.sysadmindoc.alarmclock.receiver.testCanonicalBridgeAuthorityOverride = prevAuthority
+        }
+        return startedServices
     }
 
     private fun createMockPreferences(
@@ -719,15 +757,19 @@ class Kno42CanonicalWakeCheckTest {
         assertEquals(1, refired.snoozeCount)
         assertTrue(refired.challengeUnlocked)
         assertEquals(0L, refired.fgAccumulatedElapsedMs)
-        assertEquals(AlarmService.ACTION_WAKE_CHECK_REFIRE, startedServices.singleOrNull()?.action)
+        assertTrue(startedServices.isEmpty())
+        val refireBroadcasts = scheduledWakeCheckRefireBroadcasts()
+        assertEquals(1, refireBroadcasts.size)
         val nm = context.getSystemService(NotificationManager::class.java)
         assertEquals(0, shadowOf(nm).allNotifications.size)
 
-        // Verify AlarmService accepts ACTION_WAKE_CHECK_REFIRE and resumes FG FIRING cleanly
+        // Verify AlarmReceiver dispatches ACTION_WAKE_CHECK_REFIRE and AlarmService resumes FG FIRING cleanly
+        val deliveredServiceIntents = dispatchScheduledWakeCheckRefiresViaReceiver()
+        assertEquals(AlarmService.ACTION_WAKE_CHECK_REFIRE, deliveredServiceIntents.singleOrNull()?.action)
         val refireController = Robolectric.buildService(AlarmService::class.java)
         refireController.create()
         configureServiceHarness(refireController.get(), { nowWall }, { nowElapsed })
-        runServiceStartAndAwait(refireController, startedServices.single()) { svc, d ->
+        runServiceStartAndAwait(refireController, deliveredServiceIntents.single()) { svc, d ->
             svc.testStartAlarmCompletionLatch = d
         }
         assertEquals(AlarmSessionState.FIRING.name, AlarmService.activeAlarm.get()?.state)
@@ -774,8 +816,9 @@ class Kno42CanonicalWakeCheckTest {
 
         nowWall = a1.wakeCheckDeadlineEpochMs
         nowElapsed += 60_000L
-        val c1Refires = mutableListOf<Intent>()
-        buildWakeConfirmWorker(a1.sessionId, WakeConfirmWorker.PHASE_TIMEOUT, a1.sessionVersion, { nowWall }, { nowElapsed }, startedServiceIntents = c1Refires).doWork()
+        buildWakeConfirmWorker(a1.sessionId, WakeConfirmWorker.PHASE_TIMEOUT, a1.sessionVersion, { nowWall }, { nowElapsed }).doWork()
+        val c1Refires = dispatchScheduledWakeCheckRefiresViaReceiver()
+        clearScheduledAlarms()
 
         // Cycle 2: Refire -> Stop -> WAITING -> ACTIVE
         val c2Svc = Robolectric.buildService(AlarmService::class.java).apply { create() }
@@ -871,6 +914,7 @@ class Kno42CanonicalWakeCheckTest {
         ).doWork()
         assertEquals(AlarmSessionState.COMPLETED.name, sessionRepository.getSessionById(w.sessionId)!!.sessionState)
         assertTrue(loserRefires.isEmpty())
+        assertTrue(scheduledWakeCheckRefireBroadcasts().isEmpty())
 
         // Separate session: 5h Absolute Timeout supersedes WAKE_CHECK_ACTIVE
         val absAlarm = insertTestAlarm(
@@ -916,6 +960,7 @@ class Kno42CanonicalWakeCheckTest {
         assertEquals(AlarmSessionState.COMPLETED.name, expired.sessionState)
         assertEquals("ABSOLUTE_TIMEOUT", expired.terminalReason)
         assertTrue(absRefires.isEmpty())
+        assertTrue(scheduledWakeCheckRefireBroadcasts().isEmpty())
 
         controller.destroy()
         wakeSvc.destroy()
@@ -995,6 +1040,7 @@ class Kno42CanonicalWakeCheckTest {
         val refiredBgA = sessionRepository.getSessionById(envA.sessionId)!!
         assertEquals(AlarmSessionState.FIRING.name, refiredBgA.sessionState)
         assertTrue(bgRefires.isEmpty())
+        assertTrue(scheduledWakeCheckRefireBroadcasts().isEmpty())
         assertEquals(0, shadowOf(nm).allNotifications.size)
         assertEquals(fgAlarm.id, AlarmService.activeAlarm.get()?.alarmId)
         assertEquals(

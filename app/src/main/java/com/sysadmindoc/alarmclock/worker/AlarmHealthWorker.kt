@@ -54,16 +54,49 @@ class AlarmHealthWorker @AssistedInject constructor(
             return Result.retry()
         }
 
-        try {
+        val wakeConfirmRecoveryResult = try {
+            val incidentRepo = runCatching {
+                com.sysadmindoc.alarmclock.data.repository.AlarmIncidentRepository(
+                    alarmRepository.database.alarmIncidentEventDao(),
+                    applicationContext
+                )
+            }.getOrNull()
             WakeConfirmOccurrenceStore.recoverPendingEnqueues(
                 context = applicationContext,
                 alarmRepository = alarmRepository,
-                trigger = WakeConfirmOccurrenceStore.RecoveryTrigger.HEALTH_CHECK
+                trigger = WakeConfirmOccurrenceStore.RecoveryTrigger.HEALTH_CHECK,
+                alarmIncidentRepository = incidentRepo
             )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             android.util.Log.w("AlarmHealthWorker", "Pending WakeConfirm recovery failed", e)
+            if (runAttemptCount < MAX_ATTEMPTS) {
+                return Result.retry()
+            }
+            return Result.failure()
+        }
+        if (wakeConfirmRecoveryResult.refireRetryNeededCount > 0) {
+            if (runAttemptCount < MAX_ATTEMPTS) {
+                android.util.Log.w(
+                    "AlarmHealthWorker",
+                    "Pending WakeConfirm refire recovery incomplete (retryNeeded=${wakeConfirmRecoveryResult.refireRetryNeededCount}, " +
+                        "failed=${wakeConfirmRecoveryResult.refireFailedCount}); requesting retry"
+                )
+                return Result.retry()
+            } else {
+                android.util.Log.e(
+                    "AlarmHealthWorker",
+                    "Pending WakeConfirm refire recovery exhausted MAX_ATTEMPTS ($MAX_ATTEMPTS); returning failure"
+                )
+                return Result.failure()
+            }
+        } else if (wakeConfirmRecoveryResult.refireFailedCount > 0) {
+            android.util.Log.e(
+                "AlarmHealthWorker",
+                "Pending WakeConfirm refire recovery permanently failed (failed=${wakeConfirmRecoveryResult.refireFailedCount}); returning failure"
+            )
+            return Result.failure()
         }
 
         try {
