@@ -331,7 +331,10 @@ object AlarmFireDismissContract {
         scheduledAt: Long,
         fireId: String = fireId(alarmId, scheduledAt),
         sessionId: String,
-        cycleVersion: Long
+        cycleVersion: Long,
+        generation: Int = -1,
+        revision: Int = -1,
+        occurrenceKey: String = ""
     ): Intent = Intent(context, AlarmService::class.java).apply {
         action = AlarmService.ACTION_WAKE_CHECK_REFIRE
         putExtra(AlarmScheduler.EXTRA_ALARM_ID, alarmId)
@@ -339,6 +342,420 @@ object AlarmFireDismissContract {
         putExtra(AlarmScheduler.EXTRA_ALARM_FIRE_ID, fireId)
         putExtra(EXTRA_CANONICAL_SESSION_ID, sessionId)
         putExtra(EXTRA_CANONICAL_VERSION, cycleVersion)
+        if (generation >= 0) {
+            putExtra(EXTRA_CANONICAL_GENERATION, generation)
+        }
+        if (revision >= 0) {
+            putExtra(EXTRA_CANONICAL_REVISION, revision)
+        }
+        if (occurrenceKey.isNotBlank()) {
+            putExtra(EXTRA_CANONICAL_OCCURRENCE_KEY, occurrenceKey)
+        }
+    }
+
+    fun wakeCheckRefireBroadcastIntent(
+        context: Context,
+        alarmId: Long,
+        scheduledAt: Long,
+        fireId: String = fireId(alarmId, scheduledAt),
+        sessionId: String,
+        cycleVersion: Long,
+        generation: Int,
+        revision: Int,
+        occurrenceKey: String
+    ): Intent {
+        val envelope = CanonicalEnvelope(
+            sessionId = sessionId,
+            sessionVersion = cycleVersion,
+            generation = generation,
+            revision = revision,
+            occurrenceKey = occurrenceKey
+        )
+        return Intent(context, com.sysadmindoc.alarmclock.receiver.AlarmReceiver::class.java).apply {
+            action = AlarmService.ACTION_WAKE_CHECK_REFIRE
+            data = occurrenceUri(
+                kind = "wake_check_refire",
+                alarmId = alarmId,
+                scheduledAt = scheduledAt,
+                fireId = fireId,
+                canonicalEnvelope = envelope
+            )
+            putExtra(AlarmScheduler.EXTRA_ALARM_ID, alarmId)
+            putExtra(AlarmScheduler.EXTRA_SCHEDULED_AT, scheduledAt)
+            putExtra(AlarmScheduler.EXTRA_ALARM_FIRE_ID, fireId)
+            envelope.writeTo(this)
+        }
+    }
+
+    fun wakeCheckRefireBroadcastPendingIntent(
+        context: Context,
+        alarmId: Long,
+        scheduledAt: Long,
+        fireId: String = fireId(alarmId, scheduledAt),
+        sessionId: String,
+        cycleVersion: Long,
+        generation: Int,
+        revision: Int,
+        occurrenceKey: String
+    ): PendingIntent {
+        val envelope = CanonicalEnvelope(
+            sessionId = sessionId,
+            sessionVersion = cycleVersion,
+            generation = generation,
+            revision = revision,
+            occurrenceKey = occurrenceKey
+        )
+        val intent = wakeCheckRefireBroadcastIntent(
+            context = context,
+            alarmId = alarmId,
+            scheduledAt = scheduledAt,
+            fireId = fireId,
+            sessionId = sessionId,
+            cycleVersion = cycleVersion,
+            generation = generation,
+            revision = revision,
+            occurrenceKey = occurrenceKey
+        )
+        return PendingIntent.getBroadcast(
+            context,
+            occurrenceRequestCode(
+                kind = "wake_check_refire",
+                alarmId = alarmId,
+                scheduledAt = scheduledAt,
+                fireId = fireId,
+                canonicalEnvelope = envelope
+            ),
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    fun lookupWakeCheckRefireBroadcastPendingIntent(
+        context: Context,
+        alarmId: Long,
+        scheduledAt: Long,
+        fireId: String = fireId(alarmId, scheduledAt),
+        sessionId: String,
+        cycleVersion: Long,
+        generation: Int,
+        revision: Int,
+        occurrenceKey: String
+    ): PendingIntent? {
+        val envelope = CanonicalEnvelope(
+            sessionId = sessionId,
+            sessionVersion = cycleVersion,
+            generation = generation,
+            revision = revision,
+            occurrenceKey = occurrenceKey
+        )
+        val intent = wakeCheckRefireBroadcastIntent(
+            context = context,
+            alarmId = alarmId,
+            scheduledAt = scheduledAt,
+            fireId = fireId,
+            sessionId = sessionId,
+            cycleVersion = cycleVersion,
+            generation = generation,
+            revision = revision,
+            occurrenceKey = occurrenceKey
+        )
+        return PendingIntent.getBroadcast(
+            context,
+            occurrenceRequestCode(
+                kind = "wake_check_refire",
+                alarmId = alarmId,
+                scheduledAt = scheduledAt,
+                fireId = fireId,
+                canonicalEnvelope = envelope
+            ),
+            intent,
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    fun legacyWakeCheckRefireBroadcastIntent(
+        context: Context,
+        alarmId: Long,
+        scheduledAt: Long,
+        fireId: String = fireId(alarmId, scheduledAt),
+        refireCount: Int,
+        expectedGeneration: Int = 0,
+        restoreEpoch: Long = 0L
+    ): Intent {
+        val resolvedFireId = fireId.ifBlank { fireId(alarmId, scheduledAt) }
+        return Intent(context, com.sysadmindoc.alarmclock.receiver.AlarmReceiver::class.java).apply {
+            action = AlarmService.ACTION_LEGACY_WAKE_CHECK_REFIRE
+            data = occurrenceUri(
+                kind = "legacy_wake_check_refire_r$refireCount",
+                alarmId = alarmId,
+                scheduledAt = scheduledAt,
+                fireId = resolvedFireId
+            )
+            putExtra(AlarmScheduler.EXTRA_ALARM_ID, alarmId)
+            putExtra(AlarmScheduler.EXTRA_SCHEDULED_AT, scheduledAt)
+            putExtra(AlarmScheduler.EXTRA_ALARM_FIRE_ID, resolvedFireId)
+            putExtra(AlarmService.EXTRA_WAKE_CONFIRM_REFIRE_COUNT, refireCount)
+            if (expectedGeneration > 0) {
+                putExtra(AlarmScheduler.EXTRA_EXPECTED_GENERATION, expectedGeneration)
+            }
+            if (restoreEpoch > 0L) {
+                putExtra(AlarmScheduler.EXTRA_RESTORE_EPOCH, restoreEpoch)
+            }
+        }
+    }
+
+    fun legacyWakeCheckRefireBroadcastPendingIntent(
+        context: Context,
+        alarmId: Long,
+        scheduledAt: Long,
+        fireId: String = fireId(alarmId, scheduledAt),
+        refireCount: Int,
+        expectedGeneration: Int = 0,
+        restoreEpoch: Long = 0L
+    ): PendingIntent {
+        val resolvedFireId = fireId.ifBlank { fireId(alarmId, scheduledAt) }
+        val intent = legacyWakeCheckRefireBroadcastIntent(
+            context = context,
+            alarmId = alarmId,
+            scheduledAt = scheduledAt,
+            fireId = resolvedFireId,
+            refireCount = refireCount,
+            expectedGeneration = expectedGeneration,
+            restoreEpoch = restoreEpoch
+        )
+        return PendingIntent.getBroadcast(
+            context,
+            occurrenceRequestCode(
+                kind = "legacy_wake_check_refire_r$refireCount",
+                alarmId = alarmId,
+                scheduledAt = scheduledAt,
+                fireId = resolvedFireId
+            ),
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    fun lookupLegacyWakeCheckRefireBroadcastPendingIntent(
+        context: Context,
+        alarmId: Long,
+        scheduledAt: Long,
+        fireId: String = fireId(alarmId, scheduledAt),
+        refireCount: Int
+    ): PendingIntent? {
+        val resolvedFireId = fireId.ifBlank { fireId(alarmId, scheduledAt) }
+        val intent = legacyWakeCheckRefireBroadcastIntent(
+            context = context,
+            alarmId = alarmId,
+            scheduledAt = scheduledAt,
+            fireId = resolvedFireId,
+            refireCount = refireCount
+        )
+        return PendingIntent.getBroadcast(
+            context,
+            occurrenceRequestCode(
+                kind = "legacy_wake_check_refire_r$refireCount",
+                alarmId = alarmId,
+                scheduledAt = scheduledAt,
+                fireId = resolvedFireId
+            ),
+            intent,
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    fun legacyWakeConfirmStartBroadcastIntent(
+        context: Context,
+        alarmId: Long,
+        scheduledAt: Long,
+        fireId: String = fireId(alarmId, scheduledAt),
+        refireCount: Int,
+        stepToken: String = "",
+        expectedGeneration: Int = 0,
+        restoreEpoch: Long = 0L
+    ): Intent {
+        val resolvedFireId = fireId.ifBlank { fireId(alarmId, scheduledAt) }
+        return Intent(context, com.sysadmindoc.alarmclock.receiver.AlarmReceiver::class.java).apply {
+            action = AlarmService.ACTION_LEGACY_WAKE_CONFIRM_START
+            data = occurrenceUri(
+                kind = "legacy_wake_confirm_start_r$refireCount",
+                alarmId = alarmId,
+                scheduledAt = scheduledAt,
+                fireId = resolvedFireId
+            )
+            putExtra(AlarmScheduler.EXTRA_ALARM_ID, alarmId)
+            putExtra(AlarmScheduler.EXTRA_SCHEDULED_AT, scheduledAt)
+            putExtra(AlarmScheduler.EXTRA_ALARM_FIRE_ID, resolvedFireId)
+            putExtra(AlarmService.EXTRA_WAKE_CONFIRM_REFIRE_COUNT, refireCount)
+            if (stepToken.isNotBlank()) {
+                putExtra(com.sysadmindoc.alarmclock.worker.WakeConfirmWorker.KEY_STEP_TOKEN, stepToken)
+            }
+            if (expectedGeneration > 0) {
+                putExtra(AlarmScheduler.EXTRA_EXPECTED_GENERATION, expectedGeneration)
+            }
+            if (restoreEpoch > 0L) {
+                putExtra(AlarmScheduler.EXTRA_RESTORE_EPOCH, restoreEpoch)
+            }
+        }
+    }
+
+    fun legacyWakeConfirmStartBroadcastPendingIntent(
+        context: Context,
+        alarmId: Long,
+        scheduledAt: Long,
+        fireId: String = fireId(alarmId, scheduledAt),
+        refireCount: Int,
+        stepToken: String = "",
+        expectedGeneration: Int = 0,
+        restoreEpoch: Long = 0L
+    ): PendingIntent {
+        val resolvedFireId = fireId.ifBlank { fireId(alarmId, scheduledAt) }
+        val intent = legacyWakeConfirmStartBroadcastIntent(
+            context = context,
+            alarmId = alarmId,
+            scheduledAt = scheduledAt,
+            fireId = resolvedFireId,
+            refireCount = refireCount,
+            stepToken = stepToken,
+            expectedGeneration = expectedGeneration,
+            restoreEpoch = restoreEpoch
+        )
+        return PendingIntent.getBroadcast(
+            context,
+            occurrenceRequestCode(
+                kind = "legacy_wake_confirm_start_r$refireCount",
+                alarmId = alarmId,
+                scheduledAt = scheduledAt,
+                fireId = resolvedFireId
+            ),
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    fun lookupLegacyWakeConfirmStartBroadcastPendingIntent(
+        context: Context,
+        alarmId: Long,
+        scheduledAt: Long,
+        fireId: String = fireId(alarmId, scheduledAt),
+        refireCount: Int
+    ): PendingIntent? {
+        val resolvedFireId = fireId.ifBlank { fireId(alarmId, scheduledAt) }
+        val intent = legacyWakeConfirmStartBroadcastIntent(
+            context = context,
+            alarmId = alarmId,
+            scheduledAt = scheduledAt,
+            fireId = resolvedFireId,
+            refireCount = refireCount
+        )
+        return PendingIntent.getBroadcast(
+            context,
+            occurrenceRequestCode(
+                kind = "legacy_wake_confirm_start_r$refireCount",
+                alarmId = alarmId,
+                scheduledAt = scheduledAt,
+                fireId = resolvedFireId
+            ),
+            intent,
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    fun legacyWakeConfirmTimeoutBroadcastIntent(
+        context: Context,
+        alarmId: Long,
+        scheduledAt: Long,
+        fireId: String = fireId(alarmId, scheduledAt),
+        refireCount: Int,
+        stepToken: String = "",
+        expectedGeneration: Int = 0,
+        restoreEpoch: Long = 0L
+    ): Intent {
+        val resolvedFireId = fireId.ifBlank { fireId(alarmId, scheduledAt) }
+        return Intent(context, com.sysadmindoc.alarmclock.receiver.AlarmReceiver::class.java).apply {
+            action = AlarmService.ACTION_LEGACY_WAKE_CONFIRM_TIMEOUT
+            data = occurrenceUri(
+                kind = "legacy_wake_confirm_timeout_r$refireCount",
+                alarmId = alarmId,
+                scheduledAt = scheduledAt,
+                fireId = resolvedFireId
+            )
+            putExtra(AlarmScheduler.EXTRA_ALARM_ID, alarmId)
+            putExtra(AlarmScheduler.EXTRA_SCHEDULED_AT, scheduledAt)
+            putExtra(AlarmScheduler.EXTRA_ALARM_FIRE_ID, resolvedFireId)
+            putExtra(AlarmService.EXTRA_WAKE_CONFIRM_REFIRE_COUNT, refireCount)
+            if (stepToken.isNotBlank()) {
+                putExtra(com.sysadmindoc.alarmclock.worker.WakeConfirmWorker.KEY_STEP_TOKEN, stepToken)
+            }
+            if (expectedGeneration > 0) {
+                putExtra(AlarmScheduler.EXTRA_EXPECTED_GENERATION, expectedGeneration)
+            }
+            if (restoreEpoch > 0L) {
+                putExtra(AlarmScheduler.EXTRA_RESTORE_EPOCH, restoreEpoch)
+            }
+        }
+    }
+
+    fun legacyWakeConfirmTimeoutBroadcastPendingIntent(
+        context: Context,
+        alarmId: Long,
+        scheduledAt: Long,
+        fireId: String = fireId(alarmId, scheduledAt),
+        refireCount: Int,
+        stepToken: String = "",
+        expectedGeneration: Int = 0,
+        restoreEpoch: Long = 0L
+    ): PendingIntent {
+        val resolvedFireId = fireId.ifBlank { fireId(alarmId, scheduledAt) }
+        val intent = legacyWakeConfirmTimeoutBroadcastIntent(
+            context = context,
+            alarmId = alarmId,
+            scheduledAt = scheduledAt,
+            fireId = resolvedFireId,
+            refireCount = refireCount,
+            stepToken = stepToken,
+            expectedGeneration = expectedGeneration,
+            restoreEpoch = restoreEpoch
+        )
+        return PendingIntent.getBroadcast(
+            context,
+            occurrenceRequestCode(
+                kind = "legacy_wake_confirm_timeout_r$refireCount",
+                alarmId = alarmId,
+                scheduledAt = scheduledAt,
+                fireId = resolvedFireId
+            ),
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    fun lookupLegacyWakeConfirmTimeoutBroadcastPendingIntent(
+        context: Context,
+        alarmId: Long,
+        scheduledAt: Long,
+        fireId: String = fireId(alarmId, scheduledAt),
+        refireCount: Int
+    ): PendingIntent? {
+        val resolvedFireId = fireId.ifBlank { fireId(alarmId, scheduledAt) }
+        val intent = legacyWakeConfirmTimeoutBroadcastIntent(
+            context = context,
+            alarmId = alarmId,
+            scheduledAt = scheduledAt,
+            fireId = resolvedFireId,
+            refireCount = refireCount
+        )
+        return PendingIntent.getBroadcast(
+            context,
+            occurrenceRequestCode(
+                kind = "legacy_wake_confirm_timeout_r$refireCount",
+                alarmId = alarmId,
+                scheduledAt = scheduledAt,
+                fireId = resolvedFireId
+            ),
+            intent,
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+        )
     }
 
     fun challengeAttemptPauseServiceIntent(

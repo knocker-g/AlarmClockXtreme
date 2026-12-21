@@ -151,6 +151,11 @@ class AlarmService : Service() {
         const val ACTION_DISMISS = "com.sysadmindoc.alarmclock.DISMISS"
         const val ACTION_WAKE_UP = "com.sysadmindoc.alarmclock.WAKE_UP"
         const val ACTION_WAKE_CHECK_REFIRE = "com.sysadmindoc.alarmclock.WAKE_CHECK_REFIRE"
+        const val ACTION_LEGACY_WAKE_CHECK_REFIRE = "com.sysadmindoc.alarmclock.LEGACY_WAKE_CHECK_REFIRE"
+        const val ACTION_LEGACY_WAKE_CONFIRM_START =
+            "com.sysadmindoc.alarmclock.ACTION_LEGACY_WAKE_CONFIRM_START"
+        const val ACTION_LEGACY_WAKE_CONFIRM_TIMEOUT =
+            "com.sysadmindoc.alarmclock.ACTION_LEGACY_WAKE_CONFIRM_TIMEOUT"
         const val ACTION_SET_CHALLENGE_DUCKING =
             "com.sysadmindoc.alarmclock.SET_CHALLENGE_DUCKING"
         const val ACTION_CHALLENGE_ATTEMPT_PAUSE =
@@ -166,6 +171,8 @@ class AlarmService : Service() {
         const val EXTRA_CHALLENGE_RETRY_COUNT = "challenge_retry_count"
         const val EXTRA_CHALLENGE_SOLVE_TIME_MS = "challenge_solve_time_ms"
         const val EXTRA_WAKE_CONFIRM_REFIRE_COUNT = "wake_confirm_refire_count"
+        const val EXTRA_LEGACY_WAKE_CHECK_ENFORCE_GENERATION =
+            "legacy_wake_check_enforce_generation"
         const val EXTRA_CHALLENGE_DUCKING_ACTIVE = "challenge_ducking_active"
         const val EXTRA_CHALLENGE_DUCK_PERCENT = "challenge_duck_percent"
         const val EXTRA_FIRED_AT = "fired_at"
@@ -1026,6 +1033,10 @@ class AlarmService : Service() {
                         } else {
                             null
                         }
+                        val incomingEnforceWakeConfirmGenerationFence = intent.getBooleanExtra(
+                            EXTRA_LEGACY_WAKE_CHECK_ENFORCE_GENERATION,
+                            false
+                        )
 
                         if (currentGen == null) {
                             admitNewStartSync(
@@ -1040,7 +1051,8 @@ class AlarmService : Service() {
                                         startGen = startGen,
                                         incomingRestoreEpoch = incomingRestoreEpoch,
                                         incomingIsQuick = incomingIsQuick,
-                                        incomingExpectedGeneration = incomingExpectedGeneration
+                                        incomingExpectedGeneration = incomingExpectedGeneration,
+                                        enforceWakeConfirmGenerationFence = incomingEnforceWakeConfirmGenerationFence
                                     )
                                 } finally {
                                     testStartAlarmCompletionLatch?.complete(Unit)
@@ -1056,7 +1068,8 @@ class AlarmService : Service() {
                                         wakeConfirmRefireCount = incomingWakeConfirmRefireCount,
                                         incomingRestoreEpoch = incomingRestoreEpoch,
                                         incomingIsQuick = incomingIsQuick,
-                                        incomingExpectedGeneration = incomingExpectedGeneration
+                                        incomingExpectedGeneration = incomingExpectedGeneration,
+                                        enforceWakeConfirmGenerationFence = incomingEnforceWakeConfirmGenerationFence
                                     )) {
                                         is StartCandidateValidation.Rejected -> {
                                             abortPreAudioClaimIfPresent(
@@ -1108,6 +1121,7 @@ class AlarmService : Service() {
                                                 incomingRestoreEpoch = incomingRestoreEpoch,
                                                 incomingIsQuick = incomingIsQuick,
                                                 incomingExpectedGeneration = incomingExpectedGeneration,
+                                                enforceWakeConfirmGenerationFence = incomingEnforceWakeConfirmGenerationFence,
                                                 preloadedAlarm = validation.alarm
                                             )
                                         }
@@ -1562,19 +1576,32 @@ class AlarmService : Service() {
                     return START_NOT_STICKY
                 }
                 val incomingGen = AlarmGeneration.fromStartIntent(intent)
-                if (incomingGen == null || !incomingGen.isValid) {
+                val expectedSessionId = intent.getStringExtra(AlarmFireDismissContract.EXTRA_CANONICAL_SESSION_ID).orEmpty()
+                val expectedCycleVersion = intent.getLongExtra(AlarmFireDismissContract.EXTRA_CANONICAL_VERSION, -1L)
+                val expectedGeneration = intent.getIntExtra(AlarmFireDismissContract.EXTRA_CANONICAL_GENERATION, -1)
+                val expectedRevision = intent.getIntExtra(AlarmFireDismissContract.EXTRA_CANONICAL_REVISION, -1)
+                val expectedOccurrenceKey = intent.getStringExtra(AlarmFireDismissContract.EXTRA_CANONICAL_OCCURRENCE_KEY).orEmpty()
+                if (incomingGen == null ||
+                    !incomingGen.isValid ||
+                    expectedSessionId.isBlank() ||
+                    expectedCycleVersion <= 0L ||
+                    expectedGeneration < 0 ||
+                    expectedRevision < 0 ||
+                    expectedOccurrenceKey.isBlank()
+                ) {
                     recordIncidentAsync(
                         type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
                         status = AlarmIncidentEvent.STATUS_FAILED,
                         reasonCode = "INVALID_WAKE_CHECK_REFIRE_REJECTED",
-                        source = "AlarmService"
+                        source = "AlarmService",
+                        alarmId = incomingGen?.alarmId ?: 0L,
+                        fireId = incomingGen?.fireId.orEmpty(),
+                        scheduledAt = incomingGen?.scheduledAt ?: 0L
                     )
                     testStartAlarmCompletionLatch?.complete(Unit)
                     stopSelfIfIdle(startId)
                     return START_NOT_STICKY
                 }
-                val expectedSessionId = intent.getStringExtra(AlarmFireDismissContract.EXTRA_CANONICAL_SESSION_ID).orEmpty()
-                val expectedCycleVersion = intent.getLongExtra(AlarmFireDismissContract.EXTRA_CANONICAL_VERSION, 0L)
                 if (currentGeneration() == null) {
                     startForegroundWithPlaceholder(
                         startGen = incomingGen,
@@ -1590,7 +1617,10 @@ class AlarmService : Service() {
                                 startId = startId,
                                 incomingGen = incomingGen,
                                 expectedSessionId = expectedSessionId,
-                                expectedCycleVersion = expectedCycleVersion
+                                expectedCycleVersion = expectedCycleVersion,
+                                expectedGeneration = expectedGeneration,
+                                expectedRevision = expectedRevision,
+                                expectedOccurrenceKey = expectedOccurrenceKey
                             )
                         }
                     } finally {
@@ -2059,7 +2089,8 @@ class AlarmService : Service() {
         wakeConfirmRefireCount: Int,
         incomingRestoreEpoch: Long,
         incomingIsQuick: Boolean?,
-        incomingExpectedGeneration: Int
+        incomingExpectedGeneration: Int,
+        enforceWakeConfirmGenerationFence: Boolean = false
     ): StartCandidateValidation {
         val alarmId = startGen.alarmId
         val alarm = withContext(Dispatchers.IO) {
@@ -2085,18 +2116,83 @@ class AlarmService : Service() {
             if (!oneShotRefireAuthorized) {
                 return StartCandidateValidation.Rejected("ALARM_DISABLED_START_REJECTED")
             }
+        } else if (enforceWakeConfirmGenerationFence && wakeConfirmRefireCount in 1..WakeConfirmWorker.MAX_REFIRES) {
+            val refireLineageAuthorized = withContext(Dispatchers.IO) {
+                WakeConfirmOccurrenceStore.isRefireAuthorizedForGate(
+                    context = this@AlarmService,
+                    alarmId = alarmId,
+                    scheduledAt = startGen.scheduledAt,
+                    refireCount = wakeConfirmRefireCount
+                )
+            }
+            if (!refireLineageAuthorized) {
+                return StartCandidateValidation.Rejected("WAKE_CONFIRM_REFIRE_NOT_AUTHORIZED")
+            }
+        }
+
+        if (wakeConfirmRefireCount in 1..WakeConfirmWorker.MAX_REFIRES &&
+            (incomingRestoreEpoch > 0L || enforceWakeConfirmGenerationFence)
+        ) {
+            val staleRefireReason = withContext(Dispatchers.IO) {
+                val epochResult = WakeConfirmOccurrenceStore.readRestoreEpoch(repository.database)
+                if (epochResult is WakeConfirmOccurrenceStore.RestoreEpochReadResult.ReadError) {
+                    return@withContext "RESTORE_EPOCH_UNREADABLE"
+                }
+                val metaEpoch = (epochResult as? WakeConfirmOccurrenceStore.RestoreEpochReadResult.Present)?.epoch ?: 0L
+                val rec = WakeConfirmOccurrenceStore.findRecord(this@AlarmService, alarmId, startGen.scheduledAt)
+                when {
+                    WakeConfirmOccurrenceStore.isOccurrenceConfirmedInCe(this@AlarmService, alarmId, startGen.scheduledAt) ->
+                        "WAKE_CONFIRM_ALREADY_CONFIRMED"
+                    enforceWakeConfirmGenerationFence &&
+                        (rec == null || !rec.parentDismissed || !rec.wakeConfirmEnabled || rec.confirmed || rec.cancelled) ->
+                        "WAKE_CONFIRM_LINEAGE_TERMINAL"
+                    enforceWakeConfirmGenerationFence &&
+                        rec != null &&
+                        rec.fireId.isNotBlank() &&
+                        startGen.fireId.isNotBlank() &&
+                        rec.fireId != startGen.fireId ->
+                        "STALE_FIRE_ID"
+                    enforceWakeConfirmGenerationFence &&
+                        rec != null &&
+                        rec.expectedGeneration > 0 &&
+                        !alarm.isQuickAlarm &&
+                        alarm.generation != rec.expectedGeneration ->
+                        "STALE_GENERATION"
+                    enforceWakeConfirmGenerationFence &&
+                        rec != null &&
+                        rec.restoreEpoch >= 0L &&
+                        rec.restoreEpoch != metaEpoch ->
+                        "STALE_RESTORE_EPOCH"
+                    incomingRestoreEpoch > 0L &&
+                        (epochResult is WakeConfirmOccurrenceStore.RestoreEpochReadResult.Absent ||
+                            (metaEpoch > 0L && incomingRestoreEpoch != metaEpoch)) ->
+                        "STALE_RESTORE_EPOCH"
+                    enforceWakeConfirmGenerationFence &&
+                        incomingExpectedGeneration > 0 &&
+                        !alarm.isQuickAlarm &&
+                        alarm.generation != incomingExpectedGeneration ->
+                        "STALE_GENERATION"
+                    else -> null
+                }
+            }
+            if (staleRefireReason != null) {
+                return StartCandidateValidation.Rejected(
+                    reasonCode = "STALE_FIRE_REJECTED_$staleRefireReason",
+                    isStaleFireRejection = true
+                )
+            }
         }
 
         if (wakeConfirmRefireCount == 0) {
             val staleFireReason = withContext(Dispatchers.IO) {
                 val diskState = com.sysadmindoc.alarmclock.data.backup.RestoreJournalCoordinator.readVerifiedDiskState(this@AlarmService)
-                val metaEpoch = try {
-                    repository.database.scheduleAuthorityDao().getMetaById(1)?.restoreEpoch ?: 0L
-                } catch (e: kotlinx.coroutines.CancellationException) {
-                    throw e
-                } catch (_: Throwable) {
-                    0L
+                val epochResult = WakeConfirmOccurrenceStore.readRestoreEpoch(repository.database)
+                if (incomingRestoreEpoch > 0L &&
+                    epochResult is WakeConfirmOccurrenceStore.RestoreEpochReadResult.ReadError
+                ) {
+                    return@withContext "RESTORE_EPOCH_UNREADABLE"
                 }
+                val metaEpoch = (epochResult as? WakeConfirmOccurrenceStore.RestoreEpochReadResult.Present)?.epoch ?: 0L
                 when {
                     diskState is com.sysadmindoc.alarmclock.data.backup.JournalDiskState.InvalidOrBlocked ||
                         (diskState is com.sysadmindoc.alarmclock.data.backup.JournalDiskState.Verified &&
@@ -2611,6 +2707,7 @@ class AlarmService : Service() {
         incomingRestoreEpoch: Long = 0L,
         incomingIsQuick: Boolean? = null,
         incomingExpectedGeneration: Int = 0,
+        enforceWakeConfirmGenerationFence: Boolean = false,
         preloadedAlarm: Alarm? = null
     ) {
         val alarmId = startGen.alarmId
@@ -2633,7 +2730,8 @@ class AlarmService : Service() {
                 wakeConfirmRefireCount = currentWakeConfirmRefireCount,
                 incomingRestoreEpoch = incomingRestoreEpoch,
                 incomingIsQuick = incomingIsQuick,
-                incomingExpectedGeneration = incomingExpectedGeneration
+                incomingExpectedGeneration = incomingExpectedGeneration,
+                enforceWakeConfirmGenerationFence = enforceWakeConfirmGenerationFence
             )) {
                 is StartCandidateValidation.Valid -> validation.alarm
                 is StartCandidateValidation.Rejected -> {
@@ -3019,6 +3117,61 @@ class AlarmService : Service() {
                 currentUnlockedClaimNonce = null
                 stopServiceDueToAuthorityRejection(startGen, "UNLOCKED_OBSERVE_OUTPUT_FAILED")
                 return
+            }
+        }
+
+        if (alarm.isQuickAlarm &&
+            testAudioStarted.get() &&
+            !isServiceDestroyed.get() &&
+            currentGeneration()?.matches(startGen) == true
+        ) {
+            val activeSessionId = currentCanonicalSession?.sessionId
+            val startedRes = withContext(Dispatchers.IO) {
+                com.sysadmindoc.alarmclock.worker.QuickBoundedLateOutputStore.markOutputStartedIfPresent(
+                    context = this@AlarmService,
+                    alarmId = startGen.alarmId,
+                    triggerEpochMs = startGen.scheduledAt,
+                    fireId = startGen.fireId,
+                    sessionId = activeSessionId,
+                    nowWallMs = resolveCanonicalClockAndBoot().first
+                )
+            }
+            when (startedRes) {
+                is com.sysadmindoc.alarmclock.worker.QuickBoundedLateOutputStore.MutationResult.Committed -> Unit
+                is com.sysadmindoc.alarmclock.worker.QuickBoundedLateOutputStore.MutationResult.Unchanged -> {
+                    val existing = startedRes.existing
+                    val clean = existing == null || (
+                        (activeSessionId.isNullOrBlank() || existing.sessionId.isBlank() || existing.sessionId == activeSessionId) &&
+                            existing.state in setOf(
+                                com.sysadmindoc.alarmclock.worker.QuickBoundedLateOutputStore.State.OUTPUT_STARTED,
+                                com.sysadmindoc.alarmclock.worker.QuickBoundedLateOutputStore.State.COMPLETED
+                            )
+                        )
+                    if (!clean) {
+                        recordIncident(
+                            type = AlarmIncidentEvent.TYPE_AUDIO,
+                            status = AlarmIncidentEvent.STATUS_FAILED,
+                            reasonCode = "QUICK_BOUNDED_LATE_OUTPUT_STARTED_UNEXPECTED_STATE",
+                            source = "AlarmService",
+                            alarmId = startGen.alarmId,
+                            fireId = startGen.fireId,
+                            scheduledAt = startGen.scheduledAt
+                        )
+                    }
+                }
+                is com.sysadmindoc.alarmclock.worker.QuickBoundedLateOutputStore.MutationResult.BlockedCorrupt,
+                is com.sysadmindoc.alarmclock.worker.QuickBoundedLateOutputStore.MutationResult.BlockedUnsupportedSchema,
+                is com.sysadmindoc.alarmclock.worker.QuickBoundedLateOutputStore.MutationResult.PersistenceFailed -> {
+                    recordIncident(
+                        type = AlarmIncidentEvent.TYPE_AUDIO,
+                        status = AlarmIncidentEvent.STATUS_FAILED,
+                        reasonCode = "QUICK_BOUNDED_LATE_OUTPUT_STARTED_PERSIST_FAILED",
+                        source = "AlarmService",
+                        alarmId = startGen.alarmId,
+                        fireId = startGen.fireId,
+                        scheduledAt = startGen.scheduledAt
+                    )
+                }
             }
         }
 
@@ -4910,6 +5063,14 @@ class AlarmService : Service() {
                     fireId = acceptedGen.fireId,
                     scheduledAt = acceptedGen.scheduledAt
                 )
+                if (acceptedGen.alarmId > 0L && acceptedGen.scheduledAt > 0L) {
+                    AlarmScheduler.cancelLegacyWakeCheckRefireExactAlarmsForOccurrence(
+                        context = applicationContext,
+                        alarmId = acceptedGen.alarmId,
+                        scheduledAt = acceptedGen.scheduledAt,
+                        fireId = acceptedGen.fireId
+                    )
+                }
                 if (AlarmPostDismissController.shouldScheduleWakeConfirmation(alarm)) {
                     if (dismissPersisted) {
                         scheduleWakeConfirmation(
@@ -5149,6 +5310,12 @@ class AlarmService : Service() {
                                 acceptedGen.scheduledAt
                             )
                         }
+                        AlarmScheduler.cancelLegacyWakeCheckRefireExactAlarmsForOccurrence(
+                            context = applicationContext,
+                            alarmId = acceptedGen.alarmId,
+                            scheduledAt = acceptedGen.scheduledAt,
+                            fireId = acceptedGen.fireId
+                        )
                     }
                     val activeNonce = currentActiveNonce
                     val unlockedNonce = currentUnlockedClaimNonce
@@ -5383,6 +5550,14 @@ class AlarmService : Service() {
                 showMorningBriefing(alarm)
 
                 // F5: Post-alarm wake confirmation (strictly ordered AFTER Room dismiss persistence)
+                if (alarm.id > 0L && wakeConfirmScheduledAt > 0L) {
+                    AlarmScheduler.cancelLegacyWakeCheckRefireExactAlarmsForOccurrence(
+                        context = applicationContext,
+                        alarmId = alarm.id,
+                        scheduledAt = wakeConfirmScheduledAt,
+                        fireId = wakeConfirmFireId
+                    )
+                }
                 if (AlarmPostDismissController.shouldScheduleWakeConfirmation(alarm)) {
                     if (dismissPersisted) {
                         scheduleWakeConfirmation(
@@ -5764,11 +5939,10 @@ class AlarmService : Service() {
             .onFailure { Log.w(TAG, "Post-dismiss summary could not be shown", it) }
     }
 
-    // F5: Schedule wake confirmation via WorkManager. Clamp the configured
-    // delay to a sane minimum so a value of 0 (or a negative one resulting
-    // from a corrupt setting) doesn't fire the worker the same instant we
-    // dismissed — which would race the worker's prompt against the morning
-    // briefing animation.
+    // F5 / KNO-42: Schedule wake confirmation prompt start via AlarmScheduler exact alarm.
+    // Clamp the configured delay to a sane minimum so a value of 0 (or a negative one
+    // resulting from a corrupt setting) doesn't fire the prompt the same instant we
+    // dismissed — which would race against the morning briefing animation.
     private suspend fun scheduleWakeConfirmation(
         alarm: Alarm,
         fireId: String,
@@ -5779,6 +5953,13 @@ class AlarmService : Service() {
         val delayMinutes = alarm.wakeConfirmDelayMinutes.coerceAtLeast(1).toLong()
         val scheduledDueAtMillis = dismissNowMs + delayMinutes * 60_000L
         val commitResult = withContext(Dispatchers.IO) {
+            val epochResult = WakeConfirmOccurrenceStore.readRestoreEpoch(repository.database)
+            val restoreEpoch = when (epochResult) {
+                is WakeConfirmOccurrenceStore.RestoreEpochReadResult.Present -> epochResult.epoch
+                WakeConfirmOccurrenceStore.RestoreEpochReadResult.Absent -> 0L
+                is WakeConfirmOccurrenceStore.RestoreEpochReadResult.ReadError -> -1L
+            }
+            val expectedGeneration = alarm.generation.takeIf { !alarm.isQuickAlarm && it > 0 } ?: 0
             WakeConfirmOccurrenceStore.commitDismissLineage(
                 context = this@AlarmService,
                 alarmId = alarm.id,
@@ -5789,13 +5970,15 @@ class AlarmService : Service() {
                 isRecurringSchedule = alarm.isRecurringSchedule,
                 nowMillis = dismissNowMs,
                 delayMinutes = delayMinutes,
-                scheduledDueAtMillis = scheduledDueAtMillis
+                scheduledDueAtMillis = scheduledDueAtMillis,
+                expectedGeneration = expectedGeneration,
+                restoreEpoch = restoreEpoch
             )
         }
         if (commitResult !is WakeConfirmOccurrenceStore.CommitResult.Committed) {
             Log.w(
                 TAG,
-                "Aborting WakeConfirmWorker enqueue for alarm=${alarm.id} scheduledAt=$scheduledAt: DE lineage commit failed ($commitResult)"
+                "Aborting WakeConfirm scheduling for alarm=${alarm.id} scheduledAt=$scheduledAt: DE lineage commit failed ($commitResult)"
             )
             recordIncidentAsync(
                 type = AlarmIncidentEvent.TYPE_WAKE_CONFIRM,
@@ -5809,60 +5992,133 @@ class AlarmService : Service() {
             return
         }
 
-        val stepToken = commitResult.record.stepToken
-        // Strictly outside DE/Room locks: enqueue occurrence-scoped WorkManager job off Main thread
-        // and verify both Operation completion and WorkInfo identity before confirming DE lineage.
-        val plan = AlarmPostDismissController.wakeConfirmationPlan(
-            alarm = alarm,
-            fireId = fireId,
-            scheduledAt = scheduledAt,
-            refireCount = refireCount,
-            stepToken = stepToken
-        )
-        val effectiveDueAtMs = WakeConfirmOccurrenceStore.resolveOriginalDueAtMillis(commitResult.record, alarm)
+        val committedRecord = commitResult.record
+        val stepToken = committedRecord.stepToken
+        val effectiveDueAtMs = WakeConfirmOccurrenceStore.resolveOriginalDueAtMillis(committedRecord, alarm)
             ?: scheduledDueAtMillis
-        val initialDelayMs = (effectiveDueAtMs - System.currentTimeMillis()).coerceAtLeast(0L)
-        val enqueueResult = WakeConfirmOccurrenceStore.enqueueAndVerifyWakeConfirmWork(
-            context = applicationContext,
-            alarmId = alarm.id,
-            scheduledAt = scheduledAt,
-            plan = plan,
-            initialDelayMs = initialDelayMs,
-            policy = ExistingWorkPolicy.REPLACE,
-            reuseExistingIfPresent = false
-        )
-        if (enqueueResult is WakeConfirmOccurrenceStore.EnqueueVerificationResult.Failed) {
+        val effectiveFireId = committedRecord.fireId.ifBlank { fireId }
+
+        if (!AlarmScheduler.canScheduleExactAlarms(this@AlarmService)) {
             Log.w(
                 TAG,
-                "WorkManager enqueue failed for WakeConfirm (${alarm.id}, $scheduledAt): ${enqueueResult.reason}; DE lineage retained for retry"
+                "Exact alarm permission denied for WakeConfirm start (${alarm.id}, $scheduledAt); DE lineage retained"
             )
+            withContext(Dispatchers.IO) {
+                WakeConfirmOccurrenceStore.markStartExactAlarmFailed(
+                    context = this@AlarmService,
+                    alarmId = alarm.id,
+                    scheduledAt = scheduledAt,
+                    stepToken = stepToken,
+                    reasonCode = "WAKE_CONFIRM_START_EXACT_ALARM_PERMISSION_DENIED"
+                )
+            }
             recordIncidentAsync(
-                type = AlarmIncidentEvent.TYPE_WAKE_CONFIRM,
+                type = AlarmIncidentEvent.TYPE_SCHEDULE,
                 status = AlarmIncidentEvent.STATUS_FAILED,
-                reasonCode = "WAKE_CONFIRM_ENQUEUE_FAILED_PENDING_RETRY",
+                reasonCode = "WAKE_CONFIRM_START_EXACT_ALARM_PERMISSION_DENIED",
                 source = "AlarmService",
                 alarmId = alarm.id,
-                fireId = fireId,
+                fireId = effectiveFireId,
                 scheduledAt = scheduledAt
             )
             return
         }
-        val verifiedWorkRequestId = (enqueueResult as? WakeConfirmOccurrenceStore.EnqueueVerificationResult.Enqueued)
-            ?.workRequestId
-            .orEmpty()
+
+        val showAlarmClockIcon = preferencesManager.getCurrentSettings().showAlarmClockIcon
+        val expectedGeneration = committedRecord.expectedGeneration.coerceAtLeast(0)
+        val restoreEpoch = committedRecord.restoreEpoch.coerceAtLeast(0L)
+        val startScheduled = try {
+            AlarmScheduler.scheduleLegacyWakeConfirmStartExactAlarm(
+                context = applicationContext,
+                alarmId = alarm.id,
+                scheduledAt = scheduledAt,
+                fireId = effectiveFireId,
+                refireCount = refireCount,
+                stepToken = stepToken,
+                triggerAtMs = effectiveDueAtMs,
+                showAlarmClockIcon = showAlarmClockIcon,
+                expectedGeneration = expectedGeneration,
+                restoreEpoch = restoreEpoch
+            )
+        } catch (se: SecurityException) {
+            Log.w(TAG, "SecurityException scheduling WakeConfirm start for (${alarm.id}, $scheduledAt)", se)
+            withContext(Dispatchers.IO) {
+                WakeConfirmOccurrenceStore.markStartExactAlarmFailed(
+                    context = this@AlarmService,
+                    alarmId = alarm.id,
+                    scheduledAt = scheduledAt,
+                    stepToken = stepToken,
+                    reasonCode = "WAKE_CONFIRM_START_OS_SECURITY_EXCEPTION"
+                )
+            }
+            recordIncidentAsync(
+                type = AlarmIncidentEvent.TYPE_SCHEDULE,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = "WAKE_CONFIRM_START_OS_SECURITY_EXCEPTION",
+                source = "AlarmService",
+                alarmId = alarm.id,
+                fireId = effectiveFireId,
+                scheduledAt = scheduledAt
+            )
+            return
+        } catch (e: Exception) {
+            val reason = "WAKE_CONFIRM_START_OS_SCHEDULE_FAILED_${e.javaClass.simpleName}"
+            Log.w(TAG, "Failed scheduling WakeConfirm start for (${alarm.id}, $scheduledAt): $reason", e)
+            withContext(Dispatchers.IO) {
+                WakeConfirmOccurrenceStore.markStartExactAlarmFailed(
+                    context = this@AlarmService,
+                    alarmId = alarm.id,
+                    scheduledAt = scheduledAt,
+                    stepToken = stepToken,
+                    reasonCode = reason
+                )
+            }
+            recordIncidentAsync(
+                type = AlarmIncidentEvent.TYPE_SCHEDULE,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = reason,
+                source = "AlarmService",
+                alarmId = alarm.id,
+                fireId = effectiveFireId,
+                scheduledAt = scheduledAt
+            )
+            return
+        }
+
+        if (!startScheduled) {
+            withContext(Dispatchers.IO) {
+                WakeConfirmOccurrenceStore.markStartExactAlarmFailed(
+                    context = this@AlarmService,
+                    alarmId = alarm.id,
+                    scheduledAt = scheduledAt,
+                    stepToken = stepToken,
+                    reasonCode = "WAKE_CONFIRM_START_EXACT_ALARM_UNAVAILABLE"
+                )
+            }
+            recordIncidentAsync(
+                type = AlarmIncidentEvent.TYPE_SCHEDULE,
+                status = AlarmIncidentEvent.STATUS_FAILED,
+                reasonCode = "WAKE_CONFIRM_START_EXACT_ALARM_UNAVAILABLE",
+                source = "AlarmService",
+                alarmId = alarm.id,
+                fireId = effectiveFireId,
+                scheduledAt = scheduledAt
+            )
+            return
+        }
+
         val confirmResult = withContext(Dispatchers.IO) {
-            WakeConfirmOccurrenceStore.markEnqueueConfirmed(
+            WakeConfirmOccurrenceStore.markStartExactAlarmConfirmed(
                 context = this@AlarmService,
                 alarmId = alarm.id,
                 scheduledAt = scheduledAt,
-                stepToken = stepToken,
-                workRequestId = verifiedWorkRequestId
+                stepToken = stepToken
             )
         }
         if (confirmResult !is WakeConfirmOccurrenceStore.CommitResult.Committed) {
             Log.w(
                 TAG,
-                "Failed to confirm WakeConfirm DE enqueue for (${alarm.id}, $scheduledAt): $confirmResult"
+                "Failed to confirm WakeConfirm DE start exact schedule for (${alarm.id}, $scheduledAt): $confirmResult"
             )
             recordIncidentAsync(
                 type = AlarmIncidentEvent.TYPE_WAKE_CONFIRM,
@@ -5870,7 +6126,7 @@ class AlarmService : Service() {
                 reasonCode = "WAKE_CONFIRM_ENQUEUE_CONFIRM_COMMIT_FAILED",
                 source = "AlarmService",
                 alarmId = alarm.id,
-                fireId = fireId,
+                fireId = effectiveFireId,
                 scheduledAt = scheduledAt
             )
             return
@@ -5881,7 +6137,20 @@ class AlarmService : Service() {
             reasonCode = "WAKE_CONFIRM_SCHEDULED",
             source = "AlarmService",
             alarmId = alarm.id,
-            fireId = fireId,
+            fireId = effectiveFireId,
+            scheduledAt = scheduledAt
+        )
+        recordIncidentAsync(
+            type = AlarmIncidentEvent.TYPE_SCHEDULE,
+            status = AlarmIncidentEvent.STATUS_SUCCEEDED,
+            reasonCode = if (showAlarmClockIcon) {
+                "WAKE_CONFIRM_START_SET_ALARM_CLOCK"
+            } else {
+                "WAKE_CONFIRM_START_SET_EXACT_ALLOW_WHILE_IDLE"
+            },
+            source = "AlarmService",
+            alarmId = alarm.id,
+            fireId = effectiveFireId,
             scheduledAt = scheduledAt
         )
     }
@@ -6024,7 +6293,8 @@ class AlarmService : Service() {
         com.sysadmindoc.alarmclock.worker.WakeConfirmWorker.cancelCanonicalWork(
             applicationContext,
             target.sessionId,
-            target.sessionVersion
+            target.sessionVersion,
+            session = target
         )
         com.sysadmindoc.alarmclock.worker.WakeConfirmWorker.cancelCanonicalPrompt(
             applicationContext,
@@ -7833,6 +8103,12 @@ class AlarmService : Service() {
                     incomingGen.scheduledAt
                 )
             }
+            AlarmScheduler.cancelLegacyWakeCheckRefireExactAlarmsForOccurrence(
+                context = applicationContext,
+                alarmId = incomingGen.alarmId,
+                scheduledAt = incomingGen.scheduledAt,
+                fireId = incomingGen.fireId
+            )
         }
         val activeNonce = currentActiveNonce
         val unlockedNonce = currentUnlockedClaimNonce
@@ -8343,6 +8619,9 @@ class AlarmService : Service() {
             currentAlarmDbGeneration = 0
             isCurrentStartSnoozeRefire = false
             lastForegroundFsiGen = null
+            currentActiveNonce = null
+            currentClaimNonce = null
+            currentUnlockedClaimNonce = null
 
             val clearAck = CompletableDeferred<PreferencesManager.ActiveAlarmUpdateResult>()
             val enqueued = updateActiveAlarm(null, targetGen = incomingGen, ack = clearAck)
@@ -8517,6 +8796,13 @@ class AlarmService : Service() {
         if (committedSession.sessionState == AlarmSessionState.COMPLETED.name) {
             val isQuickTerminal = alarm?.isQuickAlarm ?: committedSession.originKind.equals("QUICK", ignoreCase = true)
             if (isQuickTerminal) {
+                markCompletedQuickBoundedLateIfPresent(
+                    alarmId = incomingGen.alarmId,
+                    triggerEpochMs = incomingGen.scheduledAt,
+                    fireId = incomingGen.fireId,
+                    sessionId = committedSession.sessionId,
+                    incidentType = AlarmIncidentEvent.TYPE_USER_ACTION
+                )
                 val quickDeleted = resolveQuickAlarmScheduler().deleteCompletedQuickIfIdentityMatches(
                     incomingGen.alarmId,
                     incomingGen.scheduledAt
@@ -8721,7 +9007,8 @@ class AlarmService : Service() {
         com.sysadmindoc.alarmclock.worker.WakeConfirmWorker.cancelCanonicalWork(
             applicationContext,
             targetSession.sessionId,
-            targetSession.sessionVersion
+            targetSession.sessionVersion,
+            session = targetSession
         )
         com.sysadmindoc.alarmclock.worker.WakeConfirmWorker.cancelCanonicalPrompt(
             applicationContext,
@@ -8777,6 +9064,13 @@ class AlarmService : Service() {
 
         val isQuickTerminal = alarm?.isQuickAlarm ?: committedSession.originKind.equals("QUICK", ignoreCase = true)
         if (isQuickTerminal) {
+            markCompletedQuickBoundedLateIfPresent(
+                alarmId = incomingGen.alarmId,
+                triggerEpochMs = incomingGen.scheduledAt,
+                fireId = incomingGen.fireId,
+                sessionId = committedSession.sessionId,
+                incidentType = AlarmIncidentEvent.TYPE_USER_ACTION
+            )
             resolveQuickAlarmScheduler().deleteCompletedQuickIfIdentityMatches(
                 incomingGen.alarmId,
                 incomingGen.scheduledAt
@@ -8837,7 +9131,10 @@ class AlarmService : Service() {
         startId: Int,
         incomingGen: AlarmGeneration,
         expectedSessionId: String,
-        expectedCycleVersion: Long
+        expectedCycleVersion: Long,
+        expectedGeneration: Int,
+        expectedRevision: Int,
+        expectedOccurrenceKey: String
     ) {
         val (nowWallMs, elapsedMs, bootCount) = resolveCanonicalClockAndBoot()
         if (nowWallMs <= 0L || elapsedMs < 0L || bootCount <= 0L) {
@@ -8896,8 +9193,16 @@ class AlarmService : Service() {
             electedSession.fireId
         )
         val refireAuthorized = electedGen.matches(incomingGen) &&
-            (expectedSessionId.isNotBlank() && electedSession.sessionId == expectedSessionId) &&
-            (expectedCycleVersion <= 0L || electedSession.sessionVersion == expectedCycleVersion) &&
+            expectedSessionId.isNotBlank() &&
+            electedSession.sessionId == expectedSessionId &&
+            expectedCycleVersion > 0L &&
+            electedSession.sessionVersion == expectedCycleVersion &&
+            expectedGeneration >= 0 &&
+            electedSession.generation == expectedGeneration &&
+            expectedRevision >= 0 &&
+            electedSession.revision == expectedRevision &&
+            expectedOccurrenceKey.isNotBlank() &&
+            electedSession.occurrenceKey == expectedOccurrenceKey &&
             activeBridge.verifyCanonicalForegroundOwnerStillCurrent(
                 expectedSessionId = electedSession.sessionId,
                 expectedLease = election.ownerLease
@@ -9418,6 +9723,13 @@ class AlarmService : Service() {
             updateActiveAlarm(null, targetGen = startGen)
             val isQuickTerminal = missedAlarm?.isQuickAlarm ?: priorCanonicalOriginKind.equals("QUICK", ignoreCase = true)
             if (isQuickTerminal) {
+                markCompletedQuickBoundedLateIfPresent(
+                    alarmId = startGen.alarmId,
+                    triggerEpochMs = startGen.scheduledAt,
+                    fireId = startGen.fireId,
+                    sessionId = committedSession.sessionId,
+                    incidentType = AlarmIncidentEvent.TYPE_AUTO_SILENCE
+                )
                 val quickDeleted = resolveQuickAlarmScheduler().deleteCompletedQuickIfIdentityMatches(
                     startGen.alarmId,
                     startGen.scheduledAt
@@ -9562,6 +9874,59 @@ class AlarmService : Service() {
             reasonCode = reasonCode,
             source = source
         )
+    }
+
+    private suspend fun markCompletedQuickBoundedLateIfPresent(
+        alarmId: Long,
+        triggerEpochMs: Long,
+        fireId: String,
+        sessionId: String?,
+        incidentType: String
+    ) {
+        val completedRes = withContext(Dispatchers.IO) {
+            com.sysadmindoc.alarmclock.worker.QuickBoundedLateOutputStore.markCompletedIfPresent(
+                context = this@AlarmService,
+                alarmId = alarmId,
+                triggerEpochMs = triggerEpochMs,
+                fireId = fireId,
+                sessionId = sessionId,
+                nowWallMs = resolveCanonicalClockAndBoot().first
+            )
+        }
+        when (completedRes) {
+            is com.sysadmindoc.alarmclock.worker.QuickBoundedLateOutputStore.MutationResult.Committed -> Unit
+            is com.sysadmindoc.alarmclock.worker.QuickBoundedLateOutputStore.MutationResult.Unchanged -> {
+                val existing = completedRes.existing
+                val clean = existing == null || (
+                    (sessionId.isNullOrBlank() || existing.sessionId.isBlank() || existing.sessionId == sessionId) &&
+                        existing.state == com.sysadmindoc.alarmclock.worker.QuickBoundedLateOutputStore.State.COMPLETED
+                    )
+                if (!clean) {
+                    recordIncident(
+                        type = incidentType,
+                        status = AlarmIncidentEvent.STATUS_FAILED,
+                        reasonCode = "QUICK_BOUNDED_LATE_COMPLETED_UNEXPECTED_STATE",
+                        source = "AlarmService",
+                        alarmId = alarmId,
+                        fireId = fireId,
+                        scheduledAt = triggerEpochMs
+                    )
+                }
+            }
+            is com.sysadmindoc.alarmclock.worker.QuickBoundedLateOutputStore.MutationResult.BlockedCorrupt,
+            is com.sysadmindoc.alarmclock.worker.QuickBoundedLateOutputStore.MutationResult.BlockedUnsupportedSchema,
+            is com.sysadmindoc.alarmclock.worker.QuickBoundedLateOutputStore.MutationResult.PersistenceFailed -> {
+                recordIncident(
+                    type = incidentType,
+                    status = AlarmIncidentEvent.STATUS_FAILED,
+                    reasonCode = "QUICK_BOUNDED_LATE_COMPLETED_PERSIST_FAILED",
+                    source = "AlarmService",
+                    alarmId = alarmId,
+                    fireId = fireId,
+                    scheduledAt = triggerEpochMs
+                )
+            }
+        }
     }
 
     private suspend fun recordIncident(

@@ -191,6 +191,7 @@ class Kno166QuickDirectBootHandoffTest {
         DirectBootFiredWitnessLedger.resetSeamsForTesting()
         DirectBootLegacyClaimStore.resetSeamsForTesting()
         DirectBootUnlockReceiver.resetSeamsForTesting()
+        QuickBoundedLateOutputStore.resetSeamsForTesting()
 
         File(context.filesDir, RestoreJournalCoordinator.JOURNAL_FILENAME).delete()
         File(context.filesDir, "${RestoreJournalCoordinator.JOURNAL_FILENAME}.bak").delete()
@@ -204,6 +205,8 @@ class Kno166QuickDirectBootHandoffTest {
         context.getSharedPreferences(DirectBootCeTakeoverStore.PREFS_NAME, Context.MODE_PRIVATE)
             .edit().clear().commit()
         context.getSharedPreferences("missed_alarm_state", Context.MODE_PRIVATE)
+            .edit().clear().commit()
+        context.getSharedPreferences("quick_bounded_late_output_store", Context.MODE_PRIVATE)
             .edit().clear().commit()
 
         val defaultDb = context.getDatabasePath("alarm_clock.db")
@@ -733,20 +736,33 @@ class Kno166QuickDirectBootHandoffTest {
         assertEquals(0L, updatedQuick.nextTriggerTime)
         assertNull("Quick OS PendingIntent must be cancelled after session admission", lookupQuickPi(quick.id))
         val shadowAm = shadowOf(context.getSystemService(Context.ALARM_SERVICE) as AlarmManager)
-        assertTrue(
-            "Expected empty scheduledAlarms after Quick admission, got: " +
+        // P3-G: bounded-late Quick recovery schedules 1 ACTION_WAKE_CHECK_REFIRE exact alarm
+        // for the admitted canonical session (and no duplicate Quick pre-boot alarm).
+        val scheduledRefires = shadowAm.scheduledAlarms.filter { s ->
+            shadowOf(s.operation).savedIntent?.action ==
+                com.sysadmindoc.alarmclock.service.AlarmService.ACTION_WAKE_CHECK_REFIRE
+        }
+        assertEquals(
+            "Expected 1 bounded-late Quick ACTION_WAKE_CHECK_REFIRE exact alarm, got: " +
                 shadowAm.scheduledAlarms.map { s ->
                     val spi = shadowOf(s.operation)
                     "type=${s.type}@${s.triggerAtTime},rc=${spi.requestCode},action=${spi.savedIntent?.action},cls=${spi.savedIntent?.component?.className}"
                 },
-            shadowAm.scheduledAlarms.isEmpty()
+            1,
+            scheduledRefires.size
+        )
+        assertEquals(
+            session.sessionId,
+            shadowOf(scheduledRefires.single().operation).savedIntent
+                ?.getStringExtra(com.sysadmindoc.alarmclock.service.AlarmFireDismissContract.EXTRA_CANONICAL_SESSION_ID)
         )
 
-        // Second recovery run must NOT duplicate session
+        // Second recovery run must NOT duplicate session or re-schedule output
         val worker2 = buildWorker(h = h)
         assertEquals(ListenableWorker.Result.success(), worker2.doWork())
         val summary2 = worker2.lastCanonicalRecoverySummary!!
         assertEquals(0, summary2.quickBoundedLateAdmittedCount)
+        assertEquals(0, summary2.quickBoundedLateOutputScheduledCount)
         assertEquals(1, h.sessionRepo.getNonCompletedSessionsDesc().size)
     }
 

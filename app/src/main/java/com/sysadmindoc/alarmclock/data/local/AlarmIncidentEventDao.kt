@@ -108,4 +108,20 @@ interface AlarmIncidentEventDao {
 
     @Query("DELETE FROM alarm_incident_events")
     suspend fun deleteAll()
+
+    @Query(
+        """
+        SELECT COUNT(*) FROM alarm_incident_events
+        WHERE alarmId = :alarmId
+          AND scheduledAt = :scheduledAt
+          AND (
+            (type = 'SCHEDULE' AND status = 'SUCCEEDED' AND reasonCode LIKE 'QUICK_BOUNDED_LATE_REFIRE_%')
+            OR (type = 'BROADCAST' AND status = 'RECEIVED')
+            OR (type = 'FOREGROUND_SERVICE' AND status IN ('REQUESTED', 'SUCCEEDED'))
+            OR (type = 'NOTIFICATION' AND status = 'SUCCEEDED' AND reasonCode = 'ALARM_NOTIFICATION_POSTED')
+            OR (type = 'AUDIO' AND status = 'SUCCEEDED')
+          )
+        """
+    )
+    suspend fun countQuickOutputOrScheduleEvidence(alarmId: Long, scheduledAt: Long): Int
 }
