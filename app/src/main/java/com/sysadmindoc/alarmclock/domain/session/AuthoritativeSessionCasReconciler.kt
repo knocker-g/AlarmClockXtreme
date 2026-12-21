@@ -206,12 +206,19 @@ class AuthoritativeSessionCasReconciler @Inject constructor(
             }
 
             is PureSessionReconcileClassification.RefireRequired -> {
-                val outcome = transitionEngine.transitionSession(
-                    sessionId = freshSession.sessionId,
-                    event = AlarmSessionEvent.SnoozeRefire(
+                val refireEvent = when (freshSession.sessionState) {
+                    AlarmSessionState.WAKE_CHECK_ACTIVE.name -> AlarmSessionEvent.WakeCheckTimeout(
                         timestampEpochMs = nowWallClockMs,
                         deferFgTimerStartUntilElection = true
-                    ),
+                    )
+                    else -> AlarmSessionEvent.SnoozeRefire(
+                        timestampEpochMs = nowWallClockMs,
+                        deferFgTimerStartUntilElection = true
+                    )
+                }
+                val outcome = transitionEngine.transitionSession(
+                    sessionId = freshSession.sessionId,
+                    event = refireEvent,
                     expectedVersion = freshSession.sessionVersion,
                     expectedState = freshSession.sessionState,
                     expectedAdmissionKey = freshSession.admissionKey,

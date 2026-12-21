@@ -174,7 +174,8 @@ class AlarmClockApp : Application(), Configuration.Provider {
         )
         val bridgeAuthority = testCanonicalBridgeAuthorityOverride ?: sessionEntryPoint.sessionRuntimeBridgeAuthority()
         if (!bridgeAuthority.isBridgeActive() &&
-            WakeConfirmOccurrenceStore.getPendingRetryableEnqueues(this).isNotEmpty()
+            (WakeConfirmOccurrenceStore.getPendingRetryableEnqueues(this).isNotEmpty() ||
+                WakeConfirmOccurrenceStore.hasPendingLegacyRefireRecovery(this))
         ) {
             appScope.launch {
                 try {

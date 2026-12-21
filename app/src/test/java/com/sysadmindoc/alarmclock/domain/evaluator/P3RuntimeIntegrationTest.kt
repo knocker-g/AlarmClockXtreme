@@ -757,10 +757,12 @@ class P3RuntimeIntegrationTest {
             years = buildMap {
                 put(baseMonday.year, HolidayYearCoverage(baseMonday.year, nowMs, setOf(baseMonday)))
                 if (followingMonday.year != baseMonday.year) {
-                    put(followingMonday.year, HolidayYearCoverage(followingMonday.year, nowMs, emptySet()))
+                    // Every covered year needs a provider date. Keep the target Monday a workday.
+                    put(followingMonday.year, HolidayYearCoverage(followingMonday.year, nowMs, setOf(followingMonday.plusDays(1))))
                 }
             }
         )
+        assertTrue("Invalid holiday fixture: ${snapshot.validationError()}", snapshot.isValid())
         coEvery { holidayRepository.captureAuthorityWindow(any(), any()) } returns CapturedHolidayAuthorityWindow(
             startDate = now,
             endDateInclusive = now.plusDays(60),
