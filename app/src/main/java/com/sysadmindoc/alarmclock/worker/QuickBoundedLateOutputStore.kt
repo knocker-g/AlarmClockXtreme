@@ -25,6 +25,7 @@ object QuickBoundedLateOutputStore {
     const val KEY_PAYLOAD = "quick_bounded_late_output_payload"
     const val CURRENT_SCHEMA_VERSION = 1
     const val MAX_CAPACITY = 64
+    private const val MALFORMED_JSON_FALLBACK = "Malformed JSON payload"
 
     private val storageLock = Any()
 
@@ -470,7 +471,7 @@ object QuickBoundedLateOutputStore {
             }
             StorageState.ValidWithRecords(list)
         } catch (e: Exception) {
-            StorageState.Corrupt(e.message ?: "Malformed JSON payload")
+            StorageState.Corrupt(e.message ?: MALFORMED_JSON_FALLBACK)
         }
     }
 
