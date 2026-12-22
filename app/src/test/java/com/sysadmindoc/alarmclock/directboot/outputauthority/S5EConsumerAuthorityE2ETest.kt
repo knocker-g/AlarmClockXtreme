@@ -1087,17 +1087,41 @@ class S5EConsumerAuthorityE2ETest {
         // 8. Claim Commit failure -> AlarmReceiver MUST NOT fall back to starting AlarmService
         val trig8 = baseTime + 108_000L
         com.sysadmindoc.alarmclock.receiver.outputAuthorityGateSeam = gate
-        DirectBootLegacyClaimStore.commitSeam = { _, _ -> false }
+        val appShadow = shadowOf(ceContext as Application)
+        val fire8 = "fire-claim-commit-fail"
+        fun describeStart(intent: Intent?): String = if (intent == null) "none" else
+            "action=${intent.action}, alarm=${intent.getLongExtra(AlarmScheduler.EXTRA_ALARM_ID, -1L)}, " +
+                "trigger=${intent.getLongExtra(AlarmScheduler.EXTRA_SCHEDULED_AT, -1L)}, " +
+                "sameFire=${intent.getStringExtra(AlarmScheduler.EXTRA_ALARM_FIRE_ID) == fire8}"
+        // Fail on pre-existing work instead of silently draining it.
+        val before8 = appShadow.nextStartedService
+        assertNull("8. Service already queued before claim failure: ${describeStart(before8)}", before8)
+        assertTrue("8. Expected the enabled gate", gate.isEnabled)
+        val failedWrites = java.util.concurrent.atomic.AtomicInteger()
+        val claimPrefs = DirectBootLegacyClaimStore.prefs(deContext)
+        val payloadKey = DirectBootLegacyClaimStore.KEY_LEGACY_CLAIM_STORE_PAYLOAD
+        val originalPayload = claimPrefs.getString(payloadKey, null)
+        DirectBootLegacyClaimStore.commitSeam = { _, _ ->
+            failedWrites.incrementAndGet()
+            false
+        }
         try {
             AlarmReceiver().onReceive(ceContext, Intent().apply {
                 putExtra(AlarmScheduler.EXTRA_ALARM_ID, 500L)
                 putExtra(AlarmScheduler.EXTRA_SCHEDULED_AT, trig8)
-                putExtra(AlarmScheduler.EXTRA_ALARM_FIRE_ID, "fire-claim-commit-fail")
+                putExtra(AlarmScheduler.EXTRA_ALARM_FIRE_ID, fire8)
             })
         } finally {
             DirectBootLegacyClaimStore.resetSeamsForTesting()
         }
-        assertNull("8. Claim commit failure MUST NOT start AlarmService (no fallback duplicate)", shadowOf(ceContext as Application).nextStartedService)
+        val after8 = appShadow.nextStartedService
+        assertNull(
+            "8. Claim commit failure MUST NOT start AlarmService (no fallback duplicate): " +
+                "writes=${failedWrites.get()}, enabled=${gate.isEnabled}, ${describeStart(after8)}",
+            after8
+        )
+        assertTrue("8. Claim commit failure injection was never reached", failedWrites.get() > 0)
+        assertEquals("8. Failed commit changed claim storage", originalPayload, claimPrefs.getString(payloadKey, null))
 
         // 9. WakeConfirm Enqueue failure -> enqueueConfirmed remains false, pending retry preserved
         val trig9 = baseTime + 109_000L
