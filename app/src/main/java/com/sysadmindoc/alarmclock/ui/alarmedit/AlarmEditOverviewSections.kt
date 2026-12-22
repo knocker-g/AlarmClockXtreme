@@ -38,7 +38,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
@@ -61,6 +60,7 @@ import com.sysadmindoc.alarmclock.data.model.Alarm
 import com.sysadmindoc.alarmclock.data.model.ShiftPattern
 import com.sysadmindoc.alarmclock.domain.LocationDismissPolicy
 import com.sysadmindoc.alarmclock.domain.NextAlarmCalculator
+import com.sysadmindoc.alarmclock.ui.components.WheelTimePicker
 import com.sysadmindoc.alarmclock.ui.components.AppFilterChip
 import com.sysadmindoc.alarmclock.ui.components.AppSectionTitle
 import com.sysadmindoc.alarmclock.ui.components.AppStatusChip
@@ -84,7 +84,6 @@ internal fun LazyListScope.alarmEditOverviewSections(
     editorPage: AlarmEditorPage,
     state: AlarmEditUiState,
     viewModel: AlarmEditViewModel,
-    onEditTime: () -> Unit,
     onSelectPage: (AlarmEditorPage) -> Unit
 ) {
     if (editorPage == AlarmEditorPage.OVERVIEW) {
@@ -108,46 +107,14 @@ internal fun LazyListScope.alarmEditOverviewSections(
             color = MaterialTheme.colorScheme.primary
         )
 
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable(role = Role.Button, onClick = onEditTime)
-                .padding(vertical = 8.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            if (state.is24HourFormat) {
-                Text(
-                    text = AlarmTimeFormatter.format(state.hour, state.minute, is24Hour = true),
-                    style = ClockTimeLarge,
-                    color = TextPrimary
-                )
-            } else {
-                Row(verticalAlignment = Alignment.Bottom) {
-                    val hour12 = if (state.hour % 12 == 0) 12 else state.hour % 12
-                    val locale = LocalConfiguration.current.locales[0]
-                    val amPm = java.time.LocalTime.of(state.hour, state.minute)
-                        .format(java.time.format.DateTimeFormatter.ofPattern("a"))
-                    Text(
-                        text = String.format(locale, "%d:%02d", hour12, state.minute),
-                        style = ClockTimeLarge,
-                        color = TextPrimary
-                    )
-                    Text(
-                        text = " $amPm",
-                        fontSize = 24.sp,
-                        color = TextSecondary,
-                        modifier = Modifier.padding(bottom = 12.dp)
-                    )
-                }
-            }
+        if (state.isLoaded) {
+            WheelTimePicker(
+                initialHour = state.hour,
+                initialMinute = state.minute,
+                is24Hour = state.is24HourFormat,
+                onTimeChange = viewModel::updateTime
+            )
         }
-
-        Text(
-            text = stringResource(R.string.alarm_edit_adjust_time_hint),
-            color = TextMuted,
-            style = MaterialTheme.typography.bodySmall,
-            modifier = Modifier.align(Alignment.CenterHorizontally)
-        )
 
         if (state.activeOverrideType == com.sysadmindoc.alarmclock.data.local.entity.ScheduleException.TYPE_TIME_OVERRIDE && state.activeOverrideTriggerTime > 0L) {
             val dt = java.time.Instant.ofEpochMilli(state.activeOverrideTriggerTime)

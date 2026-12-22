@@ -122,6 +122,7 @@ class AlarmFiringActivity : ComponentActivity() {
         return canonicalEnvelope
     }
     private var wifiPollingJob: kotlinx.coroutines.Job? = null
+    private var pendingCrossSessionRefreshJob: kotlinx.coroutines.Job? = null
     private var walkPermissionRequestInFlight = false
     private var wifiPermissionRequestInFlight = false
     private var locationDismissPermissionRequestInFlight = false
@@ -380,6 +381,8 @@ class AlarmFiringActivity : ComponentActivity() {
                             env.leaseWatermark >= cur.leaseWatermark
 
                         if (attachFromReadOnly) {
+                            pendingCrossSessionRefreshJob?.cancel()
+                            pendingCrossSessionRefreshJob = null
                             viewModel.syncCanonicalEnvelope(env)
                             if (viewModel.uiState.value.leaseToken == env.leaseToken ||
                                 viewModel.rebindCanonicalLeaseFromAuthoritativeEnvelope(env)
@@ -387,16 +390,35 @@ class AlarmFiringActivity : ComponentActivity() {
                                 canonicalEnvelope = env
                             }
                         } else if (advanceSameLease) {
+                            pendingCrossSessionRefreshJob?.cancel()
+                            pendingCrossSessionRefreshJob = null
                             viewModel.syncCanonicalEnvelope(env)
                             canonicalEnvelope = env
                         } else if (leaseRotatedForSameSession) {
+                            pendingCrossSessionRefreshJob?.cancel()
+                            pendingCrossSessionRefreshJob = null
                             if (viewModel.rebindCanonicalLeaseFromAuthoritativeEnvelope(env)) {
                                 canonicalEnvelope = env
                             }
                         } else if (cur != null && env.sessionId != cur.sessionId) {
-                            viewModel.refreshCanonicalProjection()
+                            if (env.hasOperationalLease &&
+                                lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
+                            ) {
+                                if (pendingCrossSessionRefreshJob?.isActive != true) {
+                                    pendingCrossSessionRefreshJob = lifecycleScope.launch {
+                                        delay(1_000L)
+                                        viewModel.refreshCanonicalProjection()
+                                    }
+                                }
+                            } else {
+                                pendingCrossSessionRefreshJob?.cancel()
+                                pendingCrossSessionRefreshJob = null
+                                viewModel.refreshCanonicalProjection()
+                            }
                         }
                     } else if (hadPublishedCanonicalEnvelope && !terminalCommitted) {
+                        pendingCrossSessionRefreshJob?.cancel()
+                        pendingCrossSessionRefreshJob = null
                         viewModel.refreshCanonicalProjection()
                     }
                 }
@@ -623,6 +645,8 @@ class AlarmFiringActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        pendingCrossSessionRefreshJob?.cancel()
+        pendingCrossSessionRefreshJob = null
         // Handle NFC tag tap
         if (intent.action in listOf(
                 NfcAdapter.ACTION_TAG_DISCOVERED,
@@ -1412,6 +1436,8 @@ class AlarmFiringActivity : ComponentActivity() {
             dispatchCanonicalChallengeLifecycleIntent(AlarmService.ACTION_CHALLENGE_ATTEMPT_RESUME)
         }
         updateChallengeAudioDucking(ChallengeAudioDuckingCommand(active = false, volumePercent = 100))
+        pendingCrossSessionRefreshJob?.cancel()
+        pendingCrossSessionRefreshJob = null
         flashWakeJob?.cancel()
         sunriseJob?.cancel()
         stopShakeDetection()

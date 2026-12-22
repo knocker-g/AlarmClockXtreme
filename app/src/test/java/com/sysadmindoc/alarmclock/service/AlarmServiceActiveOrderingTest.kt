@@ -110,8 +110,10 @@ class AlarmServiceActiveOrderingTest {
         mockkObject(SnoozeCountdownReceiver.Companion)
         every { SnoozeCountdownReceiver.schedule(any(), any(), any()) } returns Unit
         every { SnoozeCountdownReceiver.schedule(any(), any(), any(), any(), any(), any()) } returns Unit
+        coEvery { SnoozeCountdownReceiver.scheduleAwait(any(), any(), any(), any(), any(), any()) } returns Unit
         every { SnoozeCountdownReceiver.cancel(any()) } returns Unit
         every { SnoozeCountdownReceiver.cancel(any(), any(), any()) } returns Unit
+        coEvery { SnoozeCountdownReceiver.cancelAwait(any(), any(), any()) } returns Unit
 
         appEntryPoint = EntryPointAccessors.fromApplication(app, AlarmClockApp.AppEntryPoint::class.java)
         sessionEntryPoint = EntryPointAccessors.fromApplication(app, CanonicalSessionEntryPoint::class.java)
