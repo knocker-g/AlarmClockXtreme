@@ -1933,7 +1933,15 @@ class Kno39CanonicalRuntimeIntegrationTest {
             svcCtrl.destroy()
         }
 
-        val incidents = db.alarmIncidentEventDao().getRecent(30)
+        // The service latch acknowledges dispatch. The repository commits on its own IO scope.
+        val incidents = withTimeout(5_000L) {
+            db.alarmIncidentEventDao().observeRecent(30).first { rows ->
+                val current = rows.filter { it.alarmId == alarmA.id && it.scheduledAt == tA && it.fireId == fireA }
+                current.any { it.reasonCode == "DISMISS_REJECTED_BRIDGE_DEPENDENCY_FAILURE" } &&
+                    current.any { it.reasonCode == "SNOOZE_REJECTED_BRIDGE_DEPENDENCY_FAILURE" } &&
+                    current.any { it.source == "AlarmService" && it.reasonCode.startsWith("BRIDGE_DEPENDENCY_FAILURE_") }
+            }
+        }
         assertTrue(incidents.any { it.reasonCode == "DISMISS_REJECTED_BRIDGE_DEPENDENCY_FAILURE" })
         assertTrue(incidents.any { it.reasonCode == "SNOOZE_REJECTED_BRIDGE_DEPENDENCY_FAILURE" })
         assertTrue(incidents.any { it.reasonCode.startsWith("BRIDGE_DEPENDENCY_FAILURE_") })
