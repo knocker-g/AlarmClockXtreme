@@ -72,6 +72,7 @@ import androidx.compose.material3.TimePicker
 import androidx.compose.material3.TimePickerDefaults
 import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -160,6 +161,14 @@ import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 import kotlin.math.roundToInt
 
+// Compare stored mode keys only. Localized labels cannot select a gesture mode.
+internal fun allowFiringSwipe(mode: String, quick: Boolean, touchExploration: Boolean): Boolean =
+    !quick && mode != "buttons" && !(mode == "hybrid" && touchExploration)
+
+// Quick has no swipe gesture, including in legacy swipe-only mode.
+internal fun showFiringButtons(mode: String, quick: Boolean, canonical: Boolean): Boolean =
+    canonical || quick || mode != "swipe"
+
 @Composable
 fun AlarmFiringScreen(
     onDismiss: () -> Unit,
@@ -180,17 +189,33 @@ fun AlarmFiringScreen(
     val holdDurationSeconds = holdToDismissMillis / 1000f
     val firingControlMode by viewModel.firingControlMode.collectAsStateWithLifecycle()
     val context = LocalContext.current
-    val accessibilityManager = remember {
+    val accessibilityManager = remember(context) {
         context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? android.view.accessibility.AccessibilityManager
     }
-    val effectiveControlMode = if (
-        firingControlMode == "hybrid" &&
-        accessibilityManager?.isTouchExplorationEnabled == true
-    ) stringResource(R.string.alarmfiring_buttons) else firingControlMode
+    var touchExplorationEnabled by remember(accessibilityManager) {
+        mutableStateOf(accessibilityManager?.isTouchExplorationEnabled == true)
+    }
+    DisposableEffect(accessibilityManager) {
+        val manager = accessibilityManager
+        if (manager == null) {
+            onDispose {}
+        } else {
+            touchExplorationEnabled = manager.isTouchExplorationEnabled
+            val listener = android.view.accessibility.AccessibilityManager.TouchExplorationStateChangeListener { enabled ->
+                touchExplorationEnabled = enabled
+            }
+            manager.addTouchExplorationStateChangeListener(listener)
+            onDispose {
+                manager.removeTouchExplorationStateChangeListener(listener)
+            }
+        }
+    }
     val isCanonicalMode = state.sessionId.isNotBlank()
     val isQuickAlarm = state.isQuickAlarm || state.alarm?.isQuickAlarm == true
-    val showSwipeControls = effectiveControlMode != "buttons" && !isQuickAlarm
-    val showButtonControls = isCanonicalMode || effectiveControlMode != "swipe"
+    val showSwipeControls = allowFiringSwipe(
+        firingControlMode, isQuickAlarm, touchExplorationEnabled
+    )
+    val showButtonControls = showFiringButtons(firingControlMode, isQuickAlarm, isCanonicalMode)
     val is24Hour = DateFormat.is24HourFormat(context)
     val currentTime by produceState(initialValue = LocalTime.now()) {
         while (true) {
@@ -307,7 +332,7 @@ fun AlarmFiringScreen(
         isSnoozed -> snoozeUntilText
         state.canDismiss && holdToDismissEnabled ->
             stringResource(R.string.firing_status_hold_or_snooze, holdDurationSeconds)
-        state.canDismiss -> if (isQuickAlarm || !state.snoozeAllowed) {
+        state.canDismiss -> if (isQuickAlarm || !state.snoozeAllowed || !showSwipeControls) {
             stringResource(R.string.firing_tap_dismiss)
         } else if (isCanonicalMode) {
             stringResource(R.string.firing_swipe_right_snooze)
@@ -317,7 +342,7 @@ fun AlarmFiringScreen(
         locationDismissActive && state.wakeChallengeReady -> locationDismissMessage
         challenge == null && holdToDismissEnabled ->
             stringResource(R.string.firing_status_hold_to_stop, holdDurationSeconds)
-        challenge == null -> if (isQuickAlarm || isCanonicalMode) {
+        challenge == null -> if (isQuickAlarm || isCanonicalMode || !showSwipeControls) {
             stringResource(R.string.firing_tap_dismiss)
         } else {
             stringResource(R.string.firing_status_swipe_to_stop)

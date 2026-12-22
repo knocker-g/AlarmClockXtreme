@@ -1165,6 +1165,13 @@ class AlarmService : Service() {
                         stopSelfIfIdle(startId)
                         return START_NOT_STICKY
                     }
+                    if (currentGeneration() == null) {
+                        startForegroundWithPlaceholder(
+                            startGen = incomingGen,
+                            firedAtMillis = System.currentTimeMillis(),
+                            allowFullScreenIntent = false
+                        )
+                    }
                     val customMinutes = intent.getIntExtra(EXTRA_CUSTOM_SNOOZE_MINUTES, -1)
                         .takeIf { it > 0 }
                         ?.coerceIn(MIN_CUSTOM_SNOOZE_MINUTES, MAX_CUSTOM_SNOOZE_MINUTES)
@@ -1659,6 +1666,13 @@ class AlarmService : Service() {
                         testOnDismissActionCompletionLatch?.complete(Unit)
                         stopSelfIfIdle(startId)
                         return START_NOT_STICKY
+                    }
+                    if (currentGeneration() == null) {
+                        startForegroundWithPlaceholder(
+                            startGen = incomingGen,
+                            firedAtMillis = System.currentTimeMillis(),
+                            allowFullScreenIntent = false
+                        )
                     }
                     val challengeRetryCount = intent.getIntExtra(EXTRA_CHALLENGE_RETRY_COUNT, 0).coerceAtLeast(0)
                     val challengeSolveTimeMs = intent.getLongExtra(EXTRA_CHALLENGE_SOLVE_TIME_MS, 0L).coerceAtLeast(0L)
@@ -2718,7 +2732,7 @@ class AlarmService : Service() {
 
         val priorSessionForStart = currentCanonicalSession
         if (priorSessionForStart != null) {
-            SnoozeCountdownReceiver.cancel(this, targetSessionId = priorSessionForStart.sessionId, targetSessionVersion = priorSessionForStart.sessionVersion)
+            SnoozeCountdownReceiver.cancelAwait(this, targetSessionId = priorSessionForStart.sessionId, targetSessionVersion = priorSessionForStart.sessionVersion)
         } else {
             SnoozeCountdownReceiver.cancel(this)
         }
@@ -3019,6 +3033,10 @@ class AlarmService : Service() {
                 reasonCode = "FIRING_ACTIVITY_FSI_POSTED",
                 source = "AlarmService"
             )
+        }
+
+        if (activeBridge != null) {
+            publishCanonicalEnvelope()
         }
 
         testBeforeAudioStartHook?.invoke()
@@ -4927,7 +4945,7 @@ class AlarmService : Service() {
             deliveryEpoch.incrementAndGet()
             val priorSessionForStop = currentCanonicalSession
             if (priorSessionForStop != null) {
-                SnoozeCountdownReceiver.cancel(this@AlarmService, targetSessionId = priorSessionForStop.sessionId, targetSessionVersion = priorSessionForStop.sessionVersion)
+                SnoozeCountdownReceiver.cancelAwait(this@AlarmService, targetSessionId = priorSessionForStop.sessionId, targetSessionVersion = priorSessionForStop.sessionVersion)
             } else {
                 SnoozeCountdownReceiver.cancel(this@AlarmService)
             }
@@ -7014,10 +7032,9 @@ class AlarmService : Service() {
 
         currentCanonicalSession = electedSession
         currentCanonicalOwnerLease = electedLease
-        publishCanonicalEnvelope()
         val priorSessionToCancel = priorSession ?: currentCanonicalSession
         if (priorSessionToCancel != null) {
-            SnoozeCountdownReceiver.cancel(this, targetSessionId = priorSessionToCancel.sessionId, targetSessionVersion = priorSessionToCancel.sessionVersion)
+            SnoozeCountdownReceiver.cancelAwait(this, targetSessionId = priorSessionToCancel.sessionId, targetSessionVersion = priorSessionToCancel.sessionVersion)
         } else {
             SnoozeCountdownReceiver.cancel(this)
         }
@@ -7397,9 +7414,8 @@ class AlarmService : Service() {
         val priorCanonical = currentCanonicalSession
         currentCanonicalSession = electedSession
         currentCanonicalOwnerLease = ownerLease
-        publishCanonicalEnvelope()
         if (priorCanonical != null) {
-            SnoozeCountdownReceiver.cancel(this, targetSessionId = priorCanonical.sessionId, targetSessionVersion = priorCanonical.sessionVersion)
+            SnoozeCountdownReceiver.cancelAwait(this, targetSessionId = priorCanonical.sessionId, targetSessionVersion = priorCanonical.sessionVersion)
         } else {
             SnoozeCountdownReceiver.cancel(this)
         }
@@ -7470,7 +7486,7 @@ class AlarmService : Service() {
                     action = ACTION_SNOOZE
                 )
             )
-            stopSelfIfIdle(startId)
+            cleanupRejectedActiveStart(startId)
             return
         }
         val currentGen = currentGeneration()
@@ -7559,7 +7575,7 @@ class AlarmService : Service() {
                         submittedVersion
                     )
                 )
-                stopSelfIfIdle(startId)
+                cleanupRejectedActiveStart(startId)
                 return
             }
             recordIncidentAsync(
@@ -7581,7 +7597,7 @@ class AlarmService : Service() {
                     action = ACTION_SNOOZE
                 )
             )
-            stopSelfIfIdle(startId)
+            cleanupRejectedActiveStart(startId)
             return
         }
         if (incomingEnvelope != null && !incomingEnvelope.matches(targetSession)) {
@@ -7604,7 +7620,7 @@ class AlarmService : Service() {
                     action = ACTION_SNOOZE
                 )
             )
-            stopSelfIfIdle(startId)
+            cleanupRejectedActiveStart(startId)
             return
         }
 
@@ -7629,7 +7645,7 @@ class AlarmService : Service() {
                     action = ACTION_SNOOZE
                 )
             )
-            stopSelfIfIdle(startId)
+            cleanupRejectedActiveStart(startId)
             return
         }
 
@@ -7654,6 +7670,7 @@ class AlarmService : Service() {
                     action = ACTION_SNOOZE
                 )
             )
+            cleanupRejectedActiveStart(startId)
             return
         }
 
@@ -7680,9 +7697,7 @@ class AlarmService : Service() {
                         action = ACTION_SNOOZE
                     )
                 )
-                if (currentGeneration() == null) {
-                    stopSelfIfIdle(startId)
-                }
+                cleanupRejectedActiveStart(startId)
                 return
             }
             if (currentCanonicalOwnerLease == null) {
@@ -7787,7 +7802,7 @@ class AlarmService : Service() {
                 )
             )
             if (currentGeneration() == null) {
-                stopSelfIfIdle(startId)
+                cleanupRejectedActiveStart(startId)
             }
             return
         }
@@ -7813,6 +7828,7 @@ class AlarmService : Service() {
                     action = ACTION_SNOOZE
                 )
             )
+            cleanupRejectedActiveStart(startId)
             return
         }
         if (existingLease == null) {
@@ -7840,6 +7856,7 @@ class AlarmService : Service() {
                         action = ACTION_SNOOZE
                     )
                 )
+                cleanupRejectedActiveStart(startId)
                 return
             }
         }
@@ -7870,12 +7887,16 @@ class AlarmService : Service() {
             if (currentGeneration()?.matches(incomingGen) == true) {
                 refreshFiringNotification(alarm)
             }
+            cleanupRejectedActiveStart(startId)
             return
         }
 
         val authority = activeBridge.activeAuthorityIfEnabled()
         android.util.Log.i("ACX_S0_DIAG", "D2_ACTIVE_AUTHORITY: available=${authority != null}")
-        if (authority == null) return
+        if (authority == null) {
+            cleanupRejectedActiveStart(startId)
+            return
+        }
 
         val baseSnoozeMinutes = if (alarm.snoozeDurationMinutes > 0) {
             alarm.snoozeDurationMinutes
@@ -8040,7 +8061,7 @@ class AlarmService : Service() {
             } else if (currentGeneration() == null) {
                 currentCanonicalOwnerLease = null
                 publishCanonicalEnvelope()
-                stopSelfIfIdle(startId)
+                cleanupRejectedActiveStart(startId)
             }
             return
         }
@@ -8130,7 +8151,7 @@ class AlarmService : Service() {
         } ?: committedSession.sessionVersion
         currentSnoozeCount = committedSession.snoozeCount
         persistSnoozeCount(alarm.id, currentSnoozeCount)
-        SnoozeCountdownReceiver.schedule(
+        SnoozeCountdownReceiver.scheduleAwait(
             context = this@AlarmService,
             startAtMillis = snoozeStartedAt,
             endAtMillis = armOutcome.snoozeAtMillis,
@@ -8229,7 +8250,7 @@ class AlarmService : Service() {
                     action = ACTION_DISMISS
                 )
             )
-            stopSelfIfIdle(startId)
+            cleanupRejectedActiveStart(startId)
             return null
         }
         val currentGen = currentGeneration()
@@ -8336,7 +8357,7 @@ class AlarmService : Service() {
                     action = ACTION_DISMISS
                 )
             )
-            stopSelfIfIdle(startId)
+            cleanupRejectedActiveStart(startId)
             return null
         }
         if (incomingEnvelope != null && !incomingEnvelope.matches(targetSession)) {
@@ -8359,7 +8380,7 @@ class AlarmService : Service() {
                     action = ACTION_DISMISS
                 )
             )
-            stopSelfIfIdle(startId)
+            cleanupRejectedActiveStart(startId)
             return null
         }
 
@@ -8384,6 +8405,7 @@ class AlarmService : Service() {
                     action = ACTION_DISMISS
                 )
             )
+            cleanupRejectedActiveStart(startId)
             return null
         }
 
@@ -8411,7 +8433,7 @@ class AlarmService : Service() {
                         action = ACTION_DISMISS
                     )
                 )
-                stopSelfIfIdle(startId)
+                cleanupRejectedActiveStart(startId)
                 return null
             }
             if (!activeBridge.verifyCanonicalForegroundOwnerStillCurrent(
@@ -8439,7 +8461,7 @@ class AlarmService : Service() {
                         action = ACTION_DISMISS
                     )
                 )
-                stopSelfIfIdle(startId)
+                cleanupRejectedActiveStart(startId)
                 return null
             }
             if (currentCanonicalOwnerLease == null) {
@@ -8489,7 +8511,7 @@ class AlarmService : Service() {
                         action = ACTION_DISMISS
                     )
                 )
-                stopSelfIfIdle(startId)
+                cleanupRejectedActiveStart(startId)
                 return null
             }
             currentCanonicalOwnerLease = preElection.ownerLease
@@ -8521,7 +8543,7 @@ class AlarmService : Service() {
                         action = ACTION_DISMISS
                     )
                 )
-                stopSelfIfIdle(startId)
+                cleanupRejectedActiveStart(startId)
                 return null
             }
         } else {
@@ -8568,13 +8590,13 @@ class AlarmService : Service() {
             if (currentGeneration() == null) {
                 currentCanonicalOwnerLease = null
                 publishCanonicalEnvelope()
-                stopSelfIfIdle(startId)
+                cleanupRejectedActiveStart(startId)
             }
             return null
         }
 
         val committedSession = stopOutcome.outcome.session
-        SnoozeCountdownReceiver.cancel(
+        SnoozeCountdownReceiver.cancelAwait(
             context = this@AlarmService,
             targetSessionId = targetSession.sessionId,
             targetSessionVersion = targetSession.sessionVersion

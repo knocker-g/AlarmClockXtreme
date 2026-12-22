@@ -333,7 +333,11 @@
     <string name="alarm_edit_save_changes">変更を保存</string>
     <string name="alarm_edit_create">アラームを作成</string>
     <string name="alarm_edit_preview_title">アラームプレビュー</string>
-    <string name="alarm_edit_preview_description">時間または曜日をタップして鳴動日時を設定します。</string>
+    <string name="alarm_edit_preview_description">時刻はスクロールで、曜日はタップで選択します。</string>
+    <string name="alarm_wheel_hour">時</string>
+    <string name="alarm_wheel_minute">分</string>
+    <string name="alarm_wheel_previous">前の値</string>
+    <string name="alarm_wheel_next">次の値</string>
     <string name="alarm_edit_existing_status">既存のアラームを編集内容</string>
     <string name="alarm_edit_new_status">新しいアラーム</string>
     <string name="alarm_edit_adjust_time_hint">時間をタップして調整します。</string>

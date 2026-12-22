@@ -21,7 +21,12 @@ import com.sysadmindoc.alarmclock.service.PromotedOngoingNotification
 import com.sysadmindoc.alarmclock.service.SnoozeCountdownTiming
 import com.sysadmindoc.alarmclock.util.AlarmPublicText
 import dagger.hilt.android.EntryPointAccessors
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Objects
 
 /** Owns the persistent countdown surface for the currently snoozed alarm. */
@@ -76,6 +81,17 @@ class SnoozeCountdownReceiver : BroadcastReceiver() {
             sessionVersion: Long,
             isCanonical: Boolean = isCanonicalSessionActive(context)
         ) {
+            runBlocking { scheduleAwait(context, startAtMillis, endAtMillis, sessionId, sessionVersion, isCanonical) }
+        }
+
+        internal suspend fun scheduleAwait(
+            context: Context,
+            startAtMillis: Long,
+            endAtMillis: Long,
+            sessionId: String?,
+            sessionVersion: Long,
+            isCanonical: Boolean = isCanonicalSessionActive(context)
+        ) {
             val appContext = context.applicationContext
             val now = testClockProvider?.invoke()?.first ?: System.currentTimeMillis()
             when (val resolution = resolveBridge(appContext)) {
@@ -84,6 +100,7 @@ class SnoozeCountdownReceiver : BroadcastReceiver() {
                     return
                 }
                 is com.sysadmindoc.alarmclock.domain.session.CanonicalBridgeResolution.Active -> {
+                    if (sessionId.isNullOrBlank() || sessionVersion <= 0L) return
                     val activeBridge = resolution.bridge
                     when (val election = getCanonicalFgElection(appContext, activeBridge)) {
                         is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.BlockedByUnknownOrQuarantine,
@@ -94,10 +111,6 @@ class SnoozeCountdownReceiver : BroadcastReceiver() {
                         }
                         is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.ForegroundOwner -> {
                             val fgSession = election.session
-                            // L91-96: null ID + version 0の許容を廃止。正当Callerは完全Identityを渡す。
-                            if (sessionId.isNullOrBlank() || sessionVersion <= 0L) {
-                                return
-                            }
                             if (fgSession.sessionId != sessionId || fgSession.sessionVersion != sessionVersion) {
                                 return
                             }
@@ -145,6 +158,14 @@ class SnoozeCountdownReceiver : BroadcastReceiver() {
             targetSessionId: String? = null,
             targetSessionVersion: Long = 0L
         ) {
+            runBlocking { cancelAwait(context, targetSessionId, targetSessionVersion) }
+        }
+
+        internal suspend fun cancelAwait(
+            context: Context,
+            targetSessionId: String? = null,
+            targetSessionVersion: Long = 0L
+        ) {
             val appContext = context.applicationContext
             val now = testClockProvider?.invoke()?.first ?: System.currentTimeMillis()
             when (val resolution = resolveBridge(appContext)) {
@@ -153,6 +174,7 @@ class SnoozeCountdownReceiver : BroadcastReceiver() {
                     return
                 }
                 is com.sysadmindoc.alarmclock.domain.session.CanonicalBridgeResolution.Active -> {
+                    if (targetSessionId.isNullOrBlank()) return
                     val activeBridge = resolution.bridge
                     when (val election = getCanonicalFgElection(appContext, activeBridge)) {
                         is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.BlockedByUnknownOrQuarantine -> {
@@ -160,7 +182,7 @@ class SnoozeCountdownReceiver : BroadcastReceiver() {
                             return
                         }
                         is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.NoForegroundOwner -> {
-                            if (!targetSessionId.isNullOrBlank() && targetSessionVersion > 0L) {
+                            if (targetSessionVersion > 0L) {
                                 performCleanup(appContext, targetSessionId, targetSessionVersion)
                             }
                             return
@@ -168,7 +190,7 @@ class SnoozeCountdownReceiver : BroadcastReceiver() {
                         is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.InactiveBridge -> return
                         is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.ForegroundOwner -> {
                             val currentFg = election.session
-                            if (!targetSessionId.isNullOrBlank() && currentFg.sessionId != targetSessionId) {
+                            if (currentFg.sessionId != targetSessionId) {
                                 if (currentFg.sessionState == "SNOOZED" && currentFg.refireEpochMs > now) {
                                     createChannel(appContext)
                                     appContext.getSystemService(NotificationManager::class.java)?.notify(
@@ -179,13 +201,13 @@ class SnoozeCountdownReceiver : BroadcastReceiver() {
                                 }
                             }
 
-                            if (!targetSessionId.isNullOrBlank() && currentFg.sessionId == targetSessionId) {
+                            if (currentFg.sessionId == targetSessionId) {
                                 if (targetSessionVersion <= 0L || targetSessionVersion != currentFg.sessionVersion) {
                                     return
                                 }
                             }
 
-                            if (targetSessionId.isNullOrBlank() || targetSessionVersion <= 0L) {
+                            if (targetSessionVersion <= 0L) {
                                 return
                             }
 
@@ -246,7 +268,7 @@ class SnoozeCountdownReceiver : BroadcastReceiver() {
         @androidx.annotation.VisibleForTesting
         internal var testClockProvider: (() -> Triple<Long, Long, Long>)? = null
 
-        private fun getCanonicalFgElection(
+        private suspend fun getCanonicalFgElection(
             context: Context,
             bridge: com.sysadmindoc.alarmclock.domain.session.AlarmSessionRuntimeBridge
         ): com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult {
@@ -258,9 +280,7 @@ class SnoozeCountdownReceiver : BroadcastReceiver() {
                 }.getOrDefault(0L)
                 Triple(wall, el, rawBoot)
             }
-            return runBlocking {
-                bridge.projectForegroundOwnerReadOnly(now, elapsed, bootCount)
-            }
+            return bridge.projectForegroundOwnerReadOnly(now, elapsed, bootCount)
         }
 
         private fun isCanonicalSessionActive(context: Context): Boolean {
@@ -461,15 +481,8 @@ class SnoozeCountdownReceiver : BroadcastReceiver() {
             isCanonical: Boolean = false
         ): PendingIntent {
             if (isCanonical) {
-                val target = session ?: when (val res = resolveBridge(context)) {
-                    is com.sysadmindoc.alarmclock.domain.session.CanonicalBridgeResolution.Active -> {
-                        when (val election = getCanonicalFgElection(context, res.bridge)) {
-                            is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.ForegroundOwner -> election.session
-                            else -> null
-                        }
-                    }
-                    else -> null
-                }
+                // Use the exact owner used to render this notification. Never retarget on a second read.
+                val target = session
                 if (target != null) {
                     val envelope = AlarmFireDismissContract.CanonicalEnvelope.fromSession(target)
                     return AlarmFireDismissContract.firingFullScreenPendingIntent(
@@ -510,6 +523,22 @@ class SnoozeCountdownReceiver : BroadcastReceiver() {
         if (intent?.action != ACTION_SNOOZE_COUNTDOWN_UPDATE) return
 
         val appContext = context.applicationContext
+        val pending = goAsync()
+        CoroutineScope(Dispatchers.Main.immediate).launch {
+            try {
+                withTimeoutOrNull(8_000L) { handleUpdate(appContext, intent) }
+                    ?: android.util.Log.w("SnoozeCountdown", "Countdown update timed out")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.e("SnoozeCountdown", "Countdown update failed", e)
+            } finally {
+                pending?.finish()
+            }
+        }
+    }
+
+    private suspend fun handleUpdate(appContext: Context, intent: Intent) {
         val now = testClockProvider?.invoke()?.first ?: System.currentTimeMillis()
 
         val incomingSessionId = intent.getStringExtra(EXTRA_SESSION_ID)
@@ -533,7 +562,7 @@ class SnoozeCountdownReceiver : BroadcastReceiver() {
                         return
                     }
                     is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.NoForegroundOwner -> {
-                        cancel(appContext, incomingSessionId, incomingSessionVersion)
+                        cancelAwait(appContext, incomingSessionId, incomingSessionVersion)
                         return
                     }
                     is com.sysadmindoc.alarmclock.domain.session.LifoForegroundElectionResult.ForegroundOwner -> {
@@ -542,7 +571,7 @@ class SnoozeCountdownReceiver : BroadcastReceiver() {
                             return
                         }
                         if (canonicalSession.sessionState != "SNOOZED" || canonicalSession.refireEpochMs <= now) {
-                            cancel(appContext, canonicalSession.sessionId, canonicalSession.sessionVersion)
+                            cancelAwait(appContext, canonicalSession.sessionId, canonicalSession.sessionVersion)
                             return
                         }
                         val startAtMillis = canonicalSession.updatedAtEpochMs

@@ -3,6 +3,7 @@ package com.sysadmindoc.alarmclock.ui.components
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
@@ -12,7 +13,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -21,7 +22,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -29,10 +31,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.sysadmindoc.alarmclock.R
 import com.sysadmindoc.alarmclock.ui.theme.SurfaceCard
 import com.sysadmindoc.alarmclock.ui.theme.SurfaceMedium
 import com.sysadmindoc.alarmclock.ui.theme.TextPrimary
@@ -86,24 +97,18 @@ fun WheelTimePicker(
     }
     val minutesList = remember { (0..59).toList() }
 
-    var selectedDisplayHour by remember(initialValue, is24Hour) {
-        mutableIntStateOf(initialValue.displayHour(is24Hour))
-    }
-    var selectedMinute by remember(initialValue) {
-        mutableIntStateOf(initialValue.minute)
-    }
-    var selectedIsPm by remember(initialValue) {
-        mutableStateOf(initialValue.isPm)
-    }
-
-    // Trigger time change callback on state update
-    LaunchedEffect(selectedDisplayHour, selectedMinute, selectedIsPm, is24Hour) {
-        val value = if (is24Hour) {
-            TimePickerValue(selectedDisplayHour.coerceIn(0, 23), selectedMinute.coerceIn(0, 59))
-        } else {
-            TimePickerValue.from12Hour(selectedDisplayHour, selectedMinute, selectedIsPm)
-        }
-        onTimeChange(value.hour, value.minute)
+    // Merge independent hour/minute events even when both settle in one frame.
+    var selection by remember(initialValue) { mutableStateOf(initialValue) }
+    fun select(
+        hour: Int = selection.displayHour(is24Hour),
+        minute: Int = selection.minute,
+        pm: Boolean = selection.isPm
+    ) {
+        val next = if (is24Hour) TimePickerValue(hour, minute)
+        else TimePickerValue.from12Hour(hour, minute, pm)
+        if (next == selection) return
+        selection = next
+        onTimeChange(next.hour, next.minute)
     }
 
     Box(
@@ -131,9 +136,10 @@ fun WheelTimePicker(
             // Hours Wheel
             WheelColumn(
                 items = hoursList,
-                initialItem = selectedDisplayHour,
-                formatItem = { if (is24Hour) "%02d".format(it) else "%d".format(it) },
-                onItemSelected = { selectedDisplayHour = it }
+                label = stringResource(R.string.alarm_wheel_hour),
+                initialItem = selection.displayHour(is24Hour),
+                formatItem = { "%02d".format(it) },
+                onItemSelected = { select(hour = it) }
             )
 
             Text(
@@ -146,17 +152,18 @@ fun WheelTimePicker(
             // Minutes Wheel
             WheelColumn(
                 items = minutesList,
-                initialItem = selectedMinute,
+                label = stringResource(R.string.alarm_wheel_minute),
+                initialItem = selection.minute,
                 formatItem = { "%02d".format(it) },
-                onItemSelected = { selectedMinute = it }
+                onItemSelected = { select(minute = it) }
             )
 
             // AM / PM Selector for 12h format
             if (!is24Hour) {
                 Box(modifier = Modifier.width(16.dp))
                 AmPmSelector(
-                    isPm = selectedIsPm,
-                    onAmPmChange = { selectedIsPm = it }
+                    isPm = selection.isPm,
+                    onAmPmChange = { select(pm = it) }
                 )
             }
         }
@@ -167,39 +174,47 @@ fun WheelTimePicker(
 @Composable
 private fun <T> WheelColumn(
     items: List<T>,
+    label: String,
     initialItem: T,
     formatItem: (T) -> String,
     onItemSelected: (T) -> Unit
 ) {
     val itemHeight = 44.dp
-    val initialIndex = remember(items, initialItem) {
-        items.indexOf(initialItem).coerceAtLeast(0)
+    val initialIndex = items.indexOf(initialItem).coerceAtLeast(0)
+    // Padding puts the first non-padding row in the middle. Start well away
+    // from either edge, and derive position from the draft on recreation.
+    val anchor = items.size * 5_000 + initialIndex
+    val listState = remember(items, initialIndex) {
+        LazyListState(anchor)
     }
-    val listState = rememberLazyListState(initialFirstVisibleItemIndex = initialIndex)
     val snapFlingBehavior = rememberSnapFlingBehavior(lazyListState = listState)
-
-    LaunchedEffect(initialIndex) {
-        if (listState.firstVisibleItemIndex != initialIndex) {
-            listState.scrollToItem(initialIndex)
-        }
-    }
-
-    val selectedIndex by remember {
+    val onSettled by rememberUpdatedState(onItemSelected)
+    val selectedIndex by remember(listState) {
         derivedStateOf {
-            val layoutInfo = listState.layoutInfo
-            val visibleItems = layoutInfo.visibleItemsInfo
-            if (visibleItems.isEmpty()) initialIndex
-            else {
-                val centerOffset = layoutInfo.viewportStartOffset + layoutInfo.viewportEndOffset / 2
-                visibleItems.minByOrNull { kotlin.math.abs((it.offset + it.size / 2) - centerOffset) }?.index
-                    ?: initialIndex
-            }
+            val layout = listState.layoutInfo
+            val center = (layout.viewportStartOffset + layout.viewportEndOffset) / 2
+            layout.visibleItemsInfo.minByOrNull {
+                kotlin.math.abs(it.offset + it.size / 2 - center)
+            }?.index ?: anchor
         }
     }
 
-    LaunchedEffect(selectedIndex) {
-        val safeIndex = selectedIndex.coerceIn(0, items.lastIndex)
-        onItemSelected(items[safeIndex])
+    // Never feed a transient row back into the caller or reposition a moving wheel.
+    LaunchedEffect(listState) {
+        snapshotFlow { if (listState.isScrollInProgress) null else selectedIndex }
+            .collect { index ->
+                if (index != null && index % items.size != initialIndex) {
+                    onSettled(items[index % items.size])
+                }
+            }
+    }
+
+    val previous = stringResource(R.string.alarm_wheel_previous)
+    val next = stringResource(R.string.alarm_wheel_next)
+    fun step(delta: Int): Boolean {
+        if (listState.isScrollInProgress) return false
+        onItemSelected(items[(initialIndex + items.size + delta) % items.size])
+        return true
     }
 
     LazyColumn(
@@ -208,12 +223,20 @@ private fun <T> WheelColumn(
         contentPadding = PaddingValues(vertical = itemHeight),
         modifier = Modifier
             .width(64.dp)
-            .height(itemHeight * 3),
+            .height(itemHeight * 3)
+            .clearAndSetSemantics {
+                contentDescription = label
+                stateDescription = formatItem(initialItem)
+                customActions = listOf(
+                    CustomAccessibilityAction(previous) { step(-1) },
+                    CustomAccessibilityAction(next) { step(1) }
+                )
+            },
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
-        items(items.size) { index ->
-            val item = items[index]
+        items(items.size * 10_001) { index ->
+            val item = items[index % items.size]
             val isSelected = index == selectedIndex
             Box(
                 modifier = Modifier
@@ -241,35 +264,35 @@ private fun AmPmSelector(
     isPm: Boolean,
     onAmPmChange: (Boolean) -> Unit
 ) {
-    Row(
+    Column(
         modifier = Modifier
             .clip(RoundedCornerShape(8.dp))
             .background(SurfaceCard)
             .padding(4.dp),
-        horizontalArrangement = Arrangement.spacedBy(4.dp)
+        verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         TextButton(
             onClick = { onAmPmChange(false) },
-            modifier = Modifier
-                .height(36.dp)
+            modifier = Modifier.semantics { selected = !isPm }
+                .height(48.dp)
                 .clip(RoundedCornerShape(6.dp))
                 .background(if (!isPm) MaterialTheme.colorScheme.primary else SurfaceCard)
         ) {
             Text(
-                "AM",
+                stringResource(R.string.alarm_edit_am),
                 color = if (!isPm) MaterialTheme.colorScheme.onPrimary else TextSecondary,
                 style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold)
             )
         }
         TextButton(
             onClick = { onAmPmChange(true) },
-            modifier = Modifier
-                .height(36.dp)
+            modifier = Modifier.semantics { selected = isPm }
+                .height(48.dp)
                 .clip(RoundedCornerShape(6.dp))
                 .background(if (isPm) MaterialTheme.colorScheme.primary else SurfaceCard)
         ) {
             Text(
-                "PM",
+                stringResource(R.string.alarm_edit_pm),
                 color = if (isPm) MaterialTheme.colorScheme.onPrimary else TextSecondary,
                 style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold)
             )

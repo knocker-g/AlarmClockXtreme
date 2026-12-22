@@ -374,7 +374,11 @@
     <string name="alarm_edit_save_changes">Save changes</string>
     <string name="alarm_edit_create">Create alarm</string>
     <string name="alarm_edit_preview_title">Alarm preview</string>
-    <string name="alarm_edit_preview_description">Tap the time or days below to shape when this alarm should ring.</string>
+    <string name="alarm_edit_preview_description">Scroll to choose the time and tap to select days.</string>
+    <string name="alarm_wheel_hour">Hour</string>
+    <string name="alarm_wheel_minute">Minute</string>
+    <string name="alarm_wheel_previous">Previous value</string>
+    <string name="alarm_wheel_next">Next value</string>
     <string name="alarm_edit_existing_status">Editing existing alarm</string>
     <string name="alarm_edit_new_status">New alarm</string>
     <string name="alarm_edit_adjust_time_hint">Tap the time to adjust it precisely.</string>
