@@ -57,7 +57,11 @@ import io.mockk.verify
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -835,6 +839,37 @@ class Kno44CanonicalNotificationTest {
     }
 
     @Test
+    fun countdownElectionYieldsToCallerBeforeProjectionCompletes() = runBlocking {
+        val bridge = mockk<AlarmSessionRuntimeBridge>(relaxed = true)
+        coEvery { bridge.isBridgeActive() } returns true
+        SnoozeCountdownReceiver.testCanonicalBridgeProvider = { bridge }
+        for (cancel in listOf(true, false)) {
+            val entered = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            coEvery { bridge.projectForegroundOwnerReadOnly(any(), any(), any(), any()) } coAnswers {
+                entered.complete(Unit)
+                withTimeout(3_000L) { release.await() }
+                LifoForegroundElectionResult.BlockedByUnknownOrQuarantine("UNKNOWN")
+            }
+            // A nested runBlocking cannot return control to release the projection.
+            val operation = launch(start = CoroutineStart.UNDISPATCHED) {
+                if (cancel) SnoozeCountdownReceiver.cancelAwait(context, "session_A", 1L)
+                else SnoozeCountdownReceiver.scheduleAwait(
+                    context, baseWallMs, baseWallMs + 600_000L, "session_A", 1L, true
+                )
+            }
+            try {
+                assertTrue(entered.isCompleted)
+                assertTrue(operation.isActive)
+            } finally {
+                release.complete(Unit)
+            }
+            operation.join()
+            assertFalse(operation.isCancelled)
+        }
+    }
+
+    @Test
     fun testSnoozeCountdownCancelPreservesOtherSessionB() = runBlocking {
         val alarmB = insertTestAlarm()
         val refireTime = baseWallMs + 600_000L
@@ -890,7 +925,7 @@ class Kno44CanonicalNotificationTest {
         assertNotNull(shadowNm.getNotification(SnoozeCountdownReceiver.NOTIFICATION_ID))
 
         // Session A calls cancel with targetSessionId = "session_snoozed_A"
-        SnoozeCountdownReceiver.cancel(
+        SnoozeCountdownReceiver.cancelAwait(
             context = context,
             targetSessionId = "session_snoozed_A",
             targetSessionVersion = 1L
