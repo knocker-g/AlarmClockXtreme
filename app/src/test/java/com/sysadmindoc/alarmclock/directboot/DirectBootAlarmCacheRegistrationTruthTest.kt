@@ -753,10 +753,10 @@ class DirectBootAlarmCacheRegistrationTruthTest {
         val snapA = requireNotNull(DirectBootAlarmCache.read(appContext))
         val snapB = snapA.copy(triggerTime = triggerB, updatedAt = now + 1L)
 
-        // Prove A and B share the exact same OS PendingIntent identity (data=null, requestCode=alarmId.toInt())
+        // The request code is shared but occurrence URIs must be distinct.
         val piA = requireNotNull(DirectBootAlarmReceiver.pendingIntent(deContext, snapA))
         val piB = requireNotNull(DirectBootAlarmReceiver.pendingIntent(deContext, snapB))
-        assertEquals("Same-alarmId Legacy PendingIntents share OS token", piA, piB)
+        assertFalse("Same-alarmId occurrences must not share an OS token", piA == piB)
 
         val result = DirectBootAlarmCache.scheduleCachedAlarmWithResultInternal(
             context = ctx,
@@ -775,7 +775,7 @@ class DirectBootAlarmCacheRegistrationTruthTest {
         assertTrue(result is DirectBootFallbackScheduleResult.RegistrationOutcomeUnknown)
         assertFalse((result as DirectBootFallbackScheduleResult.RegistrationOutcomeUnknown).compensationAttempted)
         assertNotNull(
-            "Shared PendingIntent must remain active for B",
+            "B must retain its own PendingIntent",
             DirectBootAlarmReceiver.pendingIntent(
                 deContext,
                 snapB,

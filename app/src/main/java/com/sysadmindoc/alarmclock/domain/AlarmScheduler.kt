@@ -345,6 +345,39 @@ class AlarmScheduler @Inject constructor(
         private const val REQUEST_CODE_ISSUED_OCCURRENCE = 80001
         const val LEGACY_V1_CANCEL_TOKEN_PREFIX = "legacy-v1-cancel:"
 
+        internal data class OwnerSetIdentity(
+            val instanceToken: String?,
+            val scheduleRevision: Long,
+            val restoreEpoch: Long
+        )
+
+        private val pendingOwnerSetIdentity = ThreadLocal<OwnerSetIdentity?>()
+
+        internal fun <T> withOwnerSetIdentity(
+            instanceToken: String?,
+            scheduleRevision: Long,
+            restoreEpoch: Long,
+            block: () -> T
+        ): T {
+            val previous = pendingOwnerSetIdentity.get()
+            pendingOwnerSetIdentity.set(
+                OwnerSetIdentity(
+                    instanceToken = instanceToken,
+                    scheduleRevision = scheduleRevision,
+                    restoreEpoch = restoreEpoch
+                )
+            )
+            return try {
+                block()
+            } finally {
+                if (previous != null) {
+                    pendingOwnerSetIdentity.set(previous)
+                } else {
+                    pendingOwnerSetIdentity.remove()
+                }
+            }
+        }
+
         private val SNOW_ICE_CODES = setOf(56, 57, 66, 67, 71, 73, 75, 77, 85, 86)
         fun isSnowOrIceCode(code: Int): Boolean = code in SNOW_ICE_CODES
 
@@ -1044,12 +1077,46 @@ class AlarmScheduler @Inject constructor(
         }
     }
 
+    /**
+     * KNO-245: Bootstraps any enabled normal alarm that currently lacks a [ScheduleAuthority] row
+     * under the active Owner route, reusing [resolveOriginAuthorityForScheduling] and
+     * [ScheduleAuthorityBootstrapAdapter]. Missing or mismatched local incarnation evidence
+     * fails closed and is returned as [ScheduleOutcome.RegistrationFailed] so boot/health
+     * reconciliation never reports false success.
+     */
+    internal suspend fun bootstrapMissingOwnerAuthorities(): Map<Long, ScheduleOutcome> {
+        if (!routeAuthority.isOwnerRouteActive()) return emptyMap()
+        val failures = linkedMapOf<Long, ScheduleOutcome>()
+        val enabledAlarms = repository.getEnabledNormalAlarms()
+        for (alarm in enabledAlarms) {
+            if (alarm.id <= 0L || alarm.isQuickAlarm) continue
+            if (repository.getAuthorityByAlarmId(alarm.id) != null) continue
+            val bootstrapped = try {
+                resolveOriginAuthorityForScheduling(alarm.sanitized())
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("AlarmScheduler", "Bootstrap failed for alarm ${alarm.id}", e)
+                failures[alarm.id] = ScheduleOutcome.RegistrationFailed(alarm.id, e)
+                continue
+            }
+            if (bootstrapped == null) {
+                failures[alarm.id] = ScheduleOutcome.RegistrationFailed(
+                    alarm.id,
+                    IllegalStateException("Owner authority bootstrap quarantined or token unavailable")
+                )
+            }
+        }
+        return failures
+    }
+
     private suspend fun scheduleAssumingRecoveryLock(
         alarm: Alarm,
         requestWidgetUpdate: Boolean = true,
         notBeforeMillis: Long = 0L,
         preFetchedWeather: com.sysadmindoc.alarmclock.data.remote.WeatherResponse? = null,
-        projectToDirectBoot: Boolean = true
+        projectToDirectBoot: Boolean = true,
+        reassertSettled: Boolean = false
     ): ScheduleOutcome {
         val sanitizedAlarm = alarm.sanitized()
         val expectedGen = sanitizedAlarm.generation.takeIf { !sanitizedAlarm.isQuickAlarm && it > 0 }
@@ -1302,7 +1369,8 @@ class AlarmScheduler @Inject constructor(
             expectedRestoreEpoch = originRestoreEpoch,
             expectedDefinitionRevision = originDefinitionRevision,
             expectedMetaRestoreEpoch = originEpochFence,
-            projectToDirectBoot = projectToDirectBoot
+            projectToDirectBoot = projectToDirectBoot,
+            reassertSettled = reassertSettled
         )
     }
 
@@ -1526,7 +1594,8 @@ class AlarmScheduler @Inject constructor(
         expectedDefinitionRevision: Long? = null,
         expectedMetaRestoreEpoch: Long? = null,
         requireDbPresence: Boolean = false,
-        projectToDirectBoot: Boolean = true
+        projectToDirectBoot: Boolean = true,
+        reassertSettled: Boolean = false
     ): ScheduleOutcome {
         val sanitizedAlarm = alarm.sanitized()
         if (!canScheduleExactAlarms()) {
@@ -1679,6 +1748,7 @@ class AlarmScheduler @Inject constructor(
                 return@withMainSlotLock rejection
             }
 
+            var acceptedRevision: Long? = null
             var registrationCause: Throwable? = null
             val success = try {
                 scheduleAlarmClock(
@@ -1687,7 +1757,9 @@ class AlarmScheduler @Inject constructor(
                     expectedRevision = expectedRevision,
                     expectedGeneration = sanitizedAlarm.generation,
                     expectedAlarmRevision = sanitizedAlarm.revision,
-                    expectedRestoreEpoch = effectiveMetaRestoreEpoch
+                    expectedRestoreEpoch = effectiveMetaRestoreEpoch,
+                    reassertSettled = reassertSettled,
+                    onAccepted = { acceptedRevision = it }
                 )
             } catch (e: Exception) {
                 Log.e("AlarmScheduler", "OS AlarmManager registration threw exception for alarm ${sanitizedAlarm.id}", e)
@@ -1746,12 +1818,22 @@ class AlarmScheduler @Inject constructor(
             if (stillValidForSupportingEffects) {
                 DirectBootAlarmCache.saveIfEarlier(context, sanitizedAlarm, triggerTime)
                 try {
+                    val watchdog = if (routeAuthority.isOwnerRouteActive()) {
+                        val current = repository.getAuthorityByAlarmId(sanitizedAlarm.id)
+                        OwnerWorkIdentity.settledWatchdog(current, sanitizedAlarm.id, triggerTime, resolvedEpoch)
+                            ?.takeIf { it.scheduleRevision == acceptedRevision &&
+                                it.instanceToken == expectedInstanceToken &&
+                                current?.definitionRevision == expectedDefinitionRevision }
+                    } else null
                     scheduleSupportingWork(
+                        watchdog = watchdog,
                         alarm = sanitizedAlarm,
                         triggerTime = triggerTime,
                         restoreEpoch = resolvedEpoch,
                         expectedRevision = expectedRevision
                     )
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     Log.w("AlarmScheduler", "Failed scheduleSupportingWork for alarm ${sanitizedAlarm.id}", e)
                 }
@@ -1763,6 +1845,7 @@ class AlarmScheduler @Inject constructor(
             ScheduleOutcome.Armed(sanitizedAlarm.id, triggerTime)
         }
         if (projectToDirectBoot && slotOutcome is ScheduleOutcome.Armed) {
+            replenishDirectBootV1Snapshot(replaceLater = true)
             runDirectBootProjectionHook("SCHEDULE_AT")
         }
         return slotOutcome
@@ -1815,7 +1898,8 @@ class AlarmScheduler @Inject constructor(
 
     suspend fun rescheduleAllInBatches(
         forceRecalculate: Boolean = false,
-        batchSize: Int = 25
+        batchSize: Int = 25,
+        onlyAlarmId: Long? = null
     ): ScheduleOutcome.BatchResult {
         val preFetchedWeather = if (coroutineContext[PreparedRestoreRecoveryContext] == null &&
             canScheduleExactAlarms()
@@ -1848,7 +1932,8 @@ class AlarmScheduler @Inject constructor(
             rescheduleAllInBatchesAssumingRecoveryLock(
                 forceRecalculate = forceRecalculate,
                 batchSize = batchSize,
-                preFetchedWeather = preFetchedWeather
+                preFetchedWeather = preFetchedWeather,
+                onlyAlarmId = onlyAlarmId
             )
         }
     }
@@ -1908,7 +1993,8 @@ class AlarmScheduler @Inject constructor(
     private suspend fun rescheduleAllInBatchesAssumingRecoveryLock(
         forceRecalculate: Boolean = false,
         batchSize: Int = 25,
-        preFetchedWeather: com.sysadmindoc.alarmclock.data.remote.WeatherResponse? = null
+        preFetchedWeather: com.sysadmindoc.alarmclock.data.remote.WeatherResponse? = null,
+        onlyAlarmId: Long? = null
     ): ScheduleOutcome.BatchResult {
         val now = System.currentTimeMillis()
         val enabledAlarms = repository.getEnabledNormalAlarms()
@@ -1922,9 +2008,15 @@ class AlarmScheduler @Inject constructor(
         val preBatchSnapshot = DirectBootAlarmCache.read(context)
         val enabledIds = enabledAlarms.map { it.id }.toSet()
         if (enabledAlarms.isEmpty() || (preBatchSnapshot != null && preBatchSnapshot.alarmId !in enabledIds)) {
-            DirectBootAlarmCache.clear(context)
+            if (preBatchSnapshot != null) {
+                DirectBootAlarmCache.removeIfMatchesWithOutcome(context, preBatchSnapshot.alarmId, preBatchSnapshot)
+            } else {
+                DirectBootAlarmCache.clear(context)
+            }
         }
-        enabledAlarms.chunked(safeBatchSize).forEach { batch ->
+        DirectBootAlarmCache.readArmedFallback(context)?.takeIf { it.alarmId !in enabledIds }
+            ?.let { DirectBootAlarmCache.cancelSnapshot(context, it) }
+        enabledAlarms.filter { onlyAlarmId == null || it.id == onlyAlarmId }.chunked(safeBatchSize).forEach { batch ->
             batch.forEach { alarm ->
                 val settlementOutcome: ScheduleOutcome? = withMainSlotLock(alarm.id) {
                     val freshAlarm = repository.getById(alarm.id)
@@ -2071,7 +2163,8 @@ class AlarmScheduler @Inject constructor(
                         alarm = alarm,
                         triggerTime = alarm.nextTriggerTime,
                         requestWidgetUpdate = false,
-                        projectToDirectBoot = false
+                        projectToDirectBoot = false,
+                        reassertSettled = true
                     )
                 } else if (forceRecalculate && alarm.nextTriggerTime > now &&
                     alarm.nextTriggerTime < calculator.calculate(alarm.sanitized())
@@ -2080,14 +2173,16 @@ class AlarmScheduler @Inject constructor(
                         alarm = alarm,
                         triggerTime = alarm.nextTriggerTime,
                         requestWidgetUpdate = false,
-                        projectToDirectBoot = false
+                        projectToDirectBoot = false,
+                        reassertSettled = true
                     )
                 } else {
                     scheduleAssumingRecoveryLock(
                         alarm,
                         requestWidgetUpdate = false,
                         preFetchedWeather = preFetchedWeather,
-                        projectToDirectBoot = false
+                        projectToDirectBoot = false,
+                        reassertSettled = true
                     )
                 }
                 outcomesMap[alarm.id] = outcome
@@ -2428,6 +2523,7 @@ class AlarmScheduler @Inject constructor(
         }
 
         runCatching { reconcileOrphanPreparedOccurrences() }
+        replenishDirectBootV1Snapshot(replaceLater = true)
         runDirectBootProjectionHook("RESCHEDULE_BATCH")
 
         return ScheduleOutcome.BatchResult(
@@ -2527,7 +2623,8 @@ class AlarmScheduler @Inject constructor(
         alarm: Alarm,
         triggerTime: Long,
         requestWidgetUpdate: Boolean = true,
-        projectToDirectBoot: Boolean = true
+        projectToDirectBoot: Boolean = true,
+        reassertSettled: Boolean = false
     ): ScheduleOutcome {
         val sanitizedAlarm = alarm.sanitized()
         val originAuthority = resolveOriginAuthorityForScheduling(sanitizedAlarm)
@@ -2581,7 +2678,8 @@ class AlarmScheduler @Inject constructor(
             expectedDefinitionRevision = originDefinitionRevision,
             expectedMetaRestoreEpoch = originEpochFence,
             requireDbPresence = true,
-            projectToDirectBoot = projectToDirectBoot
+            projectToDirectBoot = projectToDirectBoot,
+            reassertSettled = reassertSettled
         )
     }
 
@@ -2624,6 +2722,7 @@ class AlarmScheduler @Inject constructor(
                 repository.setEnabled(alarmId, enabled = false, nextTrigger = 0)
                 cancelMainScheduledAlarmAssumingRecoveryLock(alarmId)
                 syncBedtimeDndRule()
+                replenishDirectBootV1Snapshot(replaceLater = true)
                 runDirectBootProjectionHook("HANDLE_FIRED_ONE_SHOT")
                 ScheduleOutcome.NoArm(alarmId, "ONE_SHOT_DISABLED")
             } else {
@@ -2807,8 +2906,17 @@ class AlarmScheduler @Inject constructor(
     }
 
     internal fun applyRawOsSet(alarmId: Long, triggerTime: Long): Boolean {
-        val restoreEpoch = runBlocking { currentRestoreEpochOrNull() ?: 0L }
-        return applyRawOsSetWithEpoch(alarmId, triggerTime, restoreEpoch)
+        val ownerCtx = pendingOwnerSetIdentity.get()
+        val restoreEpoch = ownerCtx?.restoreEpoch?.takeIf { it > 0L }
+            ?: runBlocking { currentRestoreEpochOrNull() ?: 0L }
+        return applyRawOsSetWithEpoch(
+            alarmId = alarmId,
+            triggerTime = triggerTime,
+            restoreEpoch = restoreEpoch,
+            expectedGeneration = 0,
+            ownerInstanceToken = ownerCtx?.instanceToken,
+            ownerScheduleRevision = ownerCtx?.scheduleRevision ?: 0L
+        )
     }
 
     private fun applyRawOsSetWithEpoch(
@@ -2826,7 +2934,9 @@ class AlarmScheduler @Inject constructor(
         alarmId: Long,
         triggerTime: Long,
         restoreEpoch: Long,
-        expectedGeneration: Int
+        expectedGeneration: Int,
+        ownerInstanceToken: String? = null,
+        ownerScheduleRevision: Long = 0L
     ): Boolean {
         if (!canScheduleExactAlarms()) return false
         val fireId = AlarmIncidentEvent.fireIdFor(alarmId, triggerTime)
@@ -2836,7 +2946,9 @@ class AlarmScheduler @Inject constructor(
             triggerTime = triggerTime,
             fireId = fireId,
             restoreEpoch = restoreEpoch,
-            expectedGeneration = expectedGeneration
+            expectedGeneration = expectedGeneration,
+            ownerInstanceToken = ownerInstanceToken,
+            ownerScheduleRevision = ownerScheduleRevision
         )
         return try {
             if (showAlarmClockIcon) {
@@ -3324,8 +3436,11 @@ class AlarmScheduler @Inject constructor(
         expectedRevision: Long? = null,
         expectedGeneration: Int? = null,
         expectedAlarmRevision: Int? = null,
-        expectedRestoreEpoch: Long? = null
+        expectedRestoreEpoch: Long? = null,
+        reassertSettled: Boolean = false,
+        onAccepted: (Long) -> Unit = {}
     ): Boolean {
+        val fallbackBeforeSet = DirectBootAlarmCache.read(context)?.takeIf { it.alarmId == alarmId }
         testOnImmediatePreOsBarrier?.invoke(alarmId, triggerTime)
 
         val currentAlarm = repository.getById(alarmId)
@@ -3363,21 +3478,28 @@ class AlarmScheduler @Inject constructor(
             reasonCode = if (showAlarmClockIcon) "SET_ALARM_CLOCK" else "SET_EXACT_ALLOW_WHILE_IDLE"
         )
         val owner = if (routeAuthority.isOwnerRouteActive()) scheduleAuthorityOwnerProvider?.get() else null
+        if (routeAuthority.isOwnerRouteActive() && owner == null) return false
         var freshOsRegistration = false
         val success = if (owner != null) {
             val actionKey = "act-sched-$alarmId-$triggerTime"
-            val ownerRes = owner.executeOperation(
+            var ownerRes = owner.executeOperation(
                 alarmId = alarmId,
                 desiredOperation = "SET",
                 desiredTriggerMillis = triggerTime,
                 actionKey = actionKey,
                 expectedRevision = expectedRevision
             )
-            if (ownerRes is OwnerResult.OsAccepted) {
+            val reasserting = reassertSettled && ownerRes is OwnerResult.DuplicateIgnored
+            if (reasserting) {
+                // The ledger settled this SET earlier; recovery must not assume the OS still holds it.
+                ownerRes = owner.replayBootOsOperation(alarmId)
+            }
+            if (ownerRes is OwnerResult.OsAccepted && (!reasserting || ownerRes.actionKey == actionKey)) {
+                onAccepted(ownerRes.revision)
                 freshOsRegistration = true
                 true
             } else {
-                ownerRes is OwnerResult.DuplicateIgnored
+                !reasserting && ownerRes is OwnerResult.DuplicateIgnored
             }
         } else {
             val restoreEpoch = expectedRestoreEpoch ?: (currentRestoreEpochOrNull() ?: 0L)
@@ -3394,7 +3516,13 @@ class AlarmScheduler @Inject constructor(
 
         if (success) {
             if (freshOsRegistration) {
-                DirectBootAlarmCache.cancelScheduledFallback(context, alarmId)
+                DirectBootAlarmCache.cancelSupersededFallbacks(
+                    context = context,
+                    captured = fallbackBeforeSet,
+                    alarmId = alarmId,
+                    triggerTime = triggerTime,
+                    generation = expectedGeneration ?: 0
+                )
             }
             recordScheduleIncident(
                 alarmId = alarmId,
@@ -3426,6 +3554,7 @@ class AlarmScheduler @Inject constructor(
     }
 
     private fun scheduleSupportingWork(
+        watchdog: OwnerWorkIdentity?,
         alarm: Alarm,
         triggerTime: Long,
         restoreEpoch: Long = 0L,
@@ -3433,7 +3562,9 @@ class AlarmScheduler @Inject constructor(
     ) {
         scheduleSmartAlarmStart(alarm, triggerTime, restoreEpoch = restoreEpoch, expectedRevision = expectedRevision)
         scheduleHueSunrise(alarm, triggerTime, restoreEpoch = restoreEpoch)
-        scheduleFireWatchdog(alarm, triggerTime, restoreEpoch = restoreEpoch)
+        if (!routeAuthority.isOwnerRouteActive() || watchdog != null) {
+            scheduleFireWatchdog(alarm, triggerTime, restoreEpoch, watchdog)
+        }
     }
 
     /**
@@ -3442,7 +3573,13 @@ class AlarmScheduler @Inject constructor(
      * failed to deliver it. The "repeat missed alarms" opt-in is checked at run
      * time by the worker, so toggling the setting needs no rescheduling.
      */
-    private fun scheduleFireWatchdog(alarm: Alarm, triggerTime: Long, restoreEpoch: Long = 0L) {
+    private fun scheduleFireWatchdog(
+        alarm: Alarm,
+        triggerTime: Long,
+        restoreEpoch: Long,
+        watchdog: OwnerWorkIdentity?,
+        policy: ExistingWorkPolicy = ExistingWorkPolicy.REPLACE
+    ) {
         val workManager = WorkManager.getInstance(context)
         val checkAtMs = triggerTime + FireWatchdogPolicy.WATCHDOG_DELAY_MS
         val delayMs = (checkAtMs - System.currentTimeMillis()).coerceAtLeast(0)
@@ -3455,15 +3592,84 @@ class AlarmScheduler @Inject constructor(
         if (restoreEpoch > 0L) {
             dataBuilder.putLong(FireWatchdogWorker.KEY_EXPECTED_RESTORE_EPOCH, restoreEpoch)
         }
-        val workRequest = OneTimeWorkRequestBuilder<FireWatchdogWorker>()
+        val requestBuilder = OneTimeWorkRequestBuilder<FireWatchdogWorker>()
             .setInitialDelay(delayMs, TimeUnit.MILLISECONDS)
+        if (watchdog != null) {
+            dataBuilder.putString(OwnerWorkIdentity.KEY_OWNER_WORK, watchdog.ownerUniqueName())
+            dataBuilder.putString(OwnerWorkIdentity.KEY_OWNER_INSTANCE_TOKEN, watchdog.instanceToken)
+            dataBuilder.putLong(OwnerWorkIdentity.KEY_OWNER_SCHEDULE_REVISION, watchdog.scheduleRevision)
+            dataBuilder.putLong(OwnerWorkIdentity.KEY_OWNER_RESTORE_EPOCH, watchdog.restoreEpoch)
+            requestBuilder.addTag(OwnerWorkIdentity.ownerWorkTag(watchdog.ownerUniqueName()))
+        }
+        val workRequest = requestBuilder
             .setInputData(dataBuilder.build())
             .build()
         workManager.enqueueUniqueWork(
-            FireWatchdogWorker.uniqueName(alarm.id),
-            ExistingWorkPolicy.REPLACE,
+            watchdog?.ownerUniqueName() ?: FireWatchdogWorker.uniqueName(alarm.id),
+            policy,
             workRequest
         )
+    }
+
+    internal suspend fun reconstructOwnerFireWatchdogs(batchResult: ScheduleOutcome.BatchResult) {
+        if (!routeAuthority.isOwnerRouteActive()) return
+        val epoch = currentRestoreEpochOrNull() ?: return
+        for (outcome in batchResult.outcomes.values) {
+            val armed = outcome as? ScheduleOutcome.Armed ?: continue
+            // The replay result carries no generation, so a successor could be registered after it.
+            // Under the slot lock no other SET or CANCEL of this alarm can run between these reads and effects.
+            withMainSlotLock(armed.alarmId) {
+                reconstructOwnerFireWatchdogLocked(armed, epoch)
+            }
+        }
+        // The replay re-arms main reservations only; a fire before the first unlock consumed the DE slot.
+        withSchedulerRecoveryGate(onBlocked = {}) { replenishDirectBootV1Snapshot(replaceLater = true) }
+    }
+
+    private suspend fun reconstructOwnerFireWatchdogLocked(armed: ScheduleOutcome.Armed, epoch: Long) {
+        val alarm = try {
+            repository.getById(armed.alarmId)?.sanitized()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        } ?: return
+        if (!alarm.isEnabled || alarm.isQuickAlarm || alarm.generation <= 0) return
+        val authority = try {
+            repository.getAuthorityByAlarmId(armed.alarmId)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+        val watchdog = OwnerWorkIdentity.settledWatchdog(
+            authority = authority,
+            id = armed.alarmId,
+            trigger = armed.triggerTime,
+            epoch = epoch
+        ) ?: return
+        // Replay re-arms the main slot without scheduleAlarmClock, so the fallback armed at
+        // LOCKED_BOOT for this same occurrence would otherwise ring a second time.
+        DirectBootAlarmCache.cancelSupersededFallbacks(
+            context = context,
+            captured = null,
+            alarmId = armed.alarmId,
+            triggerTime = armed.triggerTime,
+            generation = alarm.generation
+        )
+        try {
+            scheduleFireWatchdog(
+                alarm = alarm,
+                triggerTime = armed.triggerTime,
+                restoreEpoch = epoch,
+                watchdog = watchdog,
+                policy = ExistingWorkPolicy.KEEP
+            )
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w("AlarmScheduler", "Failed reconstructing Owner FireWatchdog for alarm ${armed.alarmId}", e)
+        }
     }
 
     private fun scheduleSmartAlarmStart(
@@ -3593,8 +3799,19 @@ class AlarmScheduler @Inject constructor(
     ): Boolean {
         var shouldReplenishDirectBootV1 = false
         val cancelCompleted = withMainSlotLock(alarmId) {
+            val fallbackBeforeCancel = DirectBootAlarmCache.read(context)?.takeIf { it.alarmId == alarmId }
             var isCancelAccepted = false
-            var isStaleRejected = false
+            val ownerBeforeCancel = if (routeAuthority.isOwnerRouteActive() && expectedRevision != null) {
+                repository.getAuthorityByAlarmId(alarmId)?.takeIf {
+                    it.scheduleRevision == expectedRevision && it.instanceToken.isNotBlank() &&
+                        it.scheduleRevision > 0L && it.restoreEpoch > 0L && it.alarmId == alarmId
+                }
+            } else null
+            var isStaleRejected = fallbackBeforeCancel != null && (
+                (expectedGeneration != null && expectedGeneration > 0 && fallbackBeforeCancel.generation > expectedGeneration) ||
+                (targetGen != null && fallbackBeforeCancel.triggerTime != targetGen.scheduledAt) ||
+                (expectedMaxNextTrigger != null && fallbackBeforeCancel.triggerTime > expectedMaxNextTrigger)
+            )
             var osCancelFailed = false
             if (expectedRestoreEpoch != null) {
                 val currentMetaEpoch = currentRestoreEpochOrNull()
@@ -3687,35 +3904,65 @@ class AlarmScheduler @Inject constructor(
                 return@withMainSlotLock false
             }
 
-            val removeOutcome = DirectBootAlarmCache.removeIfMatchesWithOutcome(context, alarmId)
-            shouldReplenishDirectBootV1 = !routeAuthority.isOwnerRouteActive() &&
+            val removeOutcome = DirectBootAlarmCache.removeIfMatchesWithOutcome(
+                context, alarmId, fallbackBeforeCancel
+            )
+            DirectBootAlarmCache.cancelArmedFallback(context, alarmId, maxGeneration = expectedGeneration)
+            shouldReplenishDirectBootV1 =
                 removeOutcome.status == DirectBootAlarmCache.DirectBootV1RemoveStatus.CLEARED
 
             val smartCancelOk = cancelSmartAlarmStart(alarmId)
             val hueCancelStatus = cancelHueSunrise(alarmId)
 
             val workManager = WorkManager.getInstance(context)
-            workManager.cancelUniqueWork(FireWatchdogWorker.uniqueName(alarmId))
+            if (!routeAuthority.isOwnerRouteActive()) {
+                workManager.cancelUniqueWork(FireWatchdogWorker.uniqueName(alarmId))
+            } else if (ownerBeforeCancel != null) {
+                workManager.cancelUniqueWork(
+                    OwnerWorkIdentity.fromAuthority(ownerBeforeCancel, SupportingWorkType.FIRE_WATCHDOG).ownerUniqueName()
+                )
+            }
             if (includeFollowUpWorkers) {
-                if (alarmId > 0L) {
-                    workManager.cancelUniqueWork(
-                        OwnerWorkIdentity.legacyUniqueName(alarmId, SupportingWorkType.GUARDIAN)
+                if (!routeAuthority.isOwnerRouteActive()) {
+                    if (alarmId > 0L) {
+                        workManager.cancelUniqueWork(
+                            OwnerWorkIdentity.legacyUniqueName(alarmId, SupportingWorkType.GUARDIAN)
+                        )
+                        workManager.cancelAllWorkByTag(
+                            com.sysadmindoc.alarmclock.worker.GuardianWorker.alarmTag(alarmId)
+                        )
+                    }
+                    workManager.cancelUniqueWork("wake_confirm_$alarmId")
+                    workManager.cancelAllWorkByTag("wake_confirm_$alarmId")
+                    cancelLegacyWakeCheckRefireExactAlarmsForAlarm(context, alarmId)
+                    com.sysadmindoc.alarmclock.worker.WakeConfirmOccurrenceStore.cancelAllForAlarm(context, alarmId)
+                } else if (ownerBeforeCancel != null &&
+                    ownerBeforeCancel.instanceToken.isNotBlank() &&
+                    ownerBeforeCancel.scheduleRevision > 0L
+                ) {
+                    val guardianOwner = OwnerWorkIdentity.fromAuthority(ownerBeforeCancel, SupportingWorkType.GUARDIAN)
+                    val wakeConfirmOwner = OwnerWorkIdentity.fromAuthority(ownerBeforeCancel, SupportingWorkType.WAKE_CONFIRM)
+                    workManager.cancelUniqueWork(guardianOwner.ownerUniqueName())
+                    workManager.cancelUniqueWork(wakeConfirmOwner.ownerUniqueName())
+                    val cancelledRecords = com.sysadmindoc.alarmclock.worker.WakeConfirmOccurrenceStore.cancelForOwnerIdentity(
+                        context = context,
+                        alarmId = alarmId,
+                        ownerWorkName = wakeConfirmOwner.ownerUniqueName()
                     )
-                    workManager.cancelAllWorkByTag(
-                        com.sysadmindoc.alarmclock.worker.GuardianWorker.alarmTag(alarmId)
-                    )
+                    for (rec in cancelledRecords) {
+                        cancelLegacyWakeCheckRefireExactAlarmsForOccurrence(
+                            context = context,
+                            alarmId = alarmId,
+                            scheduledAt = rec.scheduledAt,
+                            fireId = rec.fireId
+                        )
+                    }
                 }
-                workManager.cancelUniqueWork("wake_confirm_$alarmId")
-                workManager.cancelAllWorkByTag("wake_confirm_$alarmId")
-                cancelLegacyWakeCheckRefireExactAlarmsForAlarm(context, alarmId)
-                com.sysadmindoc.alarmclock.worker.WakeConfirmOccurrenceStore.cancelAllForAlarm(context, alarmId)
             }
             smartCancelOk && hueCancelStatus == HueCancelRequestStatus.REQUESTED_ASYNC_OPERATION_OBTAINED
         }
-        if (shouldReplenishDirectBootV1 &&
-            coroutineContext[ScheduleAuthorityOwner.ActiveMainSlotLockContext] == null
-        ) {
-            replenishDirectBootV1SnapshotAfterLegacyCancel(cancelledAlarmId = alarmId)
+        if (shouldReplenishDirectBootV1) {
+            replenishDirectBootV1Snapshot(excludedAlarmId = alarmId)
         }
         return cancelCompleted
     }
@@ -3736,19 +3983,26 @@ class AlarmScheduler @Inject constructor(
             AuthorityReadResult.ReadFailed(t)
         }
 
-    private suspend fun replenishDirectBootV1SnapshotAfterLegacyCancel(cancelledAlarmId: Long) {
-        if (routeAuthority.isOwnerRouteActive()) return
+    /**
+     * The DE slot holds one alarm and a save only compares its own alarm with the slot. When the slot
+     * owner fires, moves to a later time or goes away, the earliest remaining alarm must take the slot,
+     * or it could not ring before the first unlock. Runs under the recovery gate, outside slot locks.
+     *
+     * @param replaceLater also takes the slot from an expired or later alarm. A cancellation fills an empty slot only.
+     */
+    private suspend fun replenishDirectBootV1Snapshot(excludedAlarmId: Long = 0L, replaceLater: Boolean = false) {
+        if (coroutineContext[ScheduleAuthorityOwner.ActiveMainSlotLockContext] != null) return
         if (!canScheduleExactAlarms()) return
+        fun slotCovers(triggerTime: Long): Boolean = DirectBootAlarmCache.read(context)
+            ?.let { !replaceLater || (it.isSchedulable(System.currentTimeMillis()) && it.triggerTime <= triggerTime) } == true
 
         try {
             val now = System.currentTimeMillis()
-            if (DirectBootAlarmCache.read(context) != null) return
-
             val preliminaryCandidates = repository.getEnabledNormalAlarms()
                 .asSequence()
                 .filter { candidate ->
                     candidate.id > 0L &&
-                        candidate.id != cancelledAlarmId &&
+                        candidate.id != excludedAlarmId &&
                         candidate.isEnabled &&
                         candidate.isNormalAlarm &&
                         !candidate.isQuickAlarm &&
@@ -3762,17 +4016,16 @@ class AlarmScheduler @Inject constructor(
             if (preliminaryCandidates.isEmpty()) return
 
             for (candidate in preliminaryCandidates) {
-                if (DirectBootAlarmCache.read(context) != null) return
+                if (slotCovers(candidate.nextTriggerTime)) return
 
                 val stopSearch = withMainSlotLock(candidate.id) {
                     val freshNow = System.currentTimeMillis()
                     if (!canScheduleExactAlarms()) return@withMainSlotLock true
-                    if (DirectBootAlarmCache.read(context) != null) return@withMainSlotLock true
 
                     val freshCandidate = repository.getById(candidate.id)?.sanitized()
                         ?: return@withMainSlotLock false
                     if (freshCandidate.id <= 0L ||
-                        freshCandidate.id == cancelledAlarmId ||
+                        freshCandidate.id == excludedAlarmId ||
                         !freshCandidate.isEnabled ||
                         !freshCandidate.isNormalAlarm ||
                         freshCandidate.isQuickAlarm ||
@@ -3782,6 +4035,7 @@ class AlarmScheduler @Inject constructor(
                     ) {
                         return@withMainSlotLock false
                     }
+                    if (slotCovers(freshCandidate.nextTriggerTime)) return@withMainSlotLock true
 
                     if (DirectBootAlarmCache.hasFiredWitness(
                             context,
@@ -3809,7 +4063,7 @@ class AlarmScheduler @Inject constructor(
                         is AuthorityReadResult.ReadFailed -> {
                             Log.w(
                                 "AlarmScheduler",
-                                "Aborting DirectBoot V1 replenishment after cancelling alarm $cancelledAlarmId: failed reading ScheduleAuthorityMeta",
+                                "Aborting DirectBoot V1 replenishment: failed reading ScheduleAuthorityMeta",
                                 metaRead.cause
                             )
                             return@withMainSlotLock true
@@ -3842,6 +4096,13 @@ class AlarmScheduler @Inject constructor(
                         is AuthorityReadResult.Absent -> null
                         is AuthorityReadResult.Present -> authorityRead.value
                     }
+                    if (routeAuthority.isOwnerRouteActive() &&
+                        (authority?.reconcileState != "SETTLED" ||
+                            authority.desiredTriggerMillis != freshCandidate.nextTriggerTime)
+                    ) {
+                        // The owner route trusts only an occurrence whose SET it has settled.
+                        return@withMainSlotLock false
+                    }
                     if (authority != null) {
                         // LEGACY_ONLY route contract: ScheduleAuthority may legitimately carry
                         // desiredTriggerMillis=0/stale, pre-ID definitionRevision, or
@@ -3864,6 +4125,10 @@ class AlarmScheduler @Inject constructor(
                         }
                     }
 
+                    if (DirectBootAlarmCache.read(context) != null) {
+                        DirectBootAlarmCache.saveIfEarlier(context, freshCandidate, freshCandidate.nextTriggerTime, freshNow)
+                        return@withMainSlotLock true
+                    }
                     when (
                         DirectBootAlarmCache.saveIfSnapshotAbsentWithStatus(
                             context = context,
@@ -3890,7 +4155,7 @@ class AlarmScheduler @Inject constructor(
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Throwable) {
-            Log.w("AlarmScheduler", "Failed replenishing DirectBoot V1 snapshot after cancelling alarm $cancelledAlarmId", e)
+            Log.w("AlarmScheduler", "Failed replenishing DirectBoot V1 snapshot", e)
         }
     }
 
@@ -3933,7 +4198,9 @@ class AlarmScheduler @Inject constructor(
         triggerTime: Long = 0L,
         fireId: String = "",
         restoreEpoch: Long = 0L,
-        expectedGeneration: Int = 0
+        expectedGeneration: Int = 0,
+        ownerInstanceToken: String? = null,
+        ownerScheduleRevision: Long = 0L
     ): PendingIntent {
         val intent = Intent(context, AlarmReceiver::class.java).apply {
             action = "com.sysadmindoc.alarmclock.ALARM_FIRE"
@@ -3946,6 +4213,12 @@ class AlarmScheduler @Inject constructor(
             }
             if (expectedGeneration > 0) {
                 putExtra(EXTRA_EXPECTED_GENERATION, expectedGeneration)
+            }
+            if (!ownerInstanceToken.isNullOrBlank()) {
+                putExtra(OwnerWorkIdentity.EXTRA_OWNER_INSTANCE_TOKEN, ownerInstanceToken)
+            }
+            if (ownerScheduleRevision > 0L) {
+                putExtra(OwnerWorkIdentity.EXTRA_OWNER_SCHEDULE_REVISION, ownerScheduleRevision)
             }
         }
         return PendingIntent.getBroadcast(

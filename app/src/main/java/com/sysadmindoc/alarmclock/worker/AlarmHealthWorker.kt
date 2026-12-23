@@ -43,15 +43,37 @@ class AlarmHealthWorker @AssistedInject constructor(
 ) : CoroutineWorker(context, workerParams) {
 
     override suspend fun doWork(): Result {
-        try {
+        val ownerBatch = try {
             if (routeAuthority.isOwnerRouteActive()) {
-                scheduleAuthorityReconciler.reconcilePendingAuthorities()
-            }
+                val bootstrapFailures = alarmScheduler.bootstrapMissingOwnerAuthorities()
+                val replayed = scheduleAuthorityReconciler.reconcilePendingBatch(
+                    repairSettled = !inputData.getBoolean(KEY_SKIP_RESCHEDULE, false),
+                    alarmLookup = { id -> alarmRepository.getById(id) }
+                )
+                val merged = if (bootstrapFailures.isEmpty()) {
+                    replayed
+                } else {
+                    val mergedOutcomes = linkedMapOf<Long, com.sysadmindoc.alarmclock.domain.ScheduleOutcome>().apply {
+                        putAll(replayed.outcomes)
+                        for ((id, outcome) in bootstrapFailures) {
+                            putIfAbsent(id, outcome)
+                        }
+                    }
+                    com.sysadmindoc.alarmclock.domain.ScheduleOutcome.BatchResult(
+                        armedCount = mergedOutcomes.values.count { it is com.sysadmindoc.alarmclock.domain.ScheduleOutcome.Armed },
+                        blockedCount = mergedOutcomes.values.count { it is com.sysadmindoc.alarmclock.domain.ScheduleOutcome.PermissionBlocked },
+                        failedCount = mergedOutcomes.values.count { it is com.sysadmindoc.alarmclock.domain.ScheduleOutcome.RegistrationFailed },
+                        noArmCount = mergedOutcomes.values.count { it is com.sysadmindoc.alarmclock.domain.ScheduleOutcome.NoArm },
+                        outcomes = mergedOutcomes
+                    )
+                }
+                merged.also { alarmScheduler.reconstructOwnerFireWatchdogs(it) }
+            } else null
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             android.util.Log.e("AlarmHealthWorker", "ScheduleAuthority reconciliation failed", e)
-            return Result.retry()
+            return if (runAttemptCount < MAX_ATTEMPTS) Result.retry() else Result.failure()
         }
 
         val wakeConfirmRecoveryResult = try {
@@ -65,7 +87,8 @@ class AlarmHealthWorker @AssistedInject constructor(
                 context = applicationContext,
                 alarmRepository = alarmRepository,
                 trigger = WakeConfirmOccurrenceStore.RecoveryTrigger.HEALTH_CHECK,
-                alarmIncidentRepository = incidentRepo
+                alarmIncidentRepository = incidentRepo,
+                routeAuthority = routeAuthority
             )
         } catch (e: CancellationException) {
             throw e
@@ -128,10 +151,14 @@ class AlarmHealthWorker @AssistedInject constructor(
             }
         }
 
+        if (ownerBatch != null && ownerBatch.failedCount > 0) {
+            return if (runAttemptCount < MAX_ATTEMPTS) Result.retry() else Result.failure()
+        }
+        val completed = if (ownerBatch != null && ownerBatch.blockedCount > 0) Result.failure() else Result.success()
         val hasEnabledAlarms = alarmRepository.getEnabled().isNotEmpty()
         if (!hasEnabledAlarms) {
             cancelWarningNotification()
-            return Result.success()
+            return completed
         }
 
         val powerManager = applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
@@ -148,7 +175,7 @@ class AlarmHealthWorker @AssistedInject constructor(
         } else true
 
         val skipReschedule = inputData.getBoolean(KEY_SKIP_RESCHEDULE, false)
-        if (exactAlarmsAllowed && !skipReschedule) {
+        if (ownerBatch == null && exactAlarmsAllowed && !skipReschedule) {
             try {
                 alarmScheduler.rescheduleAllInBatches(forceRecalculate = false)
             } catch (e: Exception) {
@@ -171,11 +198,11 @@ class AlarmHealthWorker @AssistedInject constructor(
 
         if (issues.isEmpty()) {
             cancelWarningNotification()
-            return Result.success()
+            return completed
         }
 
         postWarningNotification(issues)
-        return Result.success()
+        return completed
     }
 
     private fun postWarningNotification(issues: List<AlarmHealthIssue>) {

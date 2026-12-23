@@ -12,6 +12,8 @@ import com.sysadmindoc.alarmclock.data.repository.AlarmIncidentRepository
 import com.sysadmindoc.alarmclock.data.repository.AlarmRepository
 import com.sysadmindoc.alarmclock.data.repository.HolidayRepository
 import com.sysadmindoc.alarmclock.directboot.DirectBootAlarmCache
+import com.sysadmindoc.alarmclock.directboot.DirectBootAlarmReceiver
+import com.sysadmindoc.alarmclock.directboot.DirectBootAlarmSnapshot
 import com.sysadmindoc.alarmclock.service.BedtimeZenRuleManager
 import com.sysadmindoc.alarmclock.widget.WidgetUpdater
 import io.mockk.Runs
@@ -189,13 +191,19 @@ class AlarmSchedulerTest {
             routeAuthority = ownerRouteAuthority
         )
 
-        mockkObject(DirectBootAlarmCache)
-        every { DirectBootAlarmCache.cancelScheduledFallback(any(), 200L) } just Runs
-        every { DirectBootAlarmCache.saveIfEarlier(any(), any(), any()) } just Runs
+        val fallbackA = armDirectBootFallback(200L, triggerTime)
+        // Same id and time but newer generation, and an unrelated alarm: neither belongs to A.
+        val fallbackB = fallbackA.copy(generation = fallbackA.generation + 1)
+        val fallbackOther = fallbackA.copy(alarmId = 299L)
+        listOf(fallbackB, fallbackOther).forEach {
+            assertNotNull(DirectBootAlarmReceiver.pendingIntent(context, it))
+        }
 
         schedulerWithOwner.schedule(alarm, requestWidgetUpdate = false)
 
-        verify(exactly = 1) { DirectBootAlarmCache.cancelScheduledFallback(any(), 200L) }
+        assertFalse("Accepted SET MUST cancel fallback A", isFallbackArmed(fallbackA))
+        assertTrue("Accepted SET for A MUST NOT cancel successor B", isFallbackArmed(fallbackB))
+        assertTrue("Accepted SET for A MUST NOT cancel another alarm", isFallbackArmed(fallbackOther))
     }
 
     @Test
@@ -210,6 +218,7 @@ class AlarmSchedulerTest {
         coEvery { repository.updateNextTrigger(201L, any()) } answers {
             currentAlarm201 = currentAlarm201.copy(nextTriggerTime = secondArg())
         }
+        coEvery { repository.casUpdateNextTriggerInitialWithAuthority(any(), any(), any(), any(), any(), any()) } returns 1
 
         val mockAuth = com.sysadmindoc.alarmclock.data.local.entity.ScheduleAuthority(
             alarmId = 201L, instanceToken = "inst-201", definitionRevision = 1L, scheduleRevision = 1L,
@@ -236,12 +245,13 @@ class AlarmSchedulerTest {
             routeAuthority = ownerRouteAuthority
         )
 
-        mockkObject(DirectBootAlarmCache)
-        every { DirectBootAlarmCache.cancelScheduledFallback(any(), 201L) } just Runs
+        val fallbackA = armDirectBootFallback(201L, triggerTime)
 
         schedulerWithOwner.schedule(alarm, requestWidgetUpdate = false)
 
-        verify(exactly = 0) { DirectBootAlarmCache.cancelScheduledFallback(any(), 201L) }
+        coVerify(exactly = 1) { mockOwner.executeOperation(eq(201L), eq("SET"), eq(triggerTime), any(), any()) }
+        assertTrue("Fallback A MUST survive when no fresh SET was accepted", isFallbackArmed(fallbackA))
+        assertEquals(fallbackA, DirectBootAlarmCache.read(context)?.copy(updatedAt = fallbackA.updatedAt))
     }
 
     @Test
@@ -256,6 +266,7 @@ class AlarmSchedulerTest {
         coEvery { repository.updateNextTrigger(202L, any()) } answers {
             currentAlarm202 = currentAlarm202.copy(nextTriggerTime = secondArg())
         }
+        coEvery { repository.casUpdateNextTriggerInitialWithAuthority(any(), any(), any(), any(), any(), any()) } returns 1
 
         val mockAuth = com.sysadmindoc.alarmclock.data.local.entity.ScheduleAuthority(
             alarmId = 202L, instanceToken = "inst-202", definitionRevision = 1L, scheduleRevision = 1L,
@@ -282,12 +293,13 @@ class AlarmSchedulerTest {
             routeAuthority = ownerRouteAuthority
         )
 
-        mockkObject(DirectBootAlarmCache)
-        every { DirectBootAlarmCache.cancelScheduledFallback(any(), 202L) } just Runs
+        val fallbackA = armDirectBootFallback(202L, triggerTime)
 
         schedulerWithOwner.schedule(alarm, requestWidgetUpdate = false)
 
-        verify(exactly = 0) { DirectBootAlarmCache.cancelScheduledFallback(any(), 202L) }
+        coVerify(exactly = 1) { mockOwner.executeOperation(eq(202L), eq("SET"), eq(triggerTime), any(), any()) }
+        assertTrue("Fallback A MUST survive when no fresh SET was accepted", isFallbackArmed(fallbackA))
+        assertEquals(fallbackA, DirectBootAlarmCache.read(context)?.copy(updatedAt = fallbackA.updatedAt))
     }
 
     @Test
@@ -3246,6 +3258,20 @@ class AlarmSchedulerTest {
             roomDb.close()
         }
     }
+
+    private fun armDirectBootFallback(id: Long, triggerTime: Long): DirectBootAlarmSnapshot {
+        DirectBootAlarmCache.clear(context)
+        DirectBootAlarmCache.saveIfEarlier(context, enabledAlarm(id), triggerTime)
+        assertTrue(DirectBootAlarmCache.scheduleCachedAlarm(context))
+        return requireNotNull(DirectBootAlarmCache.read(context)).also { assertTrue(isFallbackArmed(it)) }
+    }
+
+    private fun isFallbackArmed(snapshot: DirectBootAlarmSnapshot): Boolean =
+        DirectBootAlarmReceiver.pendingIntent(
+            context,
+            snapshot,
+            android.app.PendingIntent.FLAG_NO_CREATE or android.app.PendingIntent.FLAG_IMMUTABLE
+        ) != null
 
     private fun enabledAlarm(id: Long): Alarm = Alarm(
         id = id,

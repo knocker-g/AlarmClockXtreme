@@ -225,6 +225,8 @@ class Step8PhaseBOfflineDeltaTest {
             putExtra(DirectBootAlarmReceiver.EXTRA_LABEL, "Legacy 903")
             putExtra(DirectBootAlarmReceiver.EXTRA_TIME_LABEL, "09:03")
         }
+        com.sysadmindoc.alarmclock.directboot.DirectBootServiceTestFixture
+            .persistPreGenerationV1Snapshot(appContext, 903L, baseTime + 90_000L, baseTime)
         val recordingCtx = RecordingServiceContext(appContext)
         DirectBootAlarmReceiver().onReceive(recordingCtx, v1Intent)
 
@@ -405,6 +407,8 @@ class Step8PhaseBOfflineDeltaTest {
             putExtra(DirectBootAlarmReceiver.EXTRA_ALARM_ID, 930L)
             putExtra(DirectBootAlarmReceiver.EXTRA_TRIGGER_TIME, baseTime + 90_000L)
         }
+        com.sysadmindoc.alarmclock.directboot.DirectBootServiceTestFixture
+            .persistPreGenerationV1Snapshot(appContext, 930L, baseTime + 90_000L, baseTime)
         DirectBootAlarmReceiver().onReceive(throwingCtx, v1Intent)
 
         // Gate claim must be aborted cleanly (TERMINAL / ABORTED_PRE_IPC) with arbiter released

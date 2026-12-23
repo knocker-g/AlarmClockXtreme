@@ -23,6 +23,10 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [30], application = Application::class)
 class BootRescheduleWorkerTest {
+    private fun armedBatch(count: Int) = com.sysadmindoc.alarmclock.domain.ScheduleOutcome.BatchResult(
+        count, 0, 0, 0, (1..count).associate { it.toLong() to
+            com.sysadmindoc.alarmclock.domain.ScheduleOutcome.Armed(it.toLong(), System.currentTimeMillis() + 60_000L) }
+    )
 
     private lateinit var context: Context
     private lateinit var workerParams: WorkerParameters
@@ -53,7 +57,7 @@ class BootRescheduleWorkerTest {
         val result = worker.doWork()
 
         assertEquals(ListenableWorker.Result.success(), result)
-        coVerify(exactly = 0) { reconciler.reconcileBootAuthorities() }
+        coVerify(exactly = 0) { reconciler.reconcileBootBatch() }
         coVerify(exactly = 1) { alarmScheduler.rescheduleAllInBatches(forceRecalculate = false, batchSize = 25) }
     }
 
@@ -61,7 +65,7 @@ class BootRescheduleWorkerTest {
     fun `doWork under OWNER_EXCLUSIVE route runs single-pass reconcileBootAuthorities without duplicate rescheduleAllInBatches`() = runBlocking {
         val ownerRouteAuthority = mockk<com.sysadmindoc.alarmclock.domain.ProductionSchedulingRouteAuthority>()
         io.mockk.every { ownerRouteAuthority.isOwnerRouteActive() } returns true
-        coEvery { reconciler.reconcileBootAuthorities() } returns 3
+        coEvery { reconciler.reconcileBootBatch() } returns armedBatch(3)
 
         val worker = BootRescheduleWorker(
             context = context,
@@ -74,7 +78,7 @@ class BootRescheduleWorkerTest {
         val result = worker.doWork()
 
         assertEquals(ListenableWorker.Result.success(), result)
-        coVerify(exactly = 1) { reconciler.reconcileBootAuthorities() }
+        coVerify(exactly = 1) { reconciler.reconcileBootBatch() }
         coVerify(exactly = 0) { alarmScheduler.rescheduleAllInBatches(any(), any()) }
     }
 
@@ -157,9 +161,9 @@ class BootRescheduleWorkerTest {
             val ownerRouteAuthority = mockk<ProductionSchedulingRouteAuthority>()
             io.mockk.every { ownerRouteAuthority.isOwnerRouteActive() } returns true
             val events = mutableListOf<String>()
-            coEvery { reconciler.reconcileBootAuthorities() } coAnswers {
+            coEvery { reconciler.reconcileBootBatch() } coAnswers {
                 events.add("BOOT_RECONCILE")
-                1
+                armedBatch(1)
             }
 
             val snapshotReader = com.sysadmindoc.alarmclock.directboot.DirectBootNormalSnapshotReader(roomDb) { true }
@@ -202,7 +206,7 @@ class BootRescheduleWorkerTest {
     fun `P1A doWork surfaces projection failure without failing V1 Result success`() = runBlocking {
         val ownerRouteAuthority = mockk<ProductionSchedulingRouteAuthority>()
         io.mockk.every { ownerRouteAuthority.isOwnerRouteActive() } returns true
-        coEvery { reconciler.reconcileBootAuthorities() } returns 1
+        coEvery { reconciler.reconcileBootBatch() } returns armedBatch(1)
 
         val mockProjector = mockk<com.sysadmindoc.alarmclock.directboot.DirectBootNormalProjector>()
         coEvery { mockProjector.project(any<Long>()) } returns
@@ -231,7 +235,7 @@ class BootRescheduleWorkerTest {
     fun `P1C doWork enforces DEFAULT_DENY and orders Projector before optional reconciler when isolated seam enabled`() = runBlocking {
         val ownerRouteAuthority = mockk<ProductionSchedulingRouteAuthority>()
         io.mockk.every { ownerRouteAuthority.isOwnerRouteActive() } returns true
-        coEvery { reconciler.reconcileBootAuthorities() } returns 1
+        coEvery { reconciler.reconcileBootBatch() } returns armedBatch(1)
 
         val events = mutableListOf<String>()
         val mockProjector = mockk<com.sysadmindoc.alarmclock.directboot.DirectBootNormalProjector>()

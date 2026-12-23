@@ -18,6 +18,9 @@ import com.sysadmindoc.alarmclock.data.local.entity.AlarmIncidentEvent
 import com.sysadmindoc.alarmclock.data.preferences.PreferencesManager
 import com.sysadmindoc.alarmclock.data.repository.AlarmIncidentRepository
 import com.sysadmindoc.alarmclock.data.repository.AlarmRepository
+import com.sysadmindoc.alarmclock.domain.OwnerWorkIdentity
+import com.sysadmindoc.alarmclock.domain.ProductionSchedulingRouteAuthority
+import com.sysadmindoc.alarmclock.domain.SupportingWorkType
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedInject
 import kotlinx.coroutines.CancellationException
@@ -43,7 +46,8 @@ class GuardianWorker @AssistedInject constructor(
     @Assisted workerParams: WorkerParameters,
     private val alarmRepository: AlarmRepository,
     private val preferencesManager: PreferencesManager,
-    private val alarmIncidentRepository: AlarmIncidentRepository
+    private val alarmIncidentRepository: AlarmIncidentRepository,
+    private val routeAuthority: ProductionSchedulingRouteAuthority = ProductionSchedulingRouteAuthority()
 ) : CoroutineWorker(context, workerParams) {
 
     @VisibleForTesting
@@ -66,6 +70,11 @@ class GuardianWorker @AssistedInject constructor(
         // Fail closed on incomplete legacy or malformed WorkData.
         if (alarmId <= 0L || scheduledAt <= 0L || fireId.isBlank() || expectedRestoreEpoch <= 0L) {
             recordDiagnostic(alarmId, scheduledAt, fireId, AlarmIncidentEvent.STATUS_SKIPPED, "GUARDIAN_INCOMPLETE_WORK_DATA")
+            return Result.success()
+        }
+
+        verifyOwnerWorkIdentity(alarmId, expectedRestoreEpoch)?.let { rejectReason ->
+            recordDiagnostic(alarmId, scheduledAt, fireId, AlarmIncidentEvent.STATUS_SKIPPED, rejectReason)
             return Result.success()
         }
 
@@ -204,6 +213,11 @@ class GuardianWorker @AssistedInject constructor(
             return Result.success()
         }
 
+        verifyOwnerWorkIdentity(alarmId, expectedRestoreEpoch)?.let { rejectReason ->
+            recordDiagnostic(alarmId, scheduledAt, fireId, AlarmIncidentEvent.STATUS_SKIPPED, rejectReason)
+            return Result.success()
+        }
+
         // Note: State checks above and Telephony IPC below are non-atomic
         // (TOCTOU: NON_ATOMIC_TELEPHONY_IPC_BOUNDARY). Post-IPC incident
         // recording is diagnostic only, not KNO-172 durable dispatch.
@@ -211,6 +225,37 @@ class GuardianWorker @AssistedInject constructor(
         recordDiagnostic(alarmId, scheduledAt, fireId, sendStatus, sendReason)
 
         return Result.success()
+    }
+
+    private suspend fun verifyOwnerWorkIdentity(alarmId: Long, expectedRestoreEpoch: Long): String? {
+        val hasAnyOwnerField = !inputData.getString(OwnerWorkIdentity.KEY_OWNER_WORK).isNullOrBlank() ||
+            !inputData.getString(OwnerWorkIdentity.KEY_OWNER_INSTANCE_TOKEN).isNullOrBlank() ||
+            inputData.getLong(OwnerWorkIdentity.KEY_OWNER_SCHEDULE_REVISION, 0L) > 0L ||
+            inputData.getLong(OwnerWorkIdentity.KEY_OWNER_RESTORE_EPOCH, 0L) > 0L
+        if (!routeAuthority.isOwnerRouteActive()) {
+            return if (hasAnyOwnerField) "GUARDIAN_OWNER_WORK_ON_LEGACY_ROUTE" else null
+        }
+        val identity = OwnerWorkIdentity.fromInputData(
+            data = inputData,
+            expectedWorkType = SupportingWorkType.GUARDIAN,
+            alarmIdKey = KEY_ALARM_ID
+        ) ?: return "GUARDIAN_OWNER_IDENTITY_INVALID"
+        if (identity.alarmId != alarmId || identity.restoreEpoch != expectedRestoreEpoch) {
+            return "GUARDIAN_OWNER_IDENTITY_MISMATCH"
+        }
+        val (authority, metaEpoch) = try {
+            alarmRepository.getAuthorityByAlarmId(alarmId) to
+                alarmRepository.database.scheduleAuthorityDao().getMetaById(1)?.restoreEpoch
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            return "GUARDIAN_OWNER_DB_READ_FAILED"
+        }
+        return if (identity.matchesLiveGuardian(authority, metaEpoch)) {
+            null
+        } else {
+            "GUARDIAN_OWNER_IDENTITY_STALE"
+        }
     }
 
     private fun sendDirectSmsOutcome(phone: String, message: String): Pair<String, String> =

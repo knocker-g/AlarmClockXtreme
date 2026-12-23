@@ -479,7 +479,8 @@ class DirectBootW2ServiceIntegrationRedTest {
 
     @Test
     fun p3_m8_allOutputsFail_recordsOutputStartFailedWitnessAndReleasesOwner() {
-        // Clear Robolectric MediaPlayer & Vibrator capabilities so both sound & vibration fail
+        // Clear Robolectric MediaPlayer, built-in tone & Vibrator capabilities so every output fails
+        service.builtInToneProvider = { throw RuntimeException("Test forced tone failure") }
         listOf(
             android.media.RingtoneManager.getDefaultUri(android.media.RingtoneManager.TYPE_ALARM),
             android.media.RingtoneManager.getDefaultUri(android.media.RingtoneManager.TYPE_NOTIFICATION)

@@ -42,7 +42,6 @@ import com.sysadmindoc.alarmclock.data.repository.HolidayRepository
 import com.sysadmindoc.alarmclock.data.repository.WeatherRepository
 import com.sysadmindoc.alarmclock.directboot.DirectBootAlarmCache
 import com.sysadmindoc.alarmclock.directboot.DirectBootAlarmReceiver
-import com.sysadmindoc.alarmclock.directboot.DirectBootAlarmSnapshot
 import com.sysadmindoc.alarmclock.domain.AlarmScheduler
 import com.sysadmindoc.alarmclock.domain.NextAlarmCalculator
 import com.sysadmindoc.alarmclock.domain.OwnerWorkIdentity
@@ -764,15 +763,7 @@ class HueSunrisePersonalIsolationTest {
         assertTrue(DirectBootAlarmCache.scheduleCachedAlarm(context, triggerTime - 1_800_000L))
         val directBootPi = DirectBootAlarmReceiver.pendingIntent(
             context = context,
-            snapshot = DirectBootAlarmSnapshot(
-                alarmId = alarmId,
-                triggerTime = triggerTime,
-                label = "",
-                timeLabel = "",
-                playDefaultSound = true,
-                vibrationEnabled = true,
-                updatedAt = 0L
-            ),
+            snapshot = snapshot,
             flags = PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
         )
         assertNotNull("DirectBoot PendingIntent MUST be armed for normal firing", directBootPi)
