@@ -152,24 +152,33 @@ internal object AlarmPostDismissController {
         fireId: String,
         scheduledAt: Long,
         refireCount: Int,
-        stepToken: String = ""
+        stepToken: String = "",
+        ownerWorkIdentity: OwnerWorkIdentity? = null
     ): WakeConfirmationPlan {
         val delayMinutes = alarm.wakeConfirmDelayMinutes.coerceAtLeast(1).toLong()
         val effectiveToken = stepToken.ifBlank {
             if (refireCount < WakeConfirmWorker.MAX_REFIRES) UUID.randomUUID().toString() else ""
         }
-        val data = workDataOf(
-            WakeConfirmWorker.KEY_ALARM_ID to alarm.id,
-            WakeConfirmWorker.KEY_ALARM_FIRE_ID to fireId,
-            WakeConfirmWorker.KEY_SCHEDULED_AT to scheduledAt,
-            WakeConfirmWorker.KEY_REFIRE_COUNT to refireCount,
-            WakeConfirmWorker.KEY_STEP_TOKEN to effectiveToken
-        )
-        val uniqueName = if (alarm.id > 0L && scheduledAt > 0L) {
-            OwnerWorkIdentity.occurrenceUniqueName(alarm.id, scheduledAt, SupportingWorkType.WAKE_CONFIRM)
-        } else {
-            OwnerWorkIdentity.legacyUniqueName(alarm.id.coerceAtLeast(1L), SupportingWorkType.WAKE_CONFIRM)
+        val dataBuilder = Data.Builder()
+            .putLong(WakeConfirmWorker.KEY_ALARM_ID, alarm.id)
+            .putString(WakeConfirmWorker.KEY_ALARM_FIRE_ID, fireId)
+            .putLong(WakeConfirmWorker.KEY_SCHEDULED_AT, scheduledAt)
+            .putInt(WakeConfirmWorker.KEY_REFIRE_COUNT, refireCount)
+            .putString(WakeConfirmWorker.KEY_STEP_TOKEN, effectiveToken)
+        if (ownerWorkIdentity != null) {
+            dataBuilder
+                .putString(OwnerWorkIdentity.KEY_OWNER_WORK, ownerWorkIdentity.ownerUniqueName())
+                .putString(OwnerWorkIdentity.KEY_OWNER_INSTANCE_TOKEN, ownerWorkIdentity.instanceToken)
+                .putLong(OwnerWorkIdentity.KEY_OWNER_SCHEDULE_REVISION, ownerWorkIdentity.scheduleRevision)
+                .putLong(OwnerWorkIdentity.KEY_OWNER_RESTORE_EPOCH, ownerWorkIdentity.restoreEpoch)
         }
+        val data = dataBuilder.build()
+        val uniqueName = ownerWorkIdentity?.ownerUniqueName()
+            ?: if (alarm.id > 0L && scheduledAt > 0L) {
+                OwnerWorkIdentity.occurrenceUniqueName(alarm.id, scheduledAt, SupportingWorkType.WAKE_CONFIRM)
+            } else {
+                OwnerWorkIdentity.legacyUniqueName(alarm.id.coerceAtLeast(1L), SupportingWorkType.WAKE_CONFIRM)
+            }
         return WakeConfirmationPlan(
             uniqueWorkName = uniqueName,
             tag = "wake_confirm_${alarm.id}",

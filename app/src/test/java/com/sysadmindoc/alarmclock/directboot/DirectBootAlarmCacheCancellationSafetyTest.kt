@@ -16,7 +16,6 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
-import org.junit.Ignore
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -29,8 +28,7 @@ import org.robolectric.shadows.ShadowAlarmManager
  *
  * Verifies S0-01 (CancelFailedUnknown preservation of V1 snapshot, Fired Witness, and V2 stores)
  * and S0-02 (full-snapshot equality check against concurrent drift during cancel IPC),
- * while preserving S0-03 known residual risk red04 as separately tracked and UNRESOLVED
- * until R2 Occurrence Fence + URI-scoped PendingIntent cutover.
+ * including red04 stale-cancel isolation for separate OS identities.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = android.app.Application::class)
@@ -208,11 +206,6 @@ class DirectBootAlarmCacheCancellationSafetyTest {
         assertEquals(now + 20_000L, remainingMetadataUpdated.updatedAt)
     }
 
-    @Ignore(
-        "KNO-75 KNOWN_RED04_UNRESOLVED: Legacy PendingIntents for the same alarmId share " +
-            "(data=null, requestCode=alarmId.toInt()), so stale A removal cancels B's armed OS " +
-            "PendingIntent across Binder IPC. Retained un-weakened for R2 URI-PI / Occurrence Fence closure."
-    )
     @Test
     fun red04_staleRemovalOfA_mustNotCancelNewBsSharedOsPendingIntent() {
         val triggerA = now + 60_000L
@@ -221,11 +214,12 @@ class DirectBootAlarmCacheCancellationSafetyTest {
         val ctx = wrapWithAlarmManager(realAm)
 
         DirectBootAlarmCache.saveIfEarlier(ctx, alarm(204L), triggerA, now)
+        val staleA = requireNotNull(DirectBootAlarmCache.read(ctx))
         DirectBootAlarmCache.saveIfEarlier(ctx, alarm(204L), triggerB, now + 5_000L)
         assertTrue(DirectBootAlarmCache.scheduleCachedAlarm(ctx, now + 5_000L))
         assertEquals(1, Shadows.shadowOf(realAm).scheduledAlarms.size)
 
-        DirectBootAlarmCache.removeIfMatches(ctx, 204L)
+        DirectBootAlarmCache.removeIfMatchesWithOutcome(ctx, 204L, staleA)
 
         assertEquals(
             "New occurrence B's armed OS PendingIntent must NOT be cancelled by stale A removal",
@@ -233,6 +227,33 @@ class DirectBootAlarmCacheCancellationSafetyTest {
             Shadows.shadowOf(realAm).scheduledAlarms.size
         )
         assertEquals(triggerB, DirectBootAlarmCache.read(ctx)?.triggerTime)
+    }
+
+    @Test
+    fun sameTimeNewGenerationSurvivesCancelDuringBinderCall() {
+        val am = appContext.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        val ctx = wrapWithAlarmManager(am)
+        val trigger = now + 60_000L
+        DirectBootAlarmCache.saveIfEarlier(ctx, alarm(207L).copy(generation = 1), trigger, now)
+        val a = requireNotNull(DirectBootAlarmCache.read(ctx))
+        assertTrue(DirectBootAlarmCache.scheduleCachedAlarm(ctx, now))
+        val racing = mockk<AlarmManager>(relaxed = true) {
+            every { cancel(any<PendingIntent>()) } answers {
+                DirectBootAlarmCache.saveIfEarlier(ctx, alarm(207L).copy(generation = 2), trigger, now)
+                assertTrue(DirectBootAlarmCache.scheduleCachedAlarm(ctx, now))
+                am.cancel(firstArg<PendingIntent>())
+            }
+        }
+        val result = DirectBootAlarmCache.removeIfMatchesWithOutcome(wrapWithAlarmManager(racing), 207L, a)
+        assertEquals(DirectBootAlarmCache.DirectBootV1RemoveStatus.PRESERVED_CONCURRENT_DRIFT, result.status)
+        val b = requireNotNull(DirectBootAlarmCache.read(ctx))
+        assertEquals(2, b.generation)
+        val lookup = PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+        assertNull(DirectBootAlarmReceiver.pendingIntent(ctx, a, lookup))
+        assertNotNull(DirectBootAlarmReceiver.pendingIntent(ctx, b, lookup))
+        assertEquals(1, Shadows.shadowOf(am).scheduledAlarms.size)
+        assertTrue(DirectBootAlarmCache.removeIfMatchesWithOutcome(ctx, 207L, b).cancelResult is DirectBootFallbackCancelResult.Cancelled)
+        assertEquals(0, Shadows.shadowOf(am).scheduledAlarms.size)
     }
 
     @Test

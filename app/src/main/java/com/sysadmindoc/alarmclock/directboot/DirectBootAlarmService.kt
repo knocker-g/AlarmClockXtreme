@@ -12,6 +12,7 @@ import android.content.Intent
 import android.media.AudioManager
 import android.media.MediaPlayer
 import android.media.RingtoneManager
+import android.media.ToneGenerator
 import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
@@ -22,6 +23,7 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.os.Build
+import android.provider.Settings
 import android.util.Log
 import androidx.annotation.VisibleForTesting
 import androidx.core.app.NotificationCompat
@@ -33,6 +35,8 @@ import com.sysadmindoc.alarmclock.directboot.outputauthority.OutputAuthorization
 import com.sysadmindoc.alarmclock.directboot.outputauthority.OutputSinkType
 import com.sysadmindoc.alarmclock.directboot.outputauthority.SharedOutputAuthorityGate
 import com.sysadmindoc.alarmclock.service.AlarmAudioRouting
+import com.sysadmindoc.alarmclock.service.isBuiltInAlarmToneAllowed
+import com.sysadmindoc.alarmclock.service.releaseToneAsync
 import com.sysadmindoc.alarmclock.service.AlarmService
 import com.sysadmindoc.alarmclock.worker.AlarmHealthWorker
 import kotlin.math.roundToInt
@@ -40,6 +44,7 @@ import kotlin.math.roundToInt
 class DirectBootAlarmService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private var mediaPlayer: MediaPlayer? = null
+    private var builtInTone: ToneGenerator? = null
     private var vibrator: Vibrator? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var currentAlarmId: Long = -1L
@@ -78,6 +83,11 @@ class DirectBootAlarmService : Service() {
     @VisibleForTesting
     internal var alarmAudioManagerProvider: (Context) -> AudioManager? = { ctx ->
         ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    }
+
+    @VisibleForTesting
+    internal var builtInToneProvider: () -> ToneGenerator = {
+        ToneGenerator(AudioManager.STREAM_ALARM, ToneGenerator.MAX_VOLUME)
     }
 
     internal fun getGate(): SharedOutputAuthorityGate =
@@ -917,7 +927,7 @@ class DirectBootAlarmService : Service() {
             instanceToken = currentInstanceToken,
             restoreEpoch = currentRestoreEpoch,
             isV2Managed = active && currentGeneration >= 1 && currentInstanceToken.isNotBlank(),
-            isAudibleOrVibrating = active && (playing || mediaPlayer != null || vibrating),
+            isAudibleOrVibrating = active && (playing || mediaPlayer != null || builtInTone != null || vibrating),
             autoStopArmed = active && autoStopRunnable != null
         )
     }
@@ -1388,7 +1398,7 @@ class DirectBootAlarmService : Service() {
             } catch (_: Exception) {
             }
             mediaPlayer = null
-            false
+            startBuiltInAlarmTone()
         }
     }
 
@@ -1418,7 +1428,35 @@ class DirectBootAlarmService : Service() {
         }
     }
 
+    /**
+     * Before the first unlock the system alarm sound may not exist yet: the first media scan registers
+     * it, and that scan only runs after an unlock if the device was rebooted early. Its file can also be
+     * unreadable. This tone needs no file and follows the user's alarm volume. An explicit "None" in the
+     * system settings (registered, but empty) stays silent.
+     */
+    private fun startBuiltInAlarmTone(): Boolean {
+        return try {
+            if (!isBuiltInAlarmToneAllowed(contentResolver)) return false
+            val tone = builtInToneProvider()
+            builtInTone = tone
+            val started = tone.startTone(ToneGenerator.TONE_SUP_BUSY)
+            Log.i(TAG, "[BFU_BUILT_IN_TONE] alarmId=$currentAlarmId started=$started")
+            if (!started) stopBuiltInAlarmTone()
+            started
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to play built-in direct-boot alarm tone", e)
+            stopBuiltInAlarmTone()
+            false
+        }
+    }
+
+    private fun stopBuiltInAlarmTone() {
+        builtInTone?.let(::releaseToneAsync)
+        builtInTone = null
+    }
+
     private fun stopDefaultAlarmSoundInternal() {
+        stopBuiltInAlarmTone()
         try {
             mediaPlayer?.stop()
         } catch (_: Exception) {

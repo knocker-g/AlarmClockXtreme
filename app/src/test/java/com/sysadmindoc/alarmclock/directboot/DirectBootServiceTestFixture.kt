@@ -9,6 +9,7 @@ import android.os.Handler
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import com.sysadmindoc.alarmclock.data.model.Alarm
 import com.sysadmindoc.alarmclock.service.AlarmAudioRouting
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.shadows.ShadowMediaPlayer
@@ -244,6 +245,28 @@ internal object DirectBootServiceTestFixture {
             stoppedBySelf = shadowSvc.isStoppedBySelf,
             foregroundNotification = shadowSvc.lastForegroundNotification
         )
+    }
+
+    /**
+     * Persists the exact DE evidence written by app versions that predate the V1 generation key.
+     * Production arms a V1 fallback only from this stored snapshot, so a genuine data-less V1
+     * delivery always has it.
+     */
+    fun persistPreGenerationV1Snapshot(context: Context, alarmId: Long, triggerTime: Long, now: Long) {
+        DirectBootAlarmCache.clear(context)
+        DirectBootAlarmCache.saveIfEarlier(
+            context,
+            Alarm(id = alarmId, hour = 8, minute = 0, isEnabled = true, generation = 0),
+            triggerTime,
+            now
+        )
+        check(
+            context.createDeviceProtectedStorageContext()
+                .getSharedPreferences("direct_boot_next_alarm", Context.MODE_PRIVATE)
+                .edit().remove("v1_alarm_generation").commit()
+        )
+        val stored = checkNotNull(DirectBootAlarmCache.read(context))
+        check(stored.alarmId == alarmId && stored.triggerTime == triggerTime && stored.generation == 0)
     }
 
     fun clearAllDirectBootPrefs(deContext: Context) {

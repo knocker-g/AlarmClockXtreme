@@ -178,4 +178,17 @@ class OwnerWorkIdentityTest {
         assertEquals("guardian_42", OwnerWorkIdentity.legacyUniqueName(42L, SupportingWorkType.GUARDIAN))
         assertEquals("wake_confirm_42", OwnerWorkIdentity.legacyUniqueName(42L, SupportingWorkType.WAKE_CONFIRM))
     }
+
+    @Test
+    fun watchdogRequiresMatchingSettledOccurrence() {
+        val a = ScheduleAuthority(42L, "tok", 1L, 3L, "LIVE", "SET", 100L, "SETTLED", 2L, "key")
+        fun name(row: ScheduleAuthority?) = OwnerWorkIdentity.settledWatchdog(row, 42L, 100L, 2L)?.ownerUniqueName()
+        val expected = OwnerWorkIdentity.fromAuthority(a, SupportingWorkType.FIRE_WATCHDOG).ownerUniqueName()
+        assertEquals(expected, name(a))
+        assertNotEquals(expected, name(a.copy(scheduleRevision = 4L)))
+        assertNotEquals(expected, name(a.copy(instanceToken = "other")))
+        listOf(null, a.copy(restoreEpoch = 3L), a.copy(reconcileState = "RECONCILING"),
+            a.copy(desiredOperation = "CANCEL"), a.copy(desiredTriggerMillis = 101L),
+            a.copy(alarmId = 43L), a.copy(instanceToken = "")).forEach { assertEquals(null, name(it)) }
+    }
 }

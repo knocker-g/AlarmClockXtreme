@@ -12,7 +12,9 @@ data class DirectBootAlarmSnapshot(
     val updatedAt: Long,
     val timezonePolicy: String = Alarm.TIMEZONE_POLICY_LOCAL,
     val fixedTimezoneId: String = "",
-    val schemaVersion: Int = CURRENT_SCHEMA_VERSION
+    val schemaVersion: Int = CURRENT_SCHEMA_VERSION,
+    // Zero identifies pre-migration snapshots with a data-less broadcast.
+    val generation: Int = 0
 ) {
     fun isSchedulable(now: Long): Boolean {
         return schemaVersion == CURRENT_SCHEMA_VERSION &&
@@ -34,6 +36,7 @@ data class DirectBootAlarmSnapshot(
             val mutedByVolume = sanitized.overrideSystemVolume && sanitized.volume <= 0
             return DirectBootAlarmSnapshot(
                 alarmId = sanitized.id,
+                generation = alarm.generation,
                 triggerTime = triggerTime,
                 label = "",
                 timeLabel = timeLabel.take(MAX_TIME_LABEL_CHARS),

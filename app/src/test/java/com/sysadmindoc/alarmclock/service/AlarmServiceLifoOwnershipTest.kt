@@ -2524,4 +2524,100 @@ class AlarmServiceLifoOwnershipTest {
             ShadowMediaPlayer.resetStaticState()
         }
     }
+
+    /** Rings one alarm while no sound can be opened, then stops it. Returns (tone while ringing, player after stop). */
+    private fun ringWithUnopenableSounds(
+        id: Long,
+        volume: Int = 100,
+        systemSoundIsNone: Boolean = false,
+        decidedBy: String = "DEFAULT_FALLBACK_FAILED_"
+    ) = runBlocking {
+        ShadowMediaPlayer.resetStaticState()
+        org.robolectric.shadows.ShadowToneGenerator.reset()
+        val resolver = context.contentResolver
+        android.provider.Settings.System.putString(resolver, "alarm_alert", null)
+        android.provider.Settings.System.putString(resolver, "alarm_alert_set", if (systemSoundIsNone) "1" else null)
+        listOf(RingtoneManager.TYPE_ALARM, RingtoneManager.TYPE_NOTIFICATION).mapNotNull(RingtoneManager::getDefaultUri).forEach {
+            ShadowMediaPlayer.addException(
+                DataSource.toDataSource(context.applicationContext, it), java.io.IOException("system sound not registered")
+            )
+        }
+        createdAlarmIds.add(id)
+        db.scheduleAuthorityDao().insertMeta(ScheduleAuthorityMeta(id = 1, restoreEpoch = 7L, bootstrapState = "INITIALIZED"))
+        alarmRepository.save(
+            Alarm(
+                id = id, hour = 7, minute = 0, label = "No sound", scheduleKind = Alarm.SCHEDULE_KIND_ONE_TIME,
+                kind = Alarm.KIND_NORMAL, isEnabled = true, vibrationEnabled = false, generation = 1, revision = 1,
+                volume = volume, nextTriggerTime = baseWallMs
+            )
+        )
+        val (controller, service) = buildService(clockProvider = { Triple(baseWallMs, baseElapsedMs, baseBootCount) })
+        try {
+            val started = CompletableDeferred<Unit>()
+            service.testStartAlarmCompletionLatch = started
+            service.onStartCommand(
+                AlarmFireDismissContract.startServiceIntent(
+                    context, id, baseWallMs, AlarmFireDismissContract.fireId(id, baseWallMs), expectedGeneration = 1
+                ), 0, 1
+            )
+            awaitLatch(started)
+            // Media3 checks for load errors on a timer, so the paused clock must advance until the last
+            // file-based fallback has failed (or silence was chosen). Otherwise the result depends on thread timing.
+            withTimeout(10_000L) {
+                while (incidentRepository.getRecent().none { it.alarmId == id && it.reasonCode.startsWith(decidedBy) }) {
+                    ShadowLooper.idleMainLooper(10L, java.util.concurrent.TimeUnit.MILLISECONDS)
+                    delay(10L)
+                }
+            }
+            ShadowLooper.idleMainLooper()
+            val field = AlarmService::class.java.getDeclaredField("alarmPlayback").apply { isAccessible = true }
+            val player = field.get(service) as? AlarmPlaybackPlayer
+            val tones = org.robolectric.shadows.ShadowToneGenerator.getPlayedTones().size
+            AlarmService::class.java.getDeclaredMethod("stopAlarmPlayback", AlarmGeneration::class.java)
+                .apply { isAccessible = true }.invoke(service, service.currentGeneration())
+            Triple(tones, player, field.get(service))
+        } finally {
+            controller.destroy()
+            ShadowMediaPlayer.resetStaticState()
+        }
+    }
+
+    @Test
+    fun kno241_unregisteredSystemSound_unlockedAlarmStillRingsAndStops() {
+        val (tones, player, afterStop) = ringWithUnopenableSounds(97_140L)
+        assertEquals("An alarm must not be silent because the system sound cannot be opened", 1, tones)
+        assertTrue("Stop must release the tone", player!!.isReleased())
+        assertNull(afterStop)
+    }
+
+    @Test
+    fun kno241_systemSoundChosenAsNone_unlockedAlarmStaysSilent() {
+        assertEquals(0, ringWithUnopenableSounds(97_141L, systemSoundIsNone = true).first)
+    }
+
+    @Test
+    fun kno241_zeroAlarmVolume_unlockedAlarmStaysSilent() {
+        assertEquals(0, ringWithUnopenableSounds(97_142L, volume = 0, decidedBy = "SILENT_OR_HAPTIC_ONLY").first)
+    }
+
+    /** ToneGenerator.release() can wait three seconds for its audio thread, so it must not run on the caller (main) thread. */
+    @Test
+    fun kno241_toneRelease_neverBlocksTheCallingThread() {
+        val releasedOn = java.util.concurrent.LinkedBlockingQueue<Thread>()
+        val player = ToneAlarmPlaybackPlayer {
+            mockk<android.media.ToneGenerator> {
+                every { startTone(any()) } returns true
+                every { release() } answers { releasedOn.add(Thread.currentThread()) }
+            }
+        }
+        player.setVolume(1f, 1f)
+        player.setVolume(0.35f, 0.35f)
+        player.stopAndRelease()
+        repeat(2) {
+            val thread = releasedOn.poll(5, java.util.concurrent.TimeUnit.SECONDS)
+            assertNotNull("Every replaced or stopped tone must be released", thread)
+            assertNotEquals(Thread.currentThread(), thread)
+        }
+        assertTrue(player.isReleased())
+    }
 }
