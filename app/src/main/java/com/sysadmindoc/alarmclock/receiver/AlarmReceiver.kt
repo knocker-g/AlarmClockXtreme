@@ -95,6 +95,13 @@ class AlarmReceiver : BroadcastReceiver() {
         val hasExpectedGenerationExtra = intent.hasExtra(AlarmScheduler.EXTRA_EXPECTED_GENERATION)
         val incomingExpectedGeneration = intent.getIntExtra(AlarmScheduler.EXTRA_EXPECTED_GENERATION, 0)
         val incomingIssueToken = intent.getStringExtra(AlarmScheduler.EXTRA_ISSUE_TOKEN)
+        val incomingOwnerInstanceToken = intent.getStringExtra(
+            com.sysadmindoc.alarmclock.domain.OwnerWorkIdentity.EXTRA_OWNER_INSTANCE_TOKEN
+        )
+        val incomingOwnerScheduleRevision = intent.getLongExtra(
+            com.sysadmindoc.alarmclock.domain.OwnerWorkIdentity.EXTRA_OWNER_SCHEDULE_REVISION,
+            0L
+        )
         val incomingIsQuick: Boolean? = if (intent.hasExtra(AlarmScheduler.EXTRA_QUICK_ALARM)) {
             intent.getBooleanExtra(AlarmScheduler.EXTRA_QUICK_ALARM, false)
         } else {
@@ -211,7 +218,9 @@ class AlarmReceiver : BroadcastReceiver() {
             restoreEpoch = incomingRestoreEpoch,
             isQuickAlarm = incomingIsQuick,
             expectedGeneration = incomingExpectedGeneration,
-            issueToken = incomingIssueToken
+            issueToken = incomingIssueToken,
+            ownerInstanceToken = incomingOwnerInstanceToken,
+            ownerScheduleRevision = incomingOwnerScheduleRevision
         ).apply {
             if (hasRestoreEpochExtra && incomingRestoreEpoch <= 0L) {
                 putExtra(AlarmScheduler.EXTRA_RESTORE_EPOCH, incomingRestoreEpoch)

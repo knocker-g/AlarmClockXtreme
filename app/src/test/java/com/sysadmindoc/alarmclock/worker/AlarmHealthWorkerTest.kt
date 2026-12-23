@@ -68,7 +68,7 @@ class AlarmHealthWorkerTest {
         val result = worker.doWork()
 
         assertEquals(ListenableWorker.Result.success(), result)
-        coVerify(exactly = 0) { reconciler.reconcilePendingAuthorities() }
+        coVerify(exactly = 0) { reconciler.reconcilePendingBatch() }
         coVerify(exactly = 1) { alarmRepository.getEnabled() }
     }
 

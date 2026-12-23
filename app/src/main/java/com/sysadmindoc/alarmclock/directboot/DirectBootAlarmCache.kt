@@ -4,6 +4,7 @@ import android.app.AlarmManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.SharedPreferences
+import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import android.text.format.DateFormat
@@ -26,6 +27,8 @@ object DirectBootAlarmCache {
     private const val KEY_TIME_LABEL = "time_label"
     private const val KEY_PLAY_DEFAULT_SOUND = "play_default_sound"
     private const val KEY_VIBRATION_ENABLED = "vibration_enabled"
+    private const val KEY_V1_GENERATION = "v1_alarm_generation"
+    private const val KEY_V1_ARMED_OCCURRENCE = "v1_armed_occurrence"
     private const val KEY_UPDATED_AT = "updated_at"
     private const val KEY_TIMEZONE_POLICY = "timezone_policy"
     private const val KEY_FIXED_TIMEZONE_ID = "fixed_timezone_id"
@@ -122,14 +125,15 @@ object DirectBootAlarmCache {
             timeLabel = formatTriggerTime(context, triggerTime),
             now = now
         )
+        val protectedContext = protectedContext(context)
         synchronized(DirectBootStorageLock.lock) {
-            val current = readLocked(context)
+            val current = readLocked(protectedContext)
             if (current == null ||
                 !current.isSchedulable(now) ||
                 current.alarmId == snapshot.alarmId ||
                 snapshot.triggerTime < current.triggerTime
             ) {
-                writeLocked(context, snapshot)
+                writeLocked(protectedContext, snapshot)
             }
         }
     }
@@ -137,8 +141,54 @@ object DirectBootAlarmCache {
     fun clear(context: Context) {
         synchronized(DirectBootStorageLock.lock) {
             clearLocked(context)
+            prefs(context).edit().remove(KEY_V1_ARMED_OCCURRENCE).commit()
         }
     }
+
+    /**
+     * Identity of the V1 fallback handed to AlarmManager. It is kept apart from the single snapshot
+     * slot because that slot is rewritten, for another alarm or for the next occurrence, while this
+     * reservation may still be the only one that will ring. Cancelling or firing it removes it.
+     */
+    internal fun readArmedFallback(context: Context): DirectBootAlarmSnapshot? =
+        synchronized(DirectBootStorageLock.lock) { readArmedFallbackLocked(context) }
+
+    private fun readArmedFallbackLocked(context: Context): DirectBootAlarmSnapshot? {
+        val stored = try {
+            prefs(context).getString(KEY_V1_ARMED_OCCURRENCE, null)
+        } catch (_: ClassCastException) {
+            null
+        } ?: return null
+        val parts = stored.split(':')
+        val alarmId = parts.getOrNull(0)?.toLongOrNull()?.takeIf { it > 0L } ?: return null
+        val triggerTime = parts.getOrNull(1)?.toLongOrNull()?.takeIf { it > 0L } ?: return null
+        val generation = parts.getOrNull(2)?.toIntOrNull()?.takeIf { it >= 0 } ?: return null
+        return occurrenceIdentity(alarmId, triggerTime, generation).takeIf { parts.size == 3 }
+    }
+
+    private fun armedValue(snapshot: DirectBootAlarmSnapshot): String =
+        "${snapshot.alarmId}:${snapshot.triggerTime}:${snapshot.generation}"
+
+    private fun occurrenceIdentity(alarmId: Long, triggerTime: Long, generation: Int) = DirectBootAlarmSnapshot(
+        alarmId = alarmId,
+        triggerTime = triggerTime,
+        label = "",
+        timeLabel = "",
+        playDefaultSound = false,
+        vibrationEnabled = false,
+        updatedAt = 0L,
+        generation = generation
+    )
+
+    /** True only for the exact fallback this app armed, unless the slot already holds a newer generation of it. */
+    internal fun isArmedFallback(context: Context, alarmId: Long, triggerTime: Long, occurrence: Uri?): Boolean =
+        synchronized(DirectBootStorageLock.lock) {
+            val armed = readArmedFallbackLocked(context) ?: return@synchronized false
+            val slot = readLocked(context)
+            armed.alarmId == alarmId && armed.triggerTime == triggerTime &&
+                DirectBootAlarmReceiver.occurrenceUri(armed) == occurrence &&
+                (slot == null || slot.alarmId != alarmId || slot.generation <= armed.generation)
+        }
 
     private fun clearLocked(context: Context) {
         prefs(context).edit()
@@ -149,7 +199,7 @@ object DirectBootAlarmCache {
             .remove(KEY_TIME_LABEL)
             .remove(KEY_PLAY_DEFAULT_SOUND)
             .remove(KEY_VIBRATION_ENABLED)
-            .remove(KEY_UPDATED_AT)
+            .remove(KEY_UPDATED_AT).remove(KEY_V1_GENERATION)
             .remove(KEY_TIMEZONE_POLICY)
             .remove(KEY_FIXED_TIMEZONE_ID)
             .commit()
@@ -228,9 +278,7 @@ object DirectBootAlarmCache {
      * - After OS cancellation confirms [DirectBootFallbackCancelResult.isCancelledOrAbsent],
      *   re-reads under [DirectBootStorageLock.lock] and clears ONLY when the full
      *   [DirectBootAlarmSnapshot] equals the pre-IPC snapshot (not merely matching alarmId).
-     * - Known residual risk (KNO-75 R2 deferred): Legacy PendingIntents for the same alarmId
-     *   share `(data=null, requestCode=alarmId.toInt())`, so cross-IPC A/B OS PendingIntent
-     *   cancellation requires R2 Occurrence Fence + URI-scoped PendingIntent cutover.
+     * - Bind cancellation to the snapshot captured before IPC, including same-time replacements.
      */
     fun removeIfMatchesWithResult(
         context: Context,
@@ -239,17 +287,18 @@ object DirectBootAlarmCache {
 
     internal fun removeIfMatchesWithOutcome(
         context: Context,
-        alarmId: Long
+        alarmId: Long,
+        expected: DirectBootAlarmSnapshot? = read(context)?.takeIf { it.alarmId == alarmId }
     ): DirectBootV1RemoveOutcome {
         val protectedContext = protectedContext(context)
         val preSnapshot = synchronized(DirectBootStorageLock.lock) {
-            readLocked(protectedContext)?.takeIf { it.alarmId == alarmId }
+            readLocked(protectedContext)?.takeIf { it.alarmId == alarmId && it == expected }
         } ?: return DirectBootV1RemoveOutcome(
             status = DirectBootV1RemoveStatus.NOT_MATCHED,
             cancelResult = DirectBootFallbackCancelResult.NoExistingPendingIntent(alarmId)
         )
 
-        val cancelResult = cancelScheduledFallbackWithResult(protectedContext, alarmId)
+        val cancelResult = cancelSnapshot(protectedContext, preSnapshot)
         if (cancelResult is DirectBootFallbackCancelResult.CancelFailedUnknown) {
             Log.w(
                 TAG,
@@ -344,6 +393,10 @@ object DirectBootAlarmCache {
             is PreOsDecision.Blocked -> return preCheck.result
             is PreOsDecision.Ready -> preCheck
         }
+        // Before the OS call: a crash in between must not leave a reservation nobody can identify.
+        synchronized(DirectBootStorageLock.lock) {
+            prefs(protectedContext).edit().putString(KEY_V1_ARMED_OCCURRENCE, armedValue(ready.snapshot)).commit()
+        }
 
         val osResult = scheduleFallback(
             context = protectedContext,
@@ -363,9 +416,7 @@ object DirectBootAlarmCache {
 
         onAfterOsRegistrationBeforeRecheck?.invoke()
 
-        // Post-OS recheck under DE lock. Because Legacy A and B with the same alarmId share the exact
-        // same PendingIntent token (data=null, requestCode=alarmId.toInt()), R1 strictly withholds
-        // post-OS cancelScheduledFallback() and reports RegistrationOutcomeUnknown instead.
+        // Drift is not proof that the OS accepted the successor. Keep the conservative outcome.
         return synchronized(DirectBootStorageLock.lock) {
             val postSnapshot = readLocked(protectedContext)
             val firedWitness = hasFiredWitnessLocked(
@@ -393,6 +444,55 @@ object DirectBootAlarmCache {
         }
     }
 
+    internal fun cancelSnapshot(context: Context, expected: DirectBootAlarmSnapshot): DirectBootFallbackCancelResult =
+        cancelScheduledFallbackWithResultInternal(context, expected.alarmId, pendingIntentLookup = { ctx, _ ->
+            DirectBootAlarmReceiver.pendingIntent(ctx, expected, PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE)
+        }).also { result ->
+            if (result.isCancelledOrAbsent) {
+                synchronized(DirectBootStorageLock.lock) {
+                    val prefs = prefs(context)
+                    if (readArmedFallbackLocked(context)?.let(::armedValue) == armedValue(expected)) {
+                        prefs.edit().remove(KEY_V1_ARMED_OCCURRENCE).commit()
+                    }
+                }
+            } else {
+                Log.w(TAG, "Direct-Boot fallback of alarm ${expected.alarmId} may still be armed (OS state UNKNOWN)")
+            }
+        }
+
+    /** Retires this alarm's armed fallback when the slot no longer describes it. */
+    internal fun cancelArmedFallback(context: Context, alarmId: Long, maxGeneration: Int? = null) {
+        val armed = readArmedFallback(context)?.takeIf { it.alarmId == alarmId } ?: return
+        if (maxGeneration != null && maxGeneration > 0 && armed.generation > maxGeneration) return
+        cancelSnapshot(context, armed)
+    }
+
+    /**
+     * Cancels the fallbacks superseded by an accepted main SET for exactly
+     * ([alarmId], [triggerTime], [generation]): the armed one, the snapshot captured before the SET,
+     * that same occurrence, and its pre-generation data-less form. The single DE slot may already
+     * belong to another alarm, so [captured] alone can leave this alarm's armed fallback behind.
+     * Other alarms and newer generations use different PendingIntents and are never touched.
+     *
+     * An occurrence of the same generation that is already due is not superseded by a SET for a later
+     * one: AlarmManager may be delivering it right now, and nothing else would ring for it.
+     */
+    internal fun cancelSupersededFallbacks(
+        context: Context,
+        captured: DirectBootAlarmSnapshot?,
+        alarmId: Long,
+        triggerTime: Long,
+        generation: Int
+    ) {
+        val now = System.currentTimeMillis()
+        val accepted = occurrenceIdentity(alarmId, triggerTime, generation)
+        val armed = readArmedFallback(context)?.takeIf { it.alarmId == alarmId }
+        listOfNotNull(armed, captured, accepted, accepted.copy(generation = 0))
+            .filterNot { it.generation == generation && it.triggerTime <= now && it.triggerTime < triggerTime }
+            .distinctBy { DirectBootAlarmReceiver.occurrenceUri(it) }
+            .forEach { cancelSnapshot(context, it) }
+    }
+
     fun cancelScheduledFallback(context: Context, alarmId: Long) {
         val result = cancelScheduledFallbackWithResult(context, alarmId)
         if (result is DirectBootFallbackCancelResult.CancelFailedUnknown) {
@@ -412,7 +512,7 @@ object DirectBootAlarmCache {
         pendingIntentLookup: (Context, Long) -> PendingIntent? = { ctx, id ->
             DirectBootAlarmReceiver.pendingIntent(
                 context = ctx,
-                snapshot = DirectBootAlarmSnapshot(
+                snapshot = read(ctx)?.takeIf { it.alarmId == id } ?: DirectBootAlarmSnapshot(
                     alarmId = id,
                     triggerTime = 1L,
                     label = "",
@@ -552,8 +652,11 @@ object DirectBootAlarmCache {
                 .putLong(KEY_FIRED_TRIGGER_TIME, triggerTime)
                 .putLong(KEY_FIRED_AT, firedAt)
                 .putString(KEY_FIRED_OUTPUT_STATUS, OUTPUT_STATUS_UNKNOWN)
+            if (readArmedFallbackLocked(context)?.let { it.alarmId == alarmId && it.triggerTime == triggerTime } == true) {
+                edit.remove(KEY_V1_ARMED_OCCURRENCE)
+            }
             readLocked(context)?.let { current ->
-                if (current.alarmId == alarmId) {
+                if (current.alarmId == alarmId && current.triggerTime <= triggerTime) {
                     edit
                         .remove(KEY_SCHEMA_VERSION)
                         .remove(KEY_ALARM_ID)
@@ -562,7 +665,7 @@ object DirectBootAlarmCache {
                         .remove(KEY_TIME_LABEL)
                         .remove(KEY_PLAY_DEFAULT_SOUND)
                         .remove(KEY_VIBRATION_ENABLED)
-                        .remove(KEY_UPDATED_AT)
+                        .remove(KEY_UPDATED_AT).remove(KEY_V1_GENERATION)
                         .remove(KEY_TIMEZONE_POLICY)
                         .remove(KEY_FIXED_TIMEZONE_ID)
                 }
@@ -883,29 +986,35 @@ object DirectBootAlarmCache {
         }
 
     private fun readLocked(context: Context): DirectBootAlarmSnapshot? {
-        val prefs = prefs(context)
-        val alarmId = prefs.getLong(KEY_ALARM_ID, -1L)
-        val triggerTime = prefs.getLong(KEY_TRIGGER_TIME, 0L)
-        if (alarmId <= 0L || triggerTime <= 0L) return null
+        return try {
+            val prefs = prefs(context)
+            val alarmId = prefs.getLong(KEY_ALARM_ID, -1L)
+            val triggerTime = prefs.getLong(KEY_TRIGGER_TIME, 0L)
+            if (alarmId <= 0L || triggerTime <= 0L) return null
+            val generation = prefs.getInt(KEY_V1_GENERATION, 0).takeIf { it >= 0 } ?: return null
 
-        return DirectBootAlarmSnapshot(
-            alarmId = alarmId,
-            triggerTime = triggerTime,
-            label = prefs.getString(KEY_LABEL, "").orEmpty(),
-            timeLabel = prefs.getString(KEY_TIME_LABEL, "").orEmpty(),
-            playDefaultSound = prefs.getBoolean(KEY_PLAY_DEFAULT_SOUND, true),
-            vibrationEnabled = prefs.getBoolean(KEY_VIBRATION_ENABLED, true),
-            updatedAt = prefs.getLong(KEY_UPDATED_AT, 0L),
-            timezonePolicy = prefs.getString(
-                KEY_TIMEZONE_POLICY,
-                Alarm.TIMEZONE_POLICY_LOCAL
-            ).orEmpty(),
-            fixedTimezoneId = prefs.getString(KEY_FIXED_TIMEZONE_ID, "").orEmpty(),
-            schemaVersion = prefs.getInt(
-                KEY_SCHEMA_VERSION,
-                DirectBootAlarmSnapshot.CURRENT_SCHEMA_VERSION
+            DirectBootAlarmSnapshot(
+                alarmId = alarmId,
+                triggerTime = triggerTime,
+                label = prefs.getString(KEY_LABEL, "").orEmpty(),
+                timeLabel = prefs.getString(KEY_TIME_LABEL, "").orEmpty(),
+                playDefaultSound = prefs.getBoolean(KEY_PLAY_DEFAULT_SOUND, true),
+                vibrationEnabled = prefs.getBoolean(KEY_VIBRATION_ENABLED, true),
+                updatedAt = prefs.getLong(KEY_UPDATED_AT, 0L),
+                generation = generation,
+                timezonePolicy = prefs.getString(
+                    KEY_TIMEZONE_POLICY,
+                    Alarm.TIMEZONE_POLICY_LOCAL
+                ).orEmpty(),
+                fixedTimezoneId = prefs.getString(KEY_FIXED_TIMEZONE_ID, "").orEmpty(),
+                schemaVersion = prefs.getInt(
+                    KEY_SCHEMA_VERSION,
+                    DirectBootAlarmSnapshot.CURRENT_SCHEMA_VERSION
+                )
             )
-        )
+        } catch (_: ClassCastException) {
+            null
+        }
     }
 
     // =========================================================================
@@ -1692,6 +1801,7 @@ object DirectBootAlarmCache {
             .putBoolean(KEY_PLAY_DEFAULT_SOUND, snapshot.playDefaultSound)
             .putBoolean(KEY_VIBRATION_ENABLED, snapshot.vibrationEnabled)
             .putLong(KEY_UPDATED_AT, snapshot.updatedAt)
+            .putInt(KEY_V1_GENERATION, snapshot.generation)
             .putString(KEY_TIMEZONE_POLICY, snapshot.timezonePolicy)
             .putString(KEY_FIXED_TIMEZONE_ID, snapshot.fixedTimezoneId)
             .commit()

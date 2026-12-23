@@ -12,10 +12,14 @@ import com.sysadmindoc.alarmclock.data.repository.AlarmRepository
 import com.sysadmindoc.alarmclock.directboot.DirectBootAlarmCache
 import com.sysadmindoc.alarmclock.directboot.DirectBootAlarmService
 import com.sysadmindoc.alarmclock.domain.AlarmScheduler
+import com.sysadmindoc.alarmclock.domain.OwnerWorkIdentity
+import com.sysadmindoc.alarmclock.domain.ProductionSchedulingRouteAuthority
+import com.sysadmindoc.alarmclock.domain.ScheduleOutcome
 import com.sysadmindoc.alarmclock.service.AlarmService
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedInject
 import kotlinx.coroutines.CancellationException
+import javax.inject.Provider
 
 /**
  * Proactive fire watchdog. Enqueued [FireWatchdogPolicy.WATCHDOG_DELAY_MS] after
@@ -46,7 +50,9 @@ class FireWatchdogWorker @AssistedInject constructor(
     @Assisted workerParams: WorkerParameters,
     private val alarmRepository: AlarmRepository,
     private val preferencesManager: PreferencesManager,
-    private val alarmIncidentRepository: AlarmIncidentRepository
+    private val alarmIncidentRepository: AlarmIncidentRepository,
+    private val routeAuthority: ProductionSchedulingRouteAuthority = ProductionSchedulingRouteAuthority(),
+    private val alarmSchedulerProvider: Provider<AlarmScheduler>? = null
 ) : CoroutineWorker(context, workerParams) {
 
     override suspend fun doWork(): Result {
@@ -57,11 +63,32 @@ class FireWatchdogWorker @AssistedInject constructor(
         val expectedRestoreEpoch = inputData.getLong(KEY_EXPECTED_RESTORE_EPOCH, 0L)
         val fireId = AlarmIncidentEvent.fireIdFor(alarmId, scheduledAt)
 
+        val ownerName = inputData.getString(OwnerWorkIdentity.KEY_OWNER_WORK)
+        val ownerInstanceToken = inputData.getString(OwnerWorkIdentity.KEY_OWNER_INSTANCE_TOKEN)
+        val ownerScheduleRevision = inputData.getLong(OwnerWorkIdentity.KEY_OWNER_SCHEDULE_REVISION, 0L)
+        suspend fun currentWork(): Boolean {
+            if (!routeAuthority.isOwnerRouteActive()) return ownerName == null
+            if (ownerName == null || expectedGeneration <= 0 || expectedRestoreEpoch <= 0L) return false
+            return try {
+                val authority = alarmRepository.getAuthorityByAlarmId(alarmId)
+                val epoch = alarmRepository.database.scheduleAuthorityDao().getMetaById(1)?.restoreEpoch
+                epoch == expectedRestoreEpoch &&
+                    OwnerWorkIdentity.settledWatchdog(authority, alarmId, scheduledAt, epoch)?.ownerUniqueName() == ownerName
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                false
+            }
+        }
+        if (!currentWork()) return Result.success()
+        var refired = false
+
         // Pre-lock read (may become stale before entering per-alarm lock; re-verified below)
         alarmRepository.getById(alarmId)
         beforeWatchdogSlotLockBarrierSeam?.invoke(alarmId, scheduledAt)
 
-        return AlarmScheduler.withLegacyV1OccurrenceLock(alarmId) {
+        val result = AlarmScheduler.withLegacyV1OccurrenceLock(alarmId) {
+            if (!currentWork()) return@withLegacyV1OccurrenceLock Result.success()
             val alarm = alarmRepository.getById(alarmId)
             if (expectedGeneration > 0 && alarm != null && !alarm.isQuickAlarm && alarm.generation != expectedGeneration) {
                 recordIncident(
@@ -131,6 +158,7 @@ class FireWatchdogWorker @AssistedInject constructor(
                 return@withLegacyV1OccurrenceLock Result.success()
             }
 
+            refired = true
             val gate = outputAuthorityGateSeam ?: com.sysadmindoc.alarmclock.directboot.outputauthority.SharedOutputAuthorityGate.getInstance(context)
             var claimNonce: String? = null
             val occKey = if (gate.isEnabled) {
@@ -174,11 +202,26 @@ class FireWatchdogWorker @AssistedInject constructor(
                 scheduledAt = scheduledAt,
                 fireId = fireId,
                 restoreEpoch = expectedRestoreEpoch,
-                expectedGeneration = expectedGeneration
+                expectedGeneration = expectedGeneration,
+                ownerInstanceToken = ownerInstanceToken,
+                ownerScheduleRevision = ownerScheduleRevision
             ).apply {
                 if (claimNonce != null) {
                     putExtra(AlarmService.EXTRA_CLAIM_NONCE, claimNonce)
                 }
+            }
+            if (!currentWork()) {
+                val abortOk = if (occKey != null && claimNonce != null) {
+                    gate.abortClaim(
+                        context,
+                        occKey,
+                        claimNonce,
+                        com.sysadmindoc.alarmclock.directboot.LegacyTerminalOutcome.REJECTED_NO_OUTPUT
+                    )
+                } else {
+                    true
+                }
+                return@withLegacyV1OccurrenceLock if (abortOk) Result.success() else Result.failure()
             }
             try {
                 context.startForegroundService(startIntent)
@@ -209,7 +252,7 @@ class FireWatchdogWorker @AssistedInject constructor(
                 } catch (_: Throwable) { null }
 
                 val fallbackPosted = try {
-                    alarm != null && AlarmFullScreenFallback.post(
+                    alarm != null && currentWork() && AlarmFullScreenFallback.post(
                         context = context,
                         alarmId = alarm.id,
                         scheduledAt = scheduledAt,
@@ -256,6 +299,17 @@ class FireWatchdogWorker @AssistedInject constructor(
                 if (abortSucceeded) Result.success() else Result.failure()
             }
         }
+
+        // Owner boot and health replays skip an elapsed SET. If this occurrence is still the current one
+        // and will not ring again, nothing else would register the following occurrence.
+        // A re-fire is left alone: its dismissal registers the next one.
+        val scheduler = alarmSchedulerProvider
+        if (refired || scheduler == null || !routeAuthority.isOwnerRouteActive() || !currentWork()) return result
+        return when (scheduler.get().rescheduleAllInBatches(onlyAlarmId = alarmId).outcomes[alarmId]) {
+            null, is ScheduleOutcome.RegistrationFailed ->
+                if (runAttemptCount < MAX_ATTEMPTS) Result.retry() else Result.failure()
+            else -> result
+        }
     }
 
     private suspend fun recordIncident(
@@ -283,6 +337,7 @@ class FireWatchdogWorker @AssistedInject constructor(
         const val KEY_EXPECTED_GENERATION = "expected_generation"
         const val KEY_EXPECTED_RESTORE_EPOCH = "expected_restore_epoch"
         const val SOURCE = "FireWatchdogWorker"
+        private const val MAX_ATTEMPTS = 3
 
         fun uniqueName(alarmId: Long): String = "fire_watchdog_$alarmId"
     }

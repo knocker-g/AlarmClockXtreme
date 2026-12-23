@@ -312,16 +312,29 @@ class BootRescheduleWorker @AssistedInject constructor(
             quickAlarmScheduler?.reconcileQuickAlarms(
                 entrySource = com.sysadmindoc.alarmclock.domain.ReconcileEntrySource.SYSTEM_RECOVERY
             )
-            val batchResult = if (routeAuthority.isOwnerRouteActive() && scheduleAuthorityReconciler != null) {
-                val reconciledCount = scheduleAuthorityReconciler.reconcileBootAuthorities()
-                Log.i(TAG, "Owner route single-pass boot reconciliation completed ($reconciledCount authorities)")
-                ScheduleOutcome.BatchResult(
-                    armedCount = reconciledCount,
-                    blockedCount = 0,
-                    failedCount = 0,
-                    noArmCount = 0,
-                    outcomes = emptyMap()
+            val batchResult = if (routeAuthority.isOwnerRouteActive()) {
+                val bootstrapFailures = alarmScheduler.bootstrapMissingOwnerAuthorities()
+                val replayed = checkNotNull(scheduleAuthorityReconciler).reconcileBootBatch(
+                    alarmLookup = alarmRepository?.let { repo -> { id -> repo.getById(id) } }
                 )
+                val merged = if (bootstrapFailures.isEmpty()) {
+                    replayed
+                } else {
+                    val mergedOutcomes = linkedMapOf<Long, ScheduleOutcome>().apply {
+                        putAll(replayed.outcomes)
+                        for ((id, outcome) in bootstrapFailures) {
+                            putIfAbsent(id, outcome)
+                        }
+                    }
+                    ScheduleOutcome.BatchResult(
+                        armedCount = mergedOutcomes.values.count { it is ScheduleOutcome.Armed },
+                        blockedCount = mergedOutcomes.values.count { it is ScheduleOutcome.PermissionBlocked },
+                        failedCount = mergedOutcomes.values.count { it is ScheduleOutcome.RegistrationFailed },
+                        noArmCount = mergedOutcomes.values.count { it is ScheduleOutcome.NoArm },
+                        outcomes = mergedOutcomes
+                    )
+                }
+                merged.also { alarmScheduler.reconstructOwnerFireWatchdogs(it) }
             } else {
                 alarmScheduler.rescheduleAllInBatches(
                     forceRecalculate = forceRecalculate,
@@ -365,7 +378,8 @@ class BootRescheduleWorker @AssistedInject constructor(
                     context = applicationContext,
                     alarmRepository = repo,
                     trigger = trigger,
-                    alarmIncidentRepository = incidentRepo
+                    alarmIncidentRepository = incidentRepo,
+                    routeAuthority = routeAuthority
                 )
             }
 
@@ -398,6 +412,8 @@ class BootRescheduleWorker @AssistedInject constructor(
                     Log.e(TAG, "Holiday reconciliation exhausted max attempts ($MAX_ATTEMPTS) with pending work; returning failure")
                     Result.failure()
                 }
+            } else if (routeAuthority.isOwnerRouteActive() && batchResult.blockedCount > 0 && batchResult.failedCount == 0 && canonicalPartialFailures == 0 && !wakeConfirmRetryNeeded) {
+                Result.failure()
             } else if (batchResult.failedCount > 0 || canonicalPartialFailures > 0 || wakeConfirmRetryNeeded) {
                 if (runAttemptCount < MAX_ATTEMPTS) {
                     Log.w(
@@ -1071,16 +1087,29 @@ class BootRescheduleWorker @AssistedInject constructor(
                     }
                 }
 
-                batchResult = if (routeAuthority.isOwnerRouteActive() && scheduleAuthorityReconciler != null) {
-                    val reconciledCount = scheduleAuthorityReconciler.reconcileBootAuthorities()
-                    Log.i(TAG, "Owner route single-pass boot reconciliation completed ($reconciledCount authorities)")
-                    ScheduleOutcome.BatchResult(
-                        armedCount = reconciledCount,
-                        blockedCount = 0,
-                        failedCount = 0,
-                        noArmCount = 0,
-                        outcomes = emptyMap()
+                batchResult = if (routeAuthority.isOwnerRouteActive()) {
+                    val bootstrapFailures = alarmScheduler.bootstrapMissingOwnerAuthorities()
+                    val replayed = checkNotNull(scheduleAuthorityReconciler).reconcileBootBatch(
+                        alarmLookup = alarmRepository?.let { repo -> { id -> repo.getById(id) } }
                     )
+                    val merged = if (bootstrapFailures.isEmpty()) {
+                        replayed
+                    } else {
+                        val mergedOutcomes = linkedMapOf<Long, ScheduleOutcome>().apply {
+                            putAll(replayed.outcomes)
+                            for ((id, outcome) in bootstrapFailures) {
+                                putIfAbsent(id, outcome)
+                            }
+                        }
+                        ScheduleOutcome.BatchResult(
+                            armedCount = mergedOutcomes.values.count { it is ScheduleOutcome.Armed },
+                            blockedCount = mergedOutcomes.values.count { it is ScheduleOutcome.PermissionBlocked },
+                            failedCount = mergedOutcomes.values.count { it is ScheduleOutcome.RegistrationFailed },
+                            noArmCount = mergedOutcomes.values.count { it is ScheduleOutcome.NoArm },
+                            outcomes = mergedOutcomes
+                        )
+                    }
+                    merged.also { alarmScheduler.reconstructOwnerFireWatchdogs(it) }
                 } else {
                     alarmScheduler.rescheduleAllInBatches(
                         forceRecalculate = forceRecalculate,
@@ -1099,7 +1128,8 @@ class BootRescheduleWorker @AssistedInject constructor(
                     WakeConfirmOccurrenceStore.recoverPendingEnqueues(
                         context = applicationContext,
                         alarmRepository = alarmRepository,
-                        trigger = recoveryTriggerFor(sourceAction)
+                        trigger = recoveryTriggerFor(sourceAction),
+                        routeAuthority = routeAuthority
                     )
                 }
             }
@@ -1281,6 +1311,7 @@ class BootRescheduleWorker @AssistedInject constructor(
                     effectiveLifoElectionResult.reason.startsWith("STALE_ELECTION_"))
             val quickFailed = quickReport?.failedAlarms?.isNotEmpty() == true || quickBoundedLateFailedCount > 0
             val batchFailedCount = batchResult?.failedCount ?: 0
+            val ownerBlocked = routeAuthority.isOwnerRouteActive() && (batchResult?.blockedCount ?: 0) > 0
             val projectionFailed = projectionOutcome is AlarmScheduler.DirectBootProjectionHookOutcome.Failed
             val projectionBlocked = projectionOutcome is AlarmScheduler.DirectBootProjectionHookOutcome.Blocked
             val holidayPending = reconcileResult is com.sysadmindoc.alarmclock.data.repository.HolidayReconcileResult.PendingRetry
@@ -1295,7 +1326,7 @@ class BootRescheduleWorker @AssistedInject constructor(
                 projectionFailed ||
                 holidayPending
 
-            val isCleanCompletion = !hasRetryableFailure &&
+            val isCleanCompletion = !hasRetryableFailure && !ownerBlocked &&
                 missingRequiredDependencies.isEmpty() &&
                 !hasQuarantine &&
                 !projectionBlocked &&
@@ -1311,7 +1342,7 @@ class BootRescheduleWorker @AssistedInject constructor(
                             "batchFailed=$batchFailedCount, projectionFailed=$projectionFailed, holidayPending=$holidayPending) -> $res"
                     )
                 }
-            } else if (missingRequiredDependencies.isNotEmpty() || hasQuarantine || projectionBlocked) {
+            } else if (ownerBlocked || missingRequiredDependencies.isNotEmpty() || hasQuarantine || projectionBlocked) {
                 Log.w(
                     TAG,
                     "Canonical recovery non-clean fail-closed for $sourceAction " +

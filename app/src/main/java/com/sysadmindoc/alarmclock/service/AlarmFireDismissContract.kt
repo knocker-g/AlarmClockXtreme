@@ -218,7 +218,9 @@ object AlarmFireDismissContract {
         restoreEpoch: Long = 0L,
         isQuickAlarm: Boolean? = null,
         expectedGeneration: Int = 0,
-        issueToken: String? = null
+        issueToken: String? = null,
+        ownerInstanceToken: String? = null,
+        ownerScheduleRevision: Long = 0L
     ): Intent = Intent(context, AlarmService::class.java).apply {
         action = AlarmService.ACTION_START_ALARM
         putExtra(AlarmScheduler.EXTRA_ALARM_ID, alarmId)
@@ -235,6 +237,12 @@ object AlarmFireDismissContract {
         }
         if (!issueToken.isNullOrBlank()) {
             putExtra(AlarmScheduler.EXTRA_ISSUE_TOKEN, issueToken)
+        }
+        if (!ownerInstanceToken.isNullOrBlank()) {
+            putExtra(com.sysadmindoc.alarmclock.domain.OwnerWorkIdentity.EXTRA_OWNER_INSTANCE_TOKEN, ownerInstanceToken)
+        }
+        if (ownerScheduleRevision > 0L) {
+            putExtra(com.sysadmindoc.alarmclock.domain.OwnerWorkIdentity.EXTRA_OWNER_SCHEDULE_REVISION, ownerScheduleRevision)
         }
     }
 

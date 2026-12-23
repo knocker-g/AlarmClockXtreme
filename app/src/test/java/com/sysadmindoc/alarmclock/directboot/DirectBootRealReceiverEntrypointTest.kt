@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import com.sysadmindoc.alarmclock.data.model.Alarm
 import com.sysadmindoc.alarmclock.data.local.AlarmDatabase
 import com.sysadmindoc.alarmclock.domain.AlarmScheduler
 import com.sysadmindoc.alarmclock.receiver.AlarmReceiver
@@ -508,6 +509,28 @@ class DirectBootRealReceiverEntrypointTest {
             putExtra(DirectBootAlarmReceiver.EXTRA_PLAY_DEFAULT_SOUND, true)
             putExtra(DirectBootAlarmReceiver.EXTRA_VIBRATION_ENABLED, false)
         }
+
+        fun startsFor(intent: Intent): Int = RecordingServiceContext(ceContext).also {
+            DirectBootAlarmReceiver().onReceive(it, intent)
+        }.startedServiceIntents.size
+
+        // No stored evidence: production never arms this shape, so nothing may ring.
+        DirectBootAlarmCache.clear(ceContext)
+        assertEquals("V1 without stored evidence MUST NOT start", 0, startsFor(v1Intent))
+
+        // Successor B (same id and time, newer generation) owns the slot: old A must not ring as B.
+        val successor = Alarm(id = 801L, hour = 8, minute = 0, isEnabled = true, generation = 2)
+        DirectBootAlarmCache.saveIfEarlier(ceContext, successor, baseTime + 80_000L, baseTime)
+        val storedSuccessor = DirectBootAlarmCache.read(ceContext)
+        assertEquals("Old A MUST NOT ring for successor B", 0, startsFor(v1Intent))
+        assertEquals("Rejected A MUST leave successor B stored", storedSuccessor, DirectBootAlarmCache.read(ceContext))
+
+        DirectBootServiceTestFixture.persistPreGenerationV1Snapshot(ceContext, 801L, baseTime + 80_000L, baseTime)
+        assertEquals(
+            "V1 for a different occurrence MUST NOT start",
+            0,
+            startsFor(Intent(v1Intent).putExtra(DirectBootAlarmReceiver.EXTRA_TRIGGER_TIME, baseTime + 81_000L))
+        )
 
         val recordingCtx = RecordingServiceContext(ceContext)
         DirectBootAlarmReceiver().onReceive(recordingCtx, v1Intent)
