@@ -2526,7 +2526,12 @@ class AlarmServiceLifoOwnershipTest {
     }
 
     /** Rings one alarm while no sound can be opened, then stops it. Returns (tone while ringing, player after stop). */
-    private fun ringWithUnopenableSounds(id: Long, volume: Int = 100, systemSoundIsNone: Boolean = false) = runBlocking {
+    private fun ringWithUnopenableSounds(
+        id: Long,
+        volume: Int = 100,
+        systemSoundIsNone: Boolean = false,
+        decidedBy: String = "DEFAULT_FALLBACK_FAILED_"
+    ) = runBlocking {
         ShadowMediaPlayer.resetStaticState()
         org.robolectric.shadows.ShadowToneGenerator.reset()
         val resolver = context.contentResolver
@@ -2556,7 +2561,15 @@ class AlarmServiceLifoOwnershipTest {
                 ), 0, 1
             )
             awaitLatch(started)
-            shadowOf(android.os.Looper.getMainLooper()).idle()
+            // Media3 checks for load errors on a timer, so the paused clock must advance until the last
+            // file-based fallback has failed (or silence was chosen). Otherwise the result depends on thread timing.
+            withTimeout(10_000L) {
+                while (incidentRepository.getRecent().none { it.alarmId == id && it.reasonCode.startsWith(decidedBy) }) {
+                    ShadowLooper.idleMainLooper(10L, java.util.concurrent.TimeUnit.MILLISECONDS)
+                    delay(10L)
+                }
+            }
+            ShadowLooper.idleMainLooper()
             val field = AlarmService::class.java.getDeclaredField("alarmPlayback").apply { isAccessible = true }
             val player = field.get(service) as? AlarmPlaybackPlayer
             val tones = org.robolectric.shadows.ShadowToneGenerator.getPlayedTones().size
@@ -2584,7 +2597,7 @@ class AlarmServiceLifoOwnershipTest {
 
     @Test
     fun kno241_zeroAlarmVolume_unlockedAlarmStaysSilent() {
-        assertEquals(0, ringWithUnopenableSounds(97_142L, volume = 0).first)
+        assertEquals(0, ringWithUnopenableSounds(97_142L, volume = 0, decidedBy = "SILENT_OR_HAPTIC_ONLY").first)
     }
 
     /** ToneGenerator.release() can wait three seconds for its audio thread, so it must not run on the caller (main) thread. */
