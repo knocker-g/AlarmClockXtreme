@@ -991,13 +991,17 @@ class AlarmScheduler @Inject constructor(
         block = block
     )
 
+    private fun mainSlotMutex(alarmId: Long): Mutex {
+        val owner = scheduleAuthorityOwnerProvider?.get()
+        return owner?.let { ScheduleAuthorityOwner.sharedSlotMutexForOrNull(it, alarmId) }
+            ?: mainSlotMutexMap.computeIfAbsent(alarmId) { Mutex() }
+    }
+
     private suspend fun <T> withMainSlotLock(
         alarmId: Long,
         block: suspend () -> T
     ): T {
-        val owner = scheduleAuthorityOwnerProvider?.get()
-        val slotMutex = owner?.let { ScheduleAuthorityOwner.sharedSlotMutexForOrNull(it, alarmId) }
-            ?: mainSlotMutexMap.computeIfAbsent(alarmId) { Mutex() }
+        val slotMutex = mainSlotMutex(alarmId)
         val activeLocks = coroutineContext[ScheduleAuthorityOwner.ActiveMainSlotLockContext]
         if (activeLocks != null && activeLocks.isHeld(slotMutex)) {
             return withLegacyV1OccurrenceLock(alarmId) {
@@ -1845,7 +1849,7 @@ class AlarmScheduler @Inject constructor(
             ScheduleOutcome.Armed(sanitizedAlarm.id, triggerTime)
         }
         if (projectToDirectBoot && slotOutcome is ScheduleOutcome.Armed) {
-            replenishDirectBootV1Snapshot(replaceLater = true)
+            replenishDirectBootV1Snapshot(replaceLater = true, skipBusy = true)
             runDirectBootProjectionHook("SCHEDULE_AT")
         }
         return slotOutcome
@@ -3989,8 +3993,13 @@ class AlarmScheduler @Inject constructor(
      * or it could not ring before the first unlock. Runs under the recovery gate, outside slot locks.
      *
      * @param replaceLater also takes the slot from an expired or later alarm. A cancellation fills an empty slot only.
+     * @param skipBusy never waits for another alarm's operation. Boot and health wait, so they converge.
      */
-    private suspend fun replenishDirectBootV1Snapshot(excludedAlarmId: Long = 0L, replaceLater: Boolean = false) {
+    private suspend fun replenishDirectBootV1Snapshot(
+        excludedAlarmId: Long = 0L,
+        replaceLater: Boolean = false,
+        skipBusy: Boolean = false
+    ) {
         if (coroutineContext[ScheduleAuthorityOwner.ActiveMainSlotLockContext] != null) return
         if (!canScheduleExactAlarms()) return
         fun slotCovers(triggerTime: Long): Boolean = DirectBootAlarmCache.read(context)
@@ -4017,6 +4026,7 @@ class AlarmScheduler @Inject constructor(
 
             for (candidate in preliminaryCandidates) {
                 if (slotCovers(candidate.nextTriggerTime)) return
+                if (skipBusy && mainSlotMutex(candidate.id).isLocked) continue
 
                 val stopSearch = withMainSlotLock(candidate.id) {
                     val freshNow = System.currentTimeMillis()
