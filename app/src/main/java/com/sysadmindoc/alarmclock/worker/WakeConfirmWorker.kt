@@ -70,7 +70,9 @@ class WakeConfirmWorker @AssistedInject constructor(
     @Assisted workerParams: WorkerParameters,
     private val alarmRepository: AlarmRepository,
     private val preferencesManager: PreferencesManager,
-    private val alarmIncidentRepository: AlarmIncidentRepository
+    private val alarmIncidentRepository: AlarmIncidentRepository,
+    private val routeAuthority: com.sysadmindoc.alarmclock.domain.ProductionSchedulingRouteAuthority =
+        com.sysadmindoc.alarmclock.domain.ProductionSchedulingRouteAuthority()
 ) : CoroutineWorker(context, workerParams) {
 
     @VisibleForTesting
@@ -653,6 +655,16 @@ class WakeConfirmWorker @AssistedInject constructor(
         // skip — defeating wake confirmation for the exact use case where
         // users need it most.
         val isOneShot = !alarm.isRecurringSchedule
+        verifyOwnerWorkIdentity(alarmId, scheduledAt, isOneShot)?.let { rejectReason ->
+            recordIncident(
+                alarmId = alarmId,
+                fireId = fireId,
+                scheduledAt = scheduledAt,
+                status = AlarmIncidentEvent.STATUS_SKIPPED,
+                reasonCode = rejectReason
+            )
+            return Result.success()
+        }
         if (!alarm.isEnabled && !isOneShot) {
             if (pendingOsRefireRecovery != null) {
                 WakeConfirmOccurrenceStore.recordLegacyRefireOsScheduleFailureAttempt(
@@ -943,6 +955,17 @@ class WakeConfirmWorker @AssistedInject constructor(
             return Result.success()
         }
 
+        verifyOwnerWorkIdentity(alarmId, scheduledAt, isOneShot)?.let { rejectReason ->
+            recordIncident(
+                alarmId = alarmId,
+                fireId = fireId,
+                scheduledAt = scheduledAt,
+                status = AlarmIncidentEvent.STATUS_SKIPPED,
+                reasonCode = rejectReason
+            )
+            return Result.success()
+        }
+
         ensureChannel()
         recordIncident(
             alarmId = alarmId,
@@ -1229,6 +1252,45 @@ class WakeConfirmWorker @AssistedInject constructor(
         )
     }
 
+    private suspend fun verifyOwnerWorkIdentity(
+        alarmId: Long,
+        scheduledAt: Long,
+        isOneShot: Boolean
+    ): String? {
+        val hasAnyOwnerField = !inputData.getString(com.sysadmindoc.alarmclock.domain.OwnerWorkIdentity.KEY_OWNER_WORK).isNullOrBlank() ||
+            !inputData.getString(com.sysadmindoc.alarmclock.domain.OwnerWorkIdentity.KEY_OWNER_INSTANCE_TOKEN).isNullOrBlank() ||
+            inputData.getLong(com.sysadmindoc.alarmclock.domain.OwnerWorkIdentity.KEY_OWNER_SCHEDULE_REVISION, 0L) > 0L ||
+            inputData.getLong(com.sysadmindoc.alarmclock.domain.OwnerWorkIdentity.KEY_OWNER_RESTORE_EPOCH, 0L) > 0L
+        if (!routeAuthority.isOwnerRouteActive()) {
+            return if (hasAnyOwnerField) "WAKE_CONFIRM_OWNER_WORK_ON_LEGACY_ROUTE" else null
+        }
+        val identity = com.sysadmindoc.alarmclock.domain.OwnerWorkIdentity.fromInputData(
+            data = inputData,
+            expectedWorkType = com.sysadmindoc.alarmclock.domain.SupportingWorkType.WAKE_CONFIRM,
+            alarmIdKey = KEY_ALARM_ID
+        ) ?: return "WAKE_CONFIRM_OWNER_IDENTITY_INVALID"
+        if (identity.alarmId != alarmId) {
+            return "WAKE_CONFIRM_OWNER_IDENTITY_MISMATCH"
+        }
+        val rec = WakeConfirmOccurrenceStore.findRecord(context, alarmId, scheduledAt)
+        if (rec != null && (rec.cancelled || rec.confirmed || rec.ownerWorkName != identity.ownerUniqueName())) {
+            return "WAKE_CONFIRM_OWNER_LINEAGE_MISMATCH"
+        }
+        val (authority, metaEpoch) = try {
+            alarmRepository.getAuthorityByAlarmId(alarmId) to
+                alarmRepository.database.scheduleAuthorityDao().getMetaById(1)?.restoreEpoch
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            return "WAKE_CONFIRM_OWNER_DB_READ_FAILED"
+        }
+        return if (identity.matchesWakeConfirm(authority, metaEpoch, isOneShot, scheduledAt)) {
+            null
+        } else {
+            "WAKE_CONFIRM_OWNER_IDENTITY_STALE"
+        }
+    }
+
     private suspend fun scheduleLegacyWakeCheckRefireExactAlarmAndFinalize(
         alarm: com.sysadmindoc.alarmclock.data.model.Alarm,
         scheduledAt: Long,
@@ -1237,6 +1299,16 @@ class WakeConfirmWorker @AssistedInject constructor(
         recordedLineage: WakeConfirmOccurrenceStore.Record? = null
     ): Result {
         val alarmId = alarm.id
+        verifyOwnerWorkIdentity(alarmId, scheduledAt, !alarm.isRecurringSchedule)?.let { rejectReason ->
+            recordIncident(
+                alarmId = alarmId,
+                fireId = fireId,
+                scheduledAt = scheduledAt,
+                status = AlarmIncidentEvent.STATUS_SKIPPED,
+                reasonCode = rejectReason
+            )
+            return Result.success()
+        }
         if (isStopped) {
             val nextAttempt = WakeConfirmOccurrenceStore.recordLegacyRefireOsScheduleFailureAttempt(
                 context = context,

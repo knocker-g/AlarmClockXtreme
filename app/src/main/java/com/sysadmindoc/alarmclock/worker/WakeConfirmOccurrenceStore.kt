@@ -76,7 +76,10 @@ object WakeConfirmOccurrenceStore {
         val startExactScheduled: Boolean = false,
         val promptActivatedAtMillis: Long = 0L,
         val promptDeadlineMillis: Long = 0L,
-        val timeoutClaimedRefireCount: Int = -1
+        val timeoutClaimedRefireCount: Int = -1,
+        val ownerInstanceToken: String = "",
+        val ownerScheduleRevision: Long = 0L,
+        val ownerWorkName: String = ""
     ) {
         fun toJson(): JSONObject = JSONObject().apply {
             put("alarmId", alarmId)
@@ -129,6 +132,15 @@ object WakeConfirmOccurrenceStore {
             if (timeoutClaimedRefireCount >= 0) {
                 put("timeoutClaimedRefireCount", timeoutClaimedRefireCount)
             }
+            if (ownerInstanceToken.isNotBlank()) {
+                put("ownerInstanceToken", ownerInstanceToken)
+            }
+            if (ownerScheduleRevision > 0L) {
+                put("ownerScheduleRevision", ownerScheduleRevision)
+            }
+            if (ownerWorkName.isNotBlank()) {
+                put("ownerWorkName", ownerWorkName)
+            }
         }
 
         companion object {
@@ -164,7 +176,10 @@ object WakeConfirmOccurrenceStore {
                     json.getInt("timeoutClaimedRefireCount")
                 } else {
                     -1
-                }
+                },
+                ownerInstanceToken = json.optString("ownerInstanceToken", ""),
+                ownerScheduleRevision = json.optLong("ownerScheduleRevision", 0L),
+                ownerWorkName = json.optString("ownerWorkName", "")
             )
         }
     }
@@ -437,7 +452,10 @@ object WakeConfirmOccurrenceStore {
             0L
         },
         expectedGeneration: Int = -1,
-        restoreEpoch: Long = -1L
+        restoreEpoch: Long = -1L,
+        ownerInstanceToken: String = "",
+        ownerScheduleRevision: Long = 0L,
+        ownerWorkName: String = ""
     ): CommitResult {
         if (alarmId <= 0L || scheduledAt <= 0L) {
             return CommitResult.Failed("Invalid occurrence key ($alarmId, $scheduledAt)")
@@ -474,6 +492,9 @@ object WakeConfirmOccurrenceStore {
                 }
                 val preservedGeneration = if (existing.expectedGeneration >= 0) existing.expectedGeneration else expectedGeneration
                 val preservedEpoch = if (existing.restoreEpoch >= 0L) existing.restoreEpoch else restoreEpoch
+                val preservedOwnerToken = existing.ownerInstanceToken.ifBlank { ownerInstanceToken }
+                val preservedOwnerRev = if (existing.ownerScheduleRevision > 0L) existing.ownerScheduleRevision else ownerScheduleRevision
+                val preservedOwnerWork = existing.ownerWorkName.ifBlank { ownerWorkName }
                 if (refireCount == 0 && existing.highestClaimedRefire == 0 && !existing.enqueueConfirmed && existing.stepToken.isNotBlank()) {
                     // Retry-safe idempotent reuse of pending primary step
                     existing.copy(
@@ -481,7 +502,10 @@ object WakeConfirmOccurrenceStore {
                         oneShotDisabledAllowed = !isRecurringSchedule,
                         scheduledDueAtMillis = if (existing.scheduledDueAtMillis > 0L) existing.scheduledDueAtMillis else scheduledDueAtMillis,
                         expectedGeneration = preservedGeneration,
-                        restoreEpoch = preservedEpoch
+                        restoreEpoch = preservedEpoch,
+                        ownerInstanceToken = preservedOwnerToken,
+                        ownerScheduleRevision = preservedOwnerRev,
+                        ownerWorkName = preservedOwnerWork
                     )
                 } else if (refireCount > 0 && existing.highestClaimedRefire == refireCount && !existing.enqueueConfirmed && existing.stepToken.isNotBlank()) {
                     // Retry-safe idempotent reuse of pending refire step
@@ -490,7 +514,10 @@ object WakeConfirmOccurrenceStore {
                         oneShotDisabledAllowed = !isRecurringSchedule,
                         scheduledDueAtMillis = if (existing.scheduledDueAtMillis > 0L) existing.scheduledDueAtMillis else scheduledDueAtMillis,
                         expectedGeneration = preservedGeneration,
-                        restoreEpoch = preservedEpoch
+                        restoreEpoch = preservedEpoch,
+                        ownerInstanceToken = preservedOwnerToken,
+                        ownerScheduleRevision = preservedOwnerRev,
+                        ownerWorkName = preservedOwnerWork
                     )
                 } else if (
                     refireCount > 0 &&
@@ -520,7 +547,10 @@ object WakeConfirmOccurrenceStore {
                         startExactScheduled = false,
                         promptActivatedAtMillis = 0L,
                         promptDeadlineMillis = 0L,
-                        timeoutClaimedRefireCount = -1
+                        timeoutClaimedRefireCount = -1,
+                        ownerInstanceToken = preservedOwnerToken,
+                        ownerScheduleRevision = preservedOwnerRev,
+                        ownerWorkName = preservedOwnerWork
                     )
                 } else {
                     return CommitResult.Failed("Stale or regressed dismiss refireCount=$refireCount vs highest=${existing.highestClaimedRefire}")
@@ -546,7 +576,10 @@ object WakeConfirmOccurrenceStore {
                     scheduledDueAtMillis = scheduledDueAtMillis,
                     workRequestId = "",
                     expectedGeneration = expectedGeneration,
-                    restoreEpoch = restoreEpoch
+                    restoreEpoch = restoreEpoch,
+                    ownerInstanceToken = ownerInstanceToken,
+                    ownerScheduleRevision = ownerScheduleRevision,
+                    ownerWorkName = ownerWorkName
                 )
             }
 
@@ -1850,6 +1883,91 @@ object WakeConfirmOccurrenceStore {
     }
 
     /**
+     * Owner-scoped cancellation: cancels ONLY records matching both [alarmId] and [ownerWorkName],
+     * leaving any newer generation (B) for the same [alarmId] completely untouched.
+     * Returns the list of records that were cancelled (or empty on failure/no match).
+     */
+    fun cancelForOwnerIdentity(
+        context: Context,
+        alarmId: Long,
+        ownerWorkName: String
+    ): List<Record> {
+        if (alarmId <= 0L || ownerWorkName.isBlank()) return emptyList()
+        synchronized(DirectBootStorageLock.lock) {
+            val st = inspectDeStorageState(context)
+            if (st !is StorageState.Valid) return emptyList()
+            val cancelled = mutableListOf<Record>()
+            var changed = false
+            val nextList = st.records.map { rec ->
+                if (rec.alarmId == alarmId && rec.ownerWorkName == ownerWorkName) {
+                    val needsUpdate = !rec.cancelled || rec.pendingRefireOsScheduleCount > 0 || rec.startExactScheduled
+                    if (needsUpdate) {
+                        changed = true
+                        val updated = rec.copy(
+                            cancelled = if (!rec.confirmed) true else rec.cancelled,
+                            stepToken = "",
+                            startExactScheduled = false,
+                            pendingRefireOsScheduleCount = 0,
+                            pendingRefireScheduleAttempts = 0,
+                            pendingRefireStepToken = ""
+                        )
+                        cancelled.add(updated)
+                        updated
+                    } else {
+                        cancelled.add(rec)
+                        rec
+                    }
+                } else {
+                    rec
+                }
+            }
+            if (changed && commitAndVerify(context, nextList) != null) {
+                return emptyList()
+            }
+            return cancelled
+        }
+    }
+
+    /**
+     * Owner origin of a wake-check refire, taken only from the live lineage of the exact same
+     * occurrence. Never derived from the current authority, so a newer generation is not rebound.
+     */
+    internal fun ownerIdentityForRefire(
+        context: Context,
+        alarmId: Long,
+        scheduledAt: Long,
+        refireCount: Int
+    ): OwnerWorkIdentity? {
+        if (refireCount !in 1..WakeConfirmWorker.MAX_REFIRES) return null
+        val rec = findRecord(context, alarmId, scheduledAt) ?: return null
+        if (rec.confirmed || rec.cancelled) return null
+        return ownerIdentityFromRecord(rec)
+    }
+
+    internal fun ownerIdentityFromRecord(rec: Record): OwnerWorkIdentity? {
+        if (rec.alarmId <= 0L ||
+            rec.ownerInstanceToken.isBlank() ||
+            rec.restoreEpoch <= 0L ||
+            rec.ownerScheduleRevision <= 0L ||
+            rec.ownerWorkName.isBlank()
+        ) {
+            return null
+        }
+        val constructed = try {
+            OwnerWorkIdentity(
+                alarmId = rec.alarmId,
+                instanceToken = rec.ownerInstanceToken,
+                restoreEpoch = rec.restoreEpoch,
+                scheduleRevision = rec.ownerScheduleRevision,
+                workType = SupportingWorkType.WAKE_CONFIRM
+            )
+        } catch (_: IllegalArgumentException) {
+            return null
+        }
+        return constructed.takeIf { it.ownerUniqueName() == rec.ownerWorkName }
+    }
+
+    /**
      * Authorizes [AlarmService] start for a disabled `ONE_TIME` alarm ONLY when
      * WakeConfirm has an active, unconfirmed, uncancelled refire in progress (`1..3`).
      */
@@ -2042,6 +2160,16 @@ object WakeConfirmOccurrenceStore {
                 return false
             }
         }
+        val expectedOwnerWork = plan.inputData.getString(OwnerWorkIdentity.KEY_OWNER_WORK)?.trim().orEmpty()
+        val ownerTags = info.tags.filter { it.startsWith("acx_owner_tag_") }
+        if (expectedOwnerWork.isNotBlank()) {
+            val expectedOwnerTag = OwnerWorkIdentity.ownerWorkTag(expectedOwnerWork)
+            if (ownerTags.isEmpty() || !ownerTags.contains(expectedOwnerTag) || ownerTags.any { it != expectedOwnerTag }) {
+                return false
+            }
+        } else if (ownerTags.isNotEmpty()) {
+            return false
+        }
         return true
     }
 
@@ -2172,6 +2300,10 @@ object WakeConfirmOccurrenceStore {
             if (expectedStepToken.isNotBlank()) {
                 requestBuilder.addTag(stepTokenTag(expectedStepToken))
             }
+            val expectedOwnerWork = plan.inputData.getString(OwnerWorkIdentity.KEY_OWNER_WORK)?.trim().orEmpty()
+            if (expectedOwnerWork.isNotBlank()) {
+                requestBuilder.addTag(OwnerWorkIdentity.ownerWorkTag(expectedOwnerWork))
+            }
             val request = requestBuilder.build()
 
             val opState = try {
@@ -2224,7 +2356,9 @@ object WakeConfirmOccurrenceStore {
         context: Context,
         alarm: com.sysadmindoc.alarmclock.data.model.Alarm,
         scheduledAt: Long,
-        nowMillis: Long = System.currentTimeMillis()
+        nowMillis: Long = System.currentTimeMillis(),
+        routeAuthority: com.sysadmindoc.alarmclock.domain.ProductionSchedulingRouteAuthority =
+            com.sysadmindoc.alarmclock.domain.ProductionSchedulingRouteAuthority()
     ): Boolean = recoveryMutex.withLock {
         val candidate: Record? = synchronized(DirectBootStorageLock.lock) {
             val st = inspectDeStorageState(context) as? StorageState.Valid ?: return@synchronized null
@@ -2244,6 +2378,12 @@ object WakeConfirmOccurrenceStore {
             return@withLock false
         }
 
+        val ownerWorkIdentity = if (routeAuthority.isOwnerRouteActive()) {
+            ownerIdentityFromRecord(rec) ?: return@withLock false
+        } else {
+            null
+        }
+
         val originalDueAtMs = resolveOriginalDueAtMillis(rec, alarm) ?: return@withLock false
         val remainingDelayMs = (originalDueAtMs - nowMillis).coerceAtLeast(0L)
 
@@ -2252,7 +2392,8 @@ object WakeConfirmOccurrenceStore {
             fireId = rec.fireId.ifBlank { AlarmIncidentEvent.fireIdFor(alarm.id, rec.scheduledAt) },
             scheduledAt = rec.scheduledAt,
             refireCount = rec.highestClaimedRefire,
-            stepToken = rec.stepToken
+            stepToken = rec.stepToken,
+            ownerWorkIdentity = ownerWorkIdentity
         )
 
         val enqueueRes = enqueueAndVerifyWakeConfirmWork(
@@ -2299,7 +2440,9 @@ object WakeConfirmOccurrenceStore {
         alarmRepository: AlarmRepository,
         trigger: RecoveryTrigger,
         alarmIncidentRepository: AlarmIncidentRepository? = null,
-        nowMillis: Long = System.currentTimeMillis()
+        nowMillis: Long = System.currentTimeMillis(),
+        routeAuthority: com.sysadmindoc.alarmclock.domain.ProductionSchedulingRouteAuthority =
+            com.sysadmindoc.alarmclock.domain.ProductionSchedulingRouteAuthority()
     ): RecoveryResult = recoveryMutex.withLock {
         if (!UserManagerCompat.isUserUnlocked(context)) {
             return@withLock RecoveryResult(trigger = trigger)
@@ -2414,6 +2557,36 @@ object WakeConfirmOccurrenceStore {
                 continue
             }
 
+            val ownerWorkIdentity = if (routeAuthority.isOwnerRouteActive()) {
+                val parsedOwner = ownerIdentityFromRecord(freshValid)
+                if (parsedOwner == null) {
+                    skipped++
+                    continue
+                }
+                val ownerStillValid = try {
+                    val authority = alarmRepository.getAuthorityByAlarmId(freshValid.alarmId)
+                    val metaEpoch = alarmRepository.database.scheduleAuthorityDao().getMetaById(1)?.restoreEpoch
+                    parsedOwner.matchesWakeConfirm(
+                        authority = authority,
+                        metaEpoch = metaEpoch,
+                        isOneShot = !alarm.isRecurringSchedule,
+                        scheduledAt = freshValid.scheduledAt
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    failed++
+                    continue
+                }
+                if (!ownerStillValid) {
+                    skipped++
+                    continue
+                }
+                parsedOwner
+            } else {
+                null
+            }
+
             val originalDueAtMs = resolveOriginalDueAtMillis(freshValid, alarm)
             if (originalDueAtMs == null) {
                 failed++
@@ -2429,7 +2602,8 @@ object WakeConfirmOccurrenceStore {
                 fireId = fireId,
                 scheduledAt = freshValid.scheduledAt,
                 refireCount = freshValid.highestClaimedRefire,
-                stepToken = freshValid.stepToken
+                stepToken = freshValid.stepToken,
+                ownerWorkIdentity = ownerWorkIdentity
             )
 
             // WorkManager inspection & enqueue strictly outside DE/Room locks and off Main thread

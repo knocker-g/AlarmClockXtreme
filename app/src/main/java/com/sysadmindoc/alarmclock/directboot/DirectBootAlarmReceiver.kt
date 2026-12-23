@@ -203,6 +203,25 @@ class DirectBootAlarmReceiver : BroadcastReceiver() {
         } catch (_: Exception) {
             0L
         }
+        if (!isV2Action) {
+            val current = try {
+                DirectBootAlarmCache.read(context)
+            } catch (e: Exception) {
+                Log.w(TAG, "Cannot verify V1 fallback identity", e)
+                return
+            }
+            if (DirectBootAlarmCache.isArmedFallback(context, alarmId, triggerTime, intent.data)) {
+                // The reservation this app armed; the slot may already describe another alarm or occurrence.
+            } else if (intent.data != null) {
+                if (current == null || current.alarmId != alarmId || current.triggerTime != triggerTime ||
+                    current.schemaVersion != DirectBootAlarmSnapshot.CURRENT_SCHEMA_VERSION ||
+                    intent.data != occurrenceUri(current)) return
+            } else if (current == null || current.alarmId != alarmId ||
+                current.schemaVersion != DirectBootAlarmSnapshot.CURRENT_SCHEMA_VERSION ||
+                current.generation != 0 || current.triggerTime != triggerTime) {
+                return
+            }
+        }
         val gen = try {
             intent.getIntExtra(DirectBootV2NormalIntentIdentity.EXTRA_GENERATION, if (isV2Action) 1 else 0)
         } catch (_: Exception) {
@@ -270,7 +289,9 @@ class DirectBootAlarmReceiver : BroadcastReceiver() {
 
         val serviceIntent = Intent(context, DirectBootAlarmService::class.java).apply {
             this.action = DirectBootAlarmService.ACTION_START
-            if (isV2Action || intent.data != null) {
+            // A V1 occurrence URI was already verified above against the stored snapshot. The service
+            // reads any data URI as a V2 signal, so forwarding it would silence the V1 fallback.
+            if (isV2Action) {
                 data = intent.data
             }
             putExtra(EXTRA_ALARM_ID, alarmId)
@@ -435,6 +456,14 @@ class DirectBootAlarmReceiver : BroadcastReceiver() {
             v2DeliveryCapableProvider = { false }
         }
 
+        internal fun occurrenceUri(snapshot: DirectBootAlarmSnapshot): android.net.Uri? {
+            if (snapshot.generation <= 0) return null
+            return android.net.Uri.Builder().scheme("acx-directboot").authority("normal")
+                .appendPath("alarm").appendPath(snapshot.alarmId.toString()).appendPath("v1")
+                .appendPath(snapshot.triggerTime.toString()).appendPath(snapshot.generation.toString())
+                .build()
+        }
+
         fun pendingIntent(
             context: Context,
             snapshot: DirectBootAlarmSnapshot,
@@ -442,6 +471,7 @@ class DirectBootAlarmReceiver : BroadcastReceiver() {
         ): PendingIntent? {
             val intent = Intent(context, DirectBootAlarmReceiver::class.java).apply {
                 action = ACTION_FIRE_DIRECT_BOOT_ALARM
+                data = occurrenceUri(snapshot)
                 putExtra(EXTRA_ALARM_ID, snapshot.alarmId)
                 putExtra(EXTRA_TRIGGER_TIME, snapshot.triggerTime)
                 putExtra(EXTRA_LABEL, snapshot.label)

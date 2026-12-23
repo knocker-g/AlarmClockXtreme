@@ -24,7 +24,13 @@ class RealMainSlotApplier @Inject constructor(
             "SET" -> {
                 if (authority.lifecycle == "DISABLED") return false
                 val triggerMillis = authority.desiredTriggerMillis?.takeIf { it > 0L } ?: return false
-                alarmScheduler.applyRawOsSet(authority.alarmId, triggerMillis)
+                AlarmScheduler.withOwnerSetIdentity(
+                    instanceToken = authority.instanceToken.takeIf { it.isNotBlank() },
+                    scheduleRevision = authority.scheduleRevision.takeIf { it > 0L } ?: 0L,
+                    restoreEpoch = authority.restoreEpoch
+                ) {
+                    alarmScheduler.applyRawOsSet(authority.alarmId, triggerMillis)
+                }
             }
             "CANCEL" -> {
                 alarmScheduler.applyRawOsCancel(authority.alarmId)

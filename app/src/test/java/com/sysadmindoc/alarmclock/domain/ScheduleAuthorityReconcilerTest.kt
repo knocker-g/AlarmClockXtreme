@@ -195,4 +195,39 @@ class ScheduleAuthorityReconcilerTest {
         assertEquals("SETTLED", authorityDao.getAuthorityByAlarmId(99L)?.reconcileState)
         assertEquals(listOf("SET_$futureTarget"), fakeOsSlot)
     }
+
+    @Test
+    fun bootSeparatesPastTargetsFromArmedSlots() = runBlocking {
+        val future = System.currentTimeMillis() + 600_000L
+        authorityDao.insertAuthority(initialSettled.copy(desiredTriggerMillis = future))
+        authorityDao.insertAuthority(initialUnreconciled.copy(desiredTriggerMillis = 1L))
+        val batch = reconciler.reconcileBootBatch()
+        assertEquals(2, batch.totalProcessed)
+        assertEquals(1, batch.armedCount)
+        assertEquals(1, batch.noArmCount)
+        assertEquals(ScheduleOutcome.Armed(43L, future), batch.outcomes[43L])
+        assertEquals(ScheduleOutcome.NoArm(42L, "PAST_TRIGGER"), batch.outcomes[42L])
+        assertEquals(listOf("SET_$future"), fakeOsSlot)
+    }
+
+    @Test
+    fun bootDoesNotCountPermissionFailuresUnknownOrCancelAsArmed() = runBlocking {
+        val route = mockk<ProductionSchedulingRouteAuthority>()
+        io.mockk.every { route.isOwnerRouteActive() } returns true
+        val owner = mockk<ScheduleAuthorityOwner>()
+        authorityDao.insertAuthority(initialSettled)
+        authorityDao.insertAuthority(initialSettled.copy(alarmId = 44L))
+        authorityDao.insertAuthority(initialSettled.copy(alarmId = 45L, desiredOperation = "CANCEL", desiredTriggerMillis = null))
+        coEvery { owner.replayBootOsOperation(43L) } returns OwnerResult.PermissionBlocked(1L)
+        coEvery { owner.replayBootOsOperation(44L) } returns OwnerResult.OutcomeUnknown(1L, IllegalStateException())
+        coEvery { owner.replayBootOsOperation(45L) } returns OwnerResult.OsAccepted(1L, initialSettled.actionKey)
+        val batch = ScheduleAuthorityReconciler(authorityDao, owner, route).reconcileBootBatch()
+        assertEquals(0, batch.armedCount)
+        assertEquals(1, batch.blockedCount)
+        assertEquals(1, batch.failedCount)
+        assertEquals(1, batch.noArmCount)
+        assertTrue(batch.outcomes[43L] is ScheduleOutcome.PermissionBlocked)
+        assertTrue(batch.outcomes[44L] is ScheduleOutcome.RegistrationFailed)
+        assertEquals(ScheduleOutcome.NoArm(45L, "CANCELLED"), batch.outcomes[45L])
+    }
 }

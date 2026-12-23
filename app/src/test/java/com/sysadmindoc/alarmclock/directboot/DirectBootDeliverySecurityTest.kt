@@ -367,6 +367,7 @@ class DirectBootDeliverySecurityTest {
             putExtra(DirectBootAlarmReceiver.EXTRA_VIBRATION_ENABLED, true)
         }
 
+        DirectBootServiceTestFixture.persistPreGenerationV1Snapshot(ceContext, 501L, baseTime + 50_000L, baseTime)
         val capturingContext = CapturingContext(ceContext)
         DirectBootAlarmReceiver().onReceive(capturingContext, v1Intent)
 

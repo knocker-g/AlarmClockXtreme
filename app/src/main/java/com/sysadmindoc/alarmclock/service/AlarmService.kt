@@ -117,6 +117,9 @@ class AlarmService : Service() {
     @Inject lateinit var weatherRepository: WeatherRepository
     @Inject lateinit var calendarRepository: CalendarRepository
     @Inject lateinit var quickAlarmScheduler: com.sysadmindoc.alarmclock.domain.QuickAlarmScheduler
+    @Inject lateinit var routeAuthority: com.sysadmindoc.alarmclock.domain.ProductionSchedulingRouteAuthority
+
+    private val activeOwnerOrigins = ConcurrentHashMap<AlarmGeneration, OwnerWorkIdentity>()
 
     private fun resolveQuickAlarmScheduler(): com.sysadmindoc.alarmclock.domain.QuickAlarmScheduler {
         return if (::quickAlarmScheduler.isInitialized) {
@@ -124,6 +127,47 @@ class AlarmService : Service() {
         } else {
             com.sysadmindoc.alarmclock.domain.QuickAlarmScheduler(this, repository)
         }
+    }
+
+    private fun resolveRouteAuthority(): com.sysadmindoc.alarmclock.domain.ProductionSchedulingRouteAuthority {
+        return if (::routeAuthority.isInitialized) {
+            routeAuthority
+        } else {
+            com.sysadmindoc.alarmclock.domain.ProductionSchedulingRouteAuthority()
+        }
+    }
+
+    private fun recordIncomingOwnerOrigin(startGen: AlarmGeneration, intent: Intent) {
+        if (activeOwnerOrigins.size > 64) {
+            activeOwnerOrigins.clear()
+        }
+        val instanceToken = intent.getStringExtra(OwnerWorkIdentity.EXTRA_OWNER_INSTANCE_TOKEN)?.trim().orEmpty()
+        val scheduleRevision = intent.getLongExtra(OwnerWorkIdentity.EXTRA_OWNER_SCHEDULE_REVISION, 0L)
+        val restoreEpoch = intent.getLongExtra(AlarmScheduler.EXTRA_RESTORE_EPOCH, 0L)
+        if (startGen.alarmId > 0L && instanceToken.isNotBlank() && scheduleRevision > 0L && restoreEpoch > 0L) {
+            try {
+                activeOwnerOrigins[startGen] = OwnerWorkIdentity(
+                    alarmId = startGen.alarmId,
+                    instanceToken = instanceToken,
+                    restoreEpoch = restoreEpoch,
+                    scheduleRevision = scheduleRevision,
+                    workType = SupportingWorkType.FIRE_WATCHDOG
+                )
+            } catch (_: IllegalArgumentException) {
+                activeOwnerOrigins.remove(startGen)
+            }
+        } else {
+            activeOwnerOrigins.remove(startGen)
+        }
+    }
+
+    private fun findOwnerOrigin(alarmId: Long, scheduledAt: Long, fireId: String = ""): OwnerWorkIdentity? {
+        if (fireId.isNotBlank()) {
+            activeOwnerOrigins[AlarmGeneration(alarmId, scheduledAt, fireId)]?.let { return it }
+        }
+        return activeOwnerOrigins.entries.firstOrNull { (gen, _) ->
+            gen.alarmId == alarmId && gen.scheduledAt == scheduledAt
+        }?.value
     }
 
     sealed class CanonicalUiActionEvent {
@@ -1039,6 +1083,7 @@ class AlarmService : Service() {
                         )
 
                         if (currentGen == null) {
+                            recordIncomingOwnerOrigin(startGen, intent)
                             admitNewStartSync(
                                 startGen = startGen,
                                 incomingWakeConfirmRefireCount = incomingWakeConfirmRefireCount,
@@ -1110,6 +1155,7 @@ class AlarmService : Service() {
                                                 Log.i(TAG, "Aborting deferred ADMIT_NEW for $startGen: recheck=$recheck")
                                                 return@launch
                                             }
+                                            recordIncomingOwnerOrigin(startGen, intent)
                                             admitNewStartSync(
                                                 startGen = startGen,
                                                 incomingWakeConfirmRefireCount = incomingWakeConfirmRefireCount,
@@ -3404,35 +3450,57 @@ class AlarmService : Service() {
             }
             val stillCurrent = currentGeneration()?.matches(startGen) == true
             val validGeneration = alarm.isQuickAlarm || alarm.generation > 0
+            val ownerRouteActive = resolveRouteAuthority().isOwnerRouteActive()
+            val guardianOwner = if (ownerRouteActive) {
+                activeOwnerOrigins[startGen]
+                    ?.takeIf { it.alarmId == alarm.id && it.restoreEpoch == restoreEpoch }
+                    ?.forWorkType(SupportingWorkType.GUARDIAN)
+            } else {
+                null
+            }
+            val ownerIdentitySatisfied = !ownerRouteActive || guardianOwner != null
             if (stillCurrent &&
                 startGen.isValid &&
                 restoreEpoch > 0L &&
                 validGeneration &&
-                sanitisedGuardianPhone != null
+                sanitisedGuardianPhone != null &&
+                ownerIdentitySatisfied
             ) {
                 val guardianDelay = alarm.guardianDelaySec.coerceAtLeast(30).toLong()
-                val guardianData = workDataOf(
-                    com.sysadmindoc.alarmclock.worker.GuardianWorker.KEY_ALARM_ID to alarm.id,
-                    com.sysadmindoc.alarmclock.worker.GuardianWorker.KEY_SCHEDULED_AT to startGen.scheduledAt,
-                    com.sysadmindoc.alarmclock.worker.GuardianWorker.KEY_ALARM_FIRE_ID to startGen.fireId,
-                    com.sysadmindoc.alarmclock.worker.GuardianWorker.KEY_EXPECTED_GENERATION to (
+                val guardianDataBuilder = androidx.work.Data.Builder()
+                    .putLong(com.sysadmindoc.alarmclock.worker.GuardianWorker.KEY_ALARM_ID, alarm.id)
+                    .putLong(com.sysadmindoc.alarmclock.worker.GuardianWorker.KEY_SCHEDULED_AT, startGen.scheduledAt)
+                    .putString(com.sysadmindoc.alarmclock.worker.GuardianWorker.KEY_ALARM_FIRE_ID, startGen.fireId)
+                    .putInt(
+                        com.sysadmindoc.alarmclock.worker.GuardianWorker.KEY_EXPECTED_GENERATION,
                         if (!alarm.isQuickAlarm && alarm.generation > 0) alarm.generation else 0
-                        ),
-                    com.sysadmindoc.alarmclock.worker.GuardianWorker.KEY_EXPECTED_RESTORE_EPOCH to restoreEpoch,
-                    com.sysadmindoc.alarmclock.worker.GuardianWorker.KEY_GUARDIAN_PHONE to sanitisedGuardianPhone,
-                    com.sysadmindoc.alarmclock.worker.GuardianWorker.KEY_ALARM_LABEL to alarm.label
-                )
-                val guardianRequest = OneTimeWorkRequestBuilder<com.sysadmindoc.alarmclock.worker.GuardianWorker>()
+                    )
+                    .putLong(com.sysadmindoc.alarmclock.worker.GuardianWorker.KEY_EXPECTED_RESTORE_EPOCH, restoreEpoch)
+                    .putString(com.sysadmindoc.alarmclock.worker.GuardianWorker.KEY_GUARDIAN_PHONE, sanitisedGuardianPhone)
+                    .putString(com.sysadmindoc.alarmclock.worker.GuardianWorker.KEY_ALARM_LABEL, alarm.label)
+                val requestBuilder = OneTimeWorkRequestBuilder<com.sysadmindoc.alarmclock.worker.GuardianWorker>()
                     .setInitialDelay(guardianDelay, TimeUnit.SECONDS)
-                    .setInputData(guardianData)
-                    .addTag(com.sysadmindoc.alarmclock.worker.GuardianWorker.alarmTag(alarm.id))
-                    .build()
-                WorkManager.getInstance(applicationContext).enqueueUniqueWork(
+                val uniqueName = if (guardianOwner != null) {
+                    guardianDataBuilder
+                        .putString(OwnerWorkIdentity.KEY_OWNER_WORK, guardianOwner.ownerUniqueName())
+                        .putString(OwnerWorkIdentity.KEY_OWNER_INSTANCE_TOKEN, guardianOwner.instanceToken)
+                        .putLong(OwnerWorkIdentity.KEY_OWNER_SCHEDULE_REVISION, guardianOwner.scheduleRevision)
+                        .putLong(OwnerWorkIdentity.KEY_OWNER_RESTORE_EPOCH, guardianOwner.restoreEpoch)
+                    requestBuilder.addTag(OwnerWorkIdentity.ownerWorkTag(guardianOwner.ownerUniqueName()))
+                    guardianOwner.ownerUniqueName()
+                } else {
+                    requestBuilder.addTag(com.sysadmindoc.alarmclock.worker.GuardianWorker.alarmTag(alarm.id))
                     OwnerWorkIdentity.occurrenceUniqueName(
                         alarm.id,
                         startGen.scheduledAt,
                         SupportingWorkType.GUARDIAN
-                    ),
+                    )
+                }
+                val guardianRequest = requestBuilder
+                    .setInputData(guardianDataBuilder.build())
+                    .build()
+                WorkManager.getInstance(applicationContext).enqueueUniqueWork(
+                    uniqueName,
                     ExistingWorkPolicy.KEEP,
                     guardianRequest
                 )
@@ -4754,6 +4822,7 @@ class AlarmService : Service() {
                             fireId = startGen.fireId,
                             scheduledAt = startGen.scheduledAt
                         )
+                        startBuiltInAlarmTone(alarm, startGen, fallbackToken)
                         true
                     }
                     prepareAsync()
@@ -4778,6 +4847,39 @@ class AlarmService : Service() {
                 fireId = startGen.fireId,
                 scheduledAt = startGen.scheduledAt
             )
+            startBuiltInAlarmTone(alarm, startGen, fallbackToken)
+        }
+    }
+
+    /**
+     * Neither the configured nor the system sound could be opened, for example right after the first unlock,
+     * before the media scan registered it. Published as the current player, so gain and stop work as usual.
+     */
+    private fun startBuiltInAlarmTone(alarm: Alarm, startGen: AlarmGeneration, token: PlaybackAttemptToken) {
+        if (!isPlaybackOwnerStillCurrent() || !isBuiltInAlarmToneAllowed(contentResolver)) return
+        val playback = ToneAlarmPlaybackPlayer()
+        if (!playbackAuthority.publishPlaybackIfActive(currentGeneration(), token) { alarmPlayback = playback }) return
+        try {
+            if (alarm.overrideSystemVolume) {
+                setConfiguredAlarmStreamVolume(alarm, token)
+            }
+            playbackRampGain = 1f
+            applyPlaybackGain()
+            updateAlarmMediaSessionState(PlaybackState.STATE_PLAYING)
+            Log.w(TAG, "No alarm sound could be opened; using the built-in tone for alarm ${startGen.alarmId}")
+            recordIncidentAsync(
+                type = AlarmIncidentEvent.TYPE_AUDIO,
+                status = AlarmIncidentEvent.STATUS_SUCCEEDED,
+                reasonCode = "DEFAULT_FALLBACK_STARTED",
+                source = "AlarmService",
+                alarmId = startGen.alarmId,
+                fireId = startGen.fireId,
+                scheduledAt = startGen.scheduledAt
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to start the built-in alarm tone", e)
+            playback.stopAndRelease()
+            if (alarmPlayback === playback) alarmPlayback = null
         }
     }
 
@@ -5314,13 +5416,31 @@ class AlarmService : Service() {
                     val refireAtSnooze = currentWakeConfirmRefireCount
                     currentWakeConfirmRefireCount = 0
                     if (acceptedGen.alarmId > 0L && acceptedGen.scheduledAt > 0L) {
-                        WorkManager.getInstance(applicationContext).cancelUniqueWork(
-                            OwnerWorkIdentity.occurrenceUniqueName(
+                        if (resolveRouteAuthority().isOwnerRouteActive()) {
+                            val ownerWakeWorkName = findOwnerOrigin(
                                 acceptedGen.alarmId,
                                 acceptedGen.scheduledAt,
-                                SupportingWorkType.WAKE_CONFIRM
+                                acceptedGen.fireId
+                            )?.forWorkType(SupportingWorkType.WAKE_CONFIRM)?.ownerUniqueName()
+                                ?: withContext(Dispatchers.IO) {
+                                    WakeConfirmOccurrenceStore.findRecord(
+                                        this@AlarmService,
+                                        acceptedGen.alarmId,
+                                        acceptedGen.scheduledAt
+                                    )?.ownerWorkName
+                                }
+                            if (!ownerWakeWorkName.isNullOrBlank()) {
+                                WorkManager.getInstance(applicationContext).cancelUniqueWork(ownerWakeWorkName)
+                            }
+                        } else {
+                            WorkManager.getInstance(applicationContext).cancelUniqueWork(
+                                OwnerWorkIdentity.occurrenceUniqueName(
+                                    acceptedGen.alarmId,
+                                    acceptedGen.scheduledAt,
+                                    SupportingWorkType.WAKE_CONFIRM
+                                )
                             )
-                        )
+                        }
                         withContext(Dispatchers.IO) {
                             WakeConfirmOccurrenceStore.cancelOccurrence(
                                 this@AlarmService,
@@ -5970,12 +6090,47 @@ class AlarmService : Service() {
         val dismissNowMs = System.currentTimeMillis()
         val delayMinutes = alarm.wakeConfirmDelayMinutes.coerceAtLeast(1).toLong()
         val scheduledDueAtMillis = dismissNowMs + delayMinutes * 60_000L
+        val ownerRouteActive = resolveRouteAuthority().isOwnerRouteActive()
+        val wakeConfirmOwner = if (ownerRouteActive) {
+            // A wake-check refire intent carries no Owner extras; its origin is the DE lineage
+            // that this same occurrence committed on its first dismiss.
+            val origin = findOwnerOrigin(alarm.id, scheduledAt, fireId)
+                ?: withContext(Dispatchers.IO) {
+                    WakeConfirmOccurrenceStore.ownerIdentityForRefire(
+                        context = this@AlarmService,
+                        alarmId = alarm.id,
+                        scheduledAt = scheduledAt,
+                        refireCount = refireCount
+                    )
+                }
+            if (origin == null || origin.alarmId != alarm.id) {
+                Log.w(TAG, "Aborting Owner WakeConfirm scheduling for alarm=${alarm.id} scheduledAt=$scheduledAt: unprovable owner origin")
+                recordIncidentAsync(
+                    type = AlarmIncidentEvent.TYPE_WAKE_CONFIRM,
+                    status = AlarmIncidentEvent.STATUS_SKIPPED,
+                    reasonCode = "WAKE_CONFIRM_ENQUEUE_UNPROVABLE_IDENTITY",
+                    source = "AlarmService",
+                    alarmId = alarm.id,
+                    fireId = fireId,
+                    scheduledAt = scheduledAt
+                )
+                return
+            }
+            origin.forWorkType(SupportingWorkType.WAKE_CONFIRM)
+        } else {
+            null
+        }
         val commitResult = withContext(Dispatchers.IO) {
             val epochResult = WakeConfirmOccurrenceStore.readRestoreEpoch(repository.database)
             val restoreEpoch = when (epochResult) {
                 is WakeConfirmOccurrenceStore.RestoreEpochReadResult.Present -> epochResult.epoch
                 WakeConfirmOccurrenceStore.RestoreEpochReadResult.Absent -> 0L
                 is WakeConfirmOccurrenceStore.RestoreEpochReadResult.ReadError -> -1L
+            }
+            if (wakeConfirmOwner != null && restoreEpoch != wakeConfirmOwner.restoreEpoch) {
+                return@withContext WakeConfirmOccurrenceStore.CommitResult.Failed(
+                    "Owner restoreEpoch mismatch ($restoreEpoch vs ${wakeConfirmOwner.restoreEpoch})"
+                )
             }
             val expectedGeneration = alarm.generation.takeIf { !alarm.isQuickAlarm && it > 0 } ?: 0
             WakeConfirmOccurrenceStore.commitDismissLineage(
@@ -5990,7 +6145,10 @@ class AlarmService : Service() {
                 delayMinutes = delayMinutes,
                 scheduledDueAtMillis = scheduledDueAtMillis,
                 expectedGeneration = expectedGeneration,
-                restoreEpoch = restoreEpoch
+                restoreEpoch = restoreEpoch,
+                ownerInstanceToken = wakeConfirmOwner?.instanceToken.orEmpty(),
+                ownerScheduleRevision = wakeConfirmOwner?.scheduleRevision ?: 0L,
+                ownerWorkName = wakeConfirmOwner?.ownerUniqueName().orEmpty()
             )
         }
         if (commitResult !is WakeConfirmOccurrenceStore.CommitResult.Committed) {
@@ -6015,6 +6173,76 @@ class AlarmService : Service() {
         val effectiveDueAtMs = WakeConfirmOccurrenceStore.resolveOriginalDueAtMillis(committedRecord, alarm)
             ?: scheduledDueAtMillis
         val effectiveFireId = committedRecord.fireId.ifBlank { fireId }
+
+        if (wakeConfirmOwner != null) {
+            val plan = AlarmPostDismissController.wakeConfirmationPlan(
+                alarm = alarm,
+                fireId = effectiveFireId,
+                scheduledAt = scheduledAt,
+                refireCount = refireCount,
+                stepToken = stepToken,
+                ownerWorkIdentity = wakeConfirmOwner
+            )
+            val delayMs = (effectiveDueAtMs - System.currentTimeMillis()).coerceAtLeast(0L)
+            val enqRes = WakeConfirmOccurrenceStore.enqueueAndVerifyWakeConfirmWork(
+                context = applicationContext,
+                alarmId = alarm.id,
+                scheduledAt = scheduledAt,
+                plan = plan,
+                initialDelayMs = delayMs,
+                policy = ExistingWorkPolicy.KEEP,
+                reuseExistingIfPresent = true,
+                expectedWorkRequestIdString = committedRecord.workRequestId
+            )
+            val verifiedWorkId = when (enqRes) {
+                is WakeConfirmOccurrenceStore.EnqueueVerificationResult.Enqueued -> enqRes.workRequestId
+                is WakeConfirmOccurrenceStore.EnqueueVerificationResult.Reused -> enqRes.workRequestId
+                is WakeConfirmOccurrenceStore.EnqueueVerificationResult.Failed -> {
+                    Log.w(TAG, "Owner WakeConfirm WorkManager enqueue failed for (${alarm.id}, $scheduledAt): ${enqRes.reason}")
+                    recordIncidentAsync(
+                        type = AlarmIncidentEvent.TYPE_WAKE_CONFIRM,
+                        status = AlarmIncidentEvent.STATUS_FAILED,
+                        reasonCode = "WAKE_CONFIRM_OWNER_ENQUEUE_FAILED",
+                        source = "AlarmService",
+                        alarmId = alarm.id,
+                        fireId = effectiveFireId,
+                        scheduledAt = scheduledAt
+                    )
+                    return
+                }
+            }
+            val confirmResult = withContext(Dispatchers.IO) {
+                WakeConfirmOccurrenceStore.markEnqueueConfirmed(
+                    context = this@AlarmService,
+                    alarmId = alarm.id,
+                    scheduledAt = scheduledAt,
+                    stepToken = stepToken,
+                    workRequestId = verifiedWorkId
+                )
+            }
+            if (confirmResult !is WakeConfirmOccurrenceStore.CommitResult.Committed) {
+                recordIncidentAsync(
+                    type = AlarmIncidentEvent.TYPE_WAKE_CONFIRM,
+                    status = AlarmIncidentEvent.STATUS_FAILED,
+                    reasonCode = "WAKE_CONFIRM_ENQUEUE_CONFIRM_COMMIT_FAILED",
+                    source = "AlarmService",
+                    alarmId = alarm.id,
+                    fireId = effectiveFireId,
+                    scheduledAt = scheduledAt
+                )
+                return
+            }
+            recordIncidentAsync(
+                type = AlarmIncidentEvent.TYPE_WAKE_CONFIRM,
+                status = AlarmIncidentEvent.STATUS_REQUESTED,
+                reasonCode = "WAKE_CONFIRM_SCHEDULED",
+                source = "AlarmService",
+                alarmId = alarm.id,
+                fireId = effectiveFireId,
+                scheduledAt = scheduledAt
+            )
+            return
+        }
 
         if (!AlarmScheduler.canScheduleExactAlarms(this@AlarmService)) {
             Log.w(
@@ -8110,13 +8338,31 @@ class AlarmService : Service() {
         val refireAtSnooze = currentWakeConfirmRefireCount
         currentWakeConfirmRefireCount = 0
         if (incomingGen.alarmId > 0L && incomingGen.scheduledAt > 0L) {
-            WorkManager.getInstance(applicationContext).cancelUniqueWork(
-                OwnerWorkIdentity.occurrenceUniqueName(
+            if (resolveRouteAuthority().isOwnerRouteActive()) {
+                val ownerWakeWorkName = findOwnerOrigin(
                     incomingGen.alarmId,
                     incomingGen.scheduledAt,
-                    SupportingWorkType.WAKE_CONFIRM
+                    incomingGen.fireId
+                )?.forWorkType(SupportingWorkType.WAKE_CONFIRM)?.ownerUniqueName()
+                    ?: withContext(Dispatchers.IO) {
+                        WakeConfirmOccurrenceStore.findRecord(
+                            this@AlarmService,
+                            incomingGen.alarmId,
+                            incomingGen.scheduledAt
+                        )?.ownerWorkName
+                    }
+                if (!ownerWakeWorkName.isNullOrBlank()) {
+                    WorkManager.getInstance(applicationContext).cancelUniqueWork(ownerWakeWorkName)
+                }
+            } else {
+                WorkManager.getInstance(applicationContext).cancelUniqueWork(
+                    OwnerWorkIdentity.occurrenceUniqueName(
+                        incomingGen.alarmId,
+                        incomingGen.scheduledAt,
+                        SupportingWorkType.WAKE_CONFIRM
+                    )
                 )
-            )
+            }
             withContext(Dispatchers.IO) {
                 WakeConfirmOccurrenceStore.cancelOccurrence(
                     this@AlarmService,
@@ -10001,6 +10247,28 @@ class AlarmService : Service() {
                 alarmId = alarmId,
                 scheduledAt = scheduledAt.coerceAtLeast(0L)
             )
+            return
+        }
+        if (resolveRouteAuthority().isOwnerRouteActive()) {
+            val matchingKeys = activeOwnerOrigins.keys.filter { gen ->
+                gen.alarmId == alarmId && (scheduledAt <= 0L || gen.scheduledAt == scheduledAt)
+            }
+            for (gen in matchingKeys) {
+                val origin = activeOwnerOrigins[gen] ?: continue
+                try {
+                    wm.cancelUniqueWork(origin.forWorkType(SupportingWorkType.GUARDIAN).ownerUniqueName())
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to cancel Owner Guardian work for alarmId=$alarmId scheduledAt=${gen.scheduledAt}", e)
+                    recordIncidentAsync(
+                        type = com.sysadmindoc.alarmclock.worker.GuardianWorker.INCIDENT_TYPE_GUARDIAN,
+                        status = AlarmIncidentEvent.STATUS_FAILED,
+                        reasonCode = "GUARDIAN_OWNER_CANCEL_FAILED_${e.javaClass.simpleName}",
+                        source = "AlarmService",
+                        alarmId = alarmId,
+                        scheduledAt = gen.scheduledAt
+                    )
+                }
+            }
             return
         }
         if (scheduledAt > 0L) {

@@ -687,6 +687,8 @@ class InactiveG3PhaseBIntegrationTest {
             putExtra(DirectBootAlarmReceiver.EXTRA_PLAY_DEFAULT_SOUND, true)
             putExtra(DirectBootAlarmReceiver.EXTRA_VIBRATION_ENABLED, false)
         }
+        com.sysadmindoc.alarmclock.directboot.DirectBootServiceTestFixture
+            .persistPreGenerationV1Snapshot(ceContext, 203L, baseTime + 40_000L, baseTime)
         val legacyCtx = RecordingServiceContext(ceContext)
         DirectBootAlarmReceiver().onReceive(legacyCtx, v1Intent)
         assertEquals(1, legacyCtx.startedServiceIntents.size)
