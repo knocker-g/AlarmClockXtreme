@@ -587,6 +587,8 @@ class Kno245ReconcilerHardeningTest {
     fun ownerSlot_returnsToTheEarliestSettledAlarmAfterAnotherAlarmFired() = runBlocking {
         val rig = LostReservationRig(trigger = minutesAgo(0), daily = true)
         val morning = minutesAgo(0) + 28_800_000L
+        // This device has already evaluated its alarms in this zone; without that record the first run evaluates all.
+        context.getSharedPreferences("app_prefs", 0).edit().putString("schedule_zone_applied", java.time.ZoneId.systemDefault().id).commit()
         seedMorning(morning)
         rig.health()
         DirectBootAlarmCache.clear(context)
@@ -732,13 +734,24 @@ class Kno245ReconcilerHardeningTest {
         assertMovedOnce(rig)
     }
 
-    /** Alarms made before the ledger existed have no row, and no release ever wrote the local marker. */
+    /**
+     * Alarms made before the ledger existed have no row. They are admitted only under a valid local marker;
+     * P6-D removed its automatic creation, because an absent marker cannot be told from a lost one.
+     */
     @Test
     fun legacyAlarmWithoutALedgerRow_isAdmittedAndKeepsItsOwnNextTime() {
         val rig = LostReservationRig(daily = true)
+        // This device has already evaluated its alarms in this zone; without that record the first run evaluates all.
+        context.getSharedPreferences("app_prefs", 0).edit().putString("schedule_zone_applied", java.time.ZoneId.systemDefault().id).commit()
         val skippedAhead = rig.target + 86_400_000L
         sql("DELETE FROM schedule_authority")
         sql("UPDATE alarms SET nextTriggerTime = $skippedAhead WHERE id = 201")
+        assertEquals(ListenableWorker.Result.retry(), rig.boot())
+        assertEquals("Without a marker nothing is armed", emptyList<Long>(), rig.osTriggers())
+        val written = com.sysadmindoc.alarmclock.data.local.LocalIncarnationMarkerStore(context).writeMarker(
+            com.sysadmindoc.alarmclock.data.local.LocalMarkerPayload(incarnationId = "known-incarnation", completionState = CompletionState.COMPLETE)
+        )
+        assertTrue(written is com.sysadmindoc.alarmclock.data.local.LocalMarkerWriteResult.Success)
         assertEquals(ListenableWorker.Result.success(), rig.boot())
         assertMovedOnce(rig, skippedAhead)
     }

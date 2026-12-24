@@ -43,6 +43,9 @@ class CalendarAutoAlarmWorkerTest {
     private lateinit var repository: AlarmRepository
     private lateinit var scheduler: AlarmScheduler
     private lateinit var preferencesManager: PreferencesManager
+    private val weather = mockk<WeatherRepository>(relaxed = true)
+    private val routes = mockk<CommuteRouteRepository>(relaxed = true)
+    private val history = mockk<CommuteHistoryStore>(relaxed = true)
 
     @Before
     fun setUp() {
@@ -213,6 +216,49 @@ class CalendarAutoAlarmWorkerTest {
             AppSettings(calendarAutoAlarmEnabled = enabled)
     }
 
+    /** KNO-76: the forecast never moves an alarm time, even with a buffer that an older version stored. */
+    @Test
+    fun `a stored weather buffer and a snow forecast do not move the auto-alarm`() = runBlocking {
+        val tomorrow = java.time.LocalDate.now().plusDays(1)
+        coEvery { preferencesManager.getCurrentSettings() } returns AppSettings(
+            calendarAutoAlarmEnabled = true,
+            calendarAutoAlarmMinutesBefore = 60,
+            calendarCommuteAwareEnabled = true,
+            calendarCommuteWeatherExtraMinutes = 30
+        )
+        val snow = com.sysadmindoc.alarmclock.data.remote.WeatherResponse(
+            current = null, hourly = null, currentUnits = null,
+            daily = mockk(relaxed = true) {
+                io.mockk.every { time } returns listOf(tomorrow.toString())
+                io.mockk.every { weatherCode } returns listOf(75)
+            }
+        )
+        assertEquals("the forecast is one that used to count", true, com.sysadmindoc.alarmclock.domain.CommuteAlarmPolicy.isDegradingWeather(snow, tomorrow))
+        coEvery { weather.getCachedWeather(any(), any()) } returns snow
+        coEvery { routes.estimateTransitMinutes(any(), any(), any(), any(), any()) } returns kotlin.Result.failure(IllegalStateException("no key"))
+        coEvery { history.estimate(any(), any(), any()) } returns null
+        coEvery { repository.getAll() } returns emptyList()
+        shadowOf(context as Application).grantPermissions(Manifest.permission.READ_CALENDAR)
+        OneEventCalendar.beginMs = tomorrow.atTime(10, 0).atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+        org.robolectric.Robolectric.setupContentProvider(OneEventCalendar::class.java, android.provider.CalendarContract.AUTHORITY)
+
+        assertEquals(Result.success(), worker().doWork())
+
+        coVerify(exactly = 1) { repository.save(match { it.hour == 9 && it.minute == 0 && it.specificDate == tomorrow.toString() }) }
+    }
+
+    class OneEventCalendar : android.content.ContentProvider() {
+        override fun onCreate() = true
+        override fun query(uri: android.net.Uri, projection: Array<String>?, selection: String?, args: Array<String>?, order: String?): android.database.Cursor =
+            android.database.MatrixCursor(projection!!).apply { addRow(arrayOf<Any>(beginMs, "standup", 0, "Station")) }
+        override fun getType(uri: android.net.Uri): String? = null
+        override fun insert(uri: android.net.Uri, values: android.content.ContentValues?): android.net.Uri? = null
+        override fun delete(uri: android.net.Uri, selection: String?, args: Array<String>?) = 0
+        override fun update(uri: android.net.Uri, values: android.content.ContentValues?, selection: String?, args: Array<String>?) = 0
+
+        companion object { var beginMs = 0L }
+    }
+
     private fun auto(id: Long) = Alarm(
         id = id,
         hour = 6,
@@ -237,9 +283,9 @@ class CalendarAutoAlarmWorkerTest {
                         preferencesManager = preferencesManager,
                         repository = repository,
                         scheduler = scheduler,
-                        weatherRepository = mockk<WeatherRepository>(relaxed = true),
-                        commuteRouteRepository = mockk<CommuteRouteRepository>(relaxed = true),
-                        commuteHistoryStore = mockk<CommuteHistoryStore>(relaxed = true)
+                        weatherRepository = weather,
+                        commuteRouteRepository = routes,
+                        commuteHistoryStore = history
                     )
                 }
             )

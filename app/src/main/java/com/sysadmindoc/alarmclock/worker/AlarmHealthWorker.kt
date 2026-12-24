@@ -26,6 +26,7 @@ import com.sysadmindoc.alarmclock.directboot.DirectBootEventConsumerEngine
 import com.sysadmindoc.alarmclock.directboot.DirectBootUnlockReceiver
 import com.sysadmindoc.alarmclock.domain.AlarmScheduler
 import com.sysadmindoc.alarmclock.domain.ScheduleAuthorityReconciler
+import com.sysadmindoc.alarmclock.domain.fencing
 import com.sysadmindoc.alarmclock.service.AlarmService
 import com.sysadmindoc.alarmclock.util.ManufacturerCompat
 import dagger.assisted.Assisted
@@ -49,7 +50,7 @@ class AlarmHealthWorker @AssistedInject constructor(
                 val admission = alarmScheduler.bootstrapMissingOwnerAuthorities(moveStaleTargets = !skipReschedule)
                 val replayed = scheduleAuthorityReconciler.reconcilePendingBatch(
                     repairSettled = !skipReschedule,
-                    alarmLookup = { id -> alarmRepository.getById(id) }
+                    alarmLookup = admission.fencing(alarmRepository)
                 )
                 replayed.withAdmissionOutcomes(admission)
                     .also { alarmScheduler.reconstructOwnerFireWatchdogs(it) }

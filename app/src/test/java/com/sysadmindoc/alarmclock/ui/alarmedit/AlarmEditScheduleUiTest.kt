@@ -172,6 +172,31 @@ class AlarmEditScheduleUiTest {
         composeTestRule.onNodeWithText(context.getString(R.string.alarm_edit_page_schedule)).assertIsDisplayed()
     }
 
+    /** P6-D: a stored timing setting is named with a way to clear it; nothing is changed by showing it. */
+    @Test
+    fun unsupportedTimingNotice_clearsOnlyOnTheUsersTap() {
+        val smart = androidx.compose.runtime.mutableStateOf(true)
+        val weather = androidx.compose.runtime.mutableStateOf(0)
+        val clear = context.getString(R.string.alarm_edit_unsupported_timing_clear)
+        composeTestRule.setContent {
+            androidx.compose.foundation.layout.Column {
+                UnsupportedTimingNotice(smart.value, weather.value, onClearSmartAlarm = { smart.value = false }, onClearWeatherEarly = { weather.value = 0 })
+            }
+        }
+        composeTestRule.onNodeWithText(context.getString(R.string.alarm_edit_unsupported_smart)).assertIsDisplayed()
+        assertTrue(smart.value)
+        composeTestRule.onNodeWithText(clear).performClick()
+        composeTestRule.waitForIdle()
+        assertEquals(false, smart.value)
+        composeTestRule.onNodeWithText(clear).assertDoesNotExist()
+        weather.value = 15
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText(context.getString(R.string.alarm_edit_unsupported_weather)).assertIsDisplayed()
+        composeTestRule.onNodeWithText(clear).performClick()
+        composeTestRule.waitForIdle()
+        assertEquals(0, weather.value)
+    }
+
     // 3. Schedule page title and subtitle correctly localized
     @Test
     fun test3_schedulePageTitleAndSubtitle_areCorrectlyLocalized() {

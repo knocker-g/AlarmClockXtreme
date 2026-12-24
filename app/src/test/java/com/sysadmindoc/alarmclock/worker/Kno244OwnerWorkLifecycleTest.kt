@@ -264,6 +264,8 @@ class Kno244OwnerWorkLifecycleTest {
             routeAuthority = ownerRoute
         )
 
+        // This device has already evaluated its alarms in this zone; without that record the first run evaluates all.
+        context.getSharedPreferences("app_prefs", 0).edit().putString("schedule_zone_applied", java.time.ZoneId.systemDefault().id).commit()
         // Pre-unlock fallbacks armed at LOCKED_BOOT: 42's own, a newer generation, and another alarm
         val am = context.getSystemService(Context.ALARM_SERVICE) as android.app.AlarmManager
         fun fallback(id: Long, gen: Int, flag: Int) = com.sysadmindoc.alarmclock.directboot.DirectBootAlarmReceiver.pendingIntent(

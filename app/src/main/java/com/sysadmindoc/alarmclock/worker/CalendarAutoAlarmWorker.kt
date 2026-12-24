@@ -19,7 +19,6 @@ import com.sysadmindoc.alarmclock.data.model.Alarm
 import com.sysadmindoc.alarmclock.data.local.CommuteHistoryStore
 import com.sysadmindoc.alarmclock.data.preferences.AppSettings
 import com.sysadmindoc.alarmclock.data.preferences.PreferencesManager
-import com.sysadmindoc.alarmclock.data.remote.WeatherResponse
 import com.sysadmindoc.alarmclock.data.repository.AlarmRepository
 import com.sysadmindoc.alarmclock.data.repository.CommuteRouteRepository
 import com.sysadmindoc.alarmclock.data.repository.WeatherRepository
@@ -65,7 +64,7 @@ class CalendarAutoAlarmWorker @AssistedInject constructor(
     private val preferencesManager: PreferencesManager,
     private val repository: AlarmRepository,
     private val scheduler: AlarmScheduler,
-    private val weatherRepository: WeatherRepository,
+    @Suppress("UNUSED_PARAMETER") weatherRepository: WeatherRepository,
     private val commuteRouteRepository: CommuteRouteRepository,
     private val commuteHistoryStore: CommuteHistoryStore
 ) : CoroutineWorker(context, workerParams) {
@@ -258,7 +257,6 @@ class CalendarAutoAlarmWorker @AssistedInject constructor(
         ))
     } else {
         val eventDate = Instant.ofEpochMilli(event.startMs).atZone(ZoneId.systemDefault()).toLocalDate()
-        val weather = loadWeather(settings)
         val liveRouteDurationMinutes = commuteRouteRepository.estimateTransitMinutes(
             apiKey = settings.googleRoutesApiKey,
             originLatitude = settings.lastKnownLatitude,
@@ -287,9 +285,10 @@ class CalendarAutoAlarmWorker @AssistedInject constructor(
             baseLeadMinutes = baseLeadMinutes,
             routeDurationMinutes = liveRouteDurationMinutes ?: learnedEstimate?.minutes,
             baselineCommuteMinutes = settings.calendarCommuteBaselineMinutes,
-            weatherExtraMinutes = settings.calendarCommuteWeatherExtraMinutes,
+            // KNO-76: the forecast never moves an alarm time; the stored buffer is kept as data only.
+            weatherExtraMinutes = 0,
             forecastDate = eventDate,
-            weather = weather
+            weather = null
         ), usedLearnedEstimate = learnedEstimate != null)
     }
 
@@ -297,23 +296,6 @@ class CalendarAutoAlarmWorker @AssistedInject constructor(
         val adjustment: com.sysadmindoc.alarmclock.domain.CommuteAlarmAdjustment,
         val usedLearnedEstimate: Boolean = false
     )
-
-    private suspend fun loadWeather(settings: AppSettings): WeatherResponse? {
-        val haveLocation = settings.lastKnownLatitude != 0.0 || settings.lastKnownLongitude != 0.0
-        return weatherRepository.getCachedWeather(
-            latitude = settings.lastKnownLatitude.takeIf { haveLocation },
-            longitude = settings.lastKnownLongitude.takeIf { haveLocation }
-        )
-            ?: if (haveLocation) {
-                weatherRepository.getWeather(
-                    settings.lastKnownLatitude,
-                    settings.lastKnownLongitude,
-                    settings.temperatureUnit
-                ).getOrNull()?.response
-            } else {
-                null
-            }
-    }
 
     private data class CalEvent(val startMs: Long, val title: String, val location: String)
 

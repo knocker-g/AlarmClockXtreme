@@ -151,8 +151,6 @@
     <string name="firing_location_locked">Location locked</string>
     <string name="firing_dismiss_locked">Dismiss locked</string>
     <string name="firing_bypass_in_seconds">Bypass in %1$ds</string>
-    <string name="firing_weather_fallback">weather</string>
-    <string name="firing_weather_early">Fired early: %1$s</string>
     <string name="firing_weather_summary">%1$s %2$s</string>
     <string name="firing_wakeup_check">Wake-up check</string>
     <string name="firing_left_saved_place">Left saved place</string>
@@ -713,8 +711,9 @@
     <string name="alarm_edit_shift_dupont_description">4 nights, 3 off, 3 days, 1 off, 3 nights, 3 off, 4 days, 7 off.</string>
     <string name="alarm_edit_shift_pitman_description">2 on, 2 off, 3 on, 2 off, 2 on, 3 off.</string>
     <string name="alarm_edit_shift_default_description">Custom shift pattern.</string>
-    <string name="alarm_edit_weather_early">Weather early fire</string>
-    <string name="alarm_edit_weather_early_hint">Fire this alarm earlier when snow, freezing rain, or ice is forecast. Uses cached weather data.</string>
+    <string name="alarm_edit_unsupported_smart">A smart alarm window from an earlier version is still stored. It no longer runs, and it keeps this alarm out of the upcoming schedule.</string>
+    <string name="alarm_edit_unsupported_weather">A weather lead from an earlier version is still stored. It no longer has any effect: this alarm rings at its set time.</string>
+    <string name="alarm_edit_unsupported_timing_clear">Turn off (then save)</string>
     <string name="alarm_edit_early_dismiss">Early dismiss window</string>
     <string name="alarm_edit_early_dismiss_hint">Allows a deliberate early skip from the upcoming-alarm notification before the ring begins.</string>
     <string name="alarm_edit_wifi_dismiss_ssid">Wi-Fi dismiss SSID (connect to this network to dismiss)</string>
@@ -811,18 +810,15 @@
     <string name="settings_meeting_lead_time">Meeting lead time</string>
     <string name="settings_meeting_lead_description">How early the Calendar alarm fires before the first meeting.</string>
     <string name="settings_commute_aware">Commute-aware auto-alarm</string>
-    <string name="settings_commute_aware_description">For first meetings with a location, add transit/weather buffer before the calendar lead time.</string>
+    <string name="settings_commute_aware_description">For first meetings with a location, add a transit buffer before the calendar lead time.</string>
     <string name="settings_normal_commute">Normal commute</string>
     <string name="settings_use_lead_time">Use lead time</string>
     <string name="settings_use_meeting_lead">Use meeting lead time</string>
     <string name="settings_normal_commute_description">Route estimates above this baseline shift the auto-alarm earlier.</string>
-    <string name="settings_weather_buffer">Bad-weather buffer</string>
-    <string name="settings_weather_buffer_description">Added when the event day forecast has snow, ice, storms, or heavy precipitation.</string>
-    <string name="settings_no_weather_buffer">No weather buffer</string>
     <string name="settings_routes_api_key">Google Routes API key</string>
     <string name="settings_routes_api_placeholder">Optional for transit ETA</string>
     <string name="settings_commute_fallback">Offline commute fallback</string>
-    <string name="settings_commute_fallback_description">After three successful route estimates, failures can use a conservative 45-day on-device history plus the weather buffer.</string>
+    <string name="settings_commute_fallback_description">After three successful route estimates, failures can use a conservative 45-day on-device history.</string>
     <string name="settings_commute_history">Learned commute history</string>
     <string name="settings_clear">Clear</string>
     <string name="settings_commute_history_description">Stores only hashed route keys and up to eight recent durations per route on this device; locations are excluded from support bundles.</string>
@@ -2380,10 +2376,6 @@
         <item quantity="one">%1$d minute before alarm</item>
         <item quantity="other">%1$d minutes before alarm</item>
     </plurals>
-    <plurals name="alarm_edit_minutes_earlier">
-        <item quantity="one">%1$d minute earlier</item>
-        <item quantity="other">%1$d minutes earlier</item>
-    </plurals>
     <plurals name="alarm_list_stats_fired">
         <item quantity="one">Fired %1$d time</item>
         <item quantity="other">Fired %1$d times</item>
@@ -2691,6 +2683,7 @@
     <string name="upcoming_timeline_reconciling">Updating upcoming schedule…</string>
     <string name="upcoming_timeline_stale">Reconciling with system state…</string>
     <string name="upcoming_timeline_needs_repair">One or more alarms need attention</string>
+    <string name="upcoming_timeline_repair_action">Edit alarm</string>
     <string name="upcoming_timeline_no_current_alarms">Alarms without future rings (%1$d)</string>
     <string name="upcoming_timeline_disabled_alarms">Disabled alarms (%1$d)</string>
     <string name="upcoming_timeline_badge_holiday_skip">Holiday: Skipped</string>

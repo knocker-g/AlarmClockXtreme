@@ -53,6 +53,9 @@ class ScheduleAuthorityBootstrapAdapter @Inject constructor(
     companion object {
         private const val TAG = "ScheduleAuthorityBootstrapAdapter"
 
+        /** A stored weather lead does not count: it is kept as data and the alarm rings at its own time. */
+        internal fun hasUnsupportedTiming(alarm: Alarm): Boolean = alarm.smartAlarmEnabled
+
         fun computeDefinitionRevision(alarm: Alarm): Long {
             val content = "${alarm.id}:${alarm.hour}:${alarm.minute}:${alarm.repeatDays}:${alarm.label}:${alarm.ringtoneUri}:${alarm.scheduleKind}:${alarm.canonicalHolidayPolicy()}"
             return (content.hashCode().toLong() and 0x7FFFFFFFFFFFFFFFL).coerceAtLeast(1L)
@@ -99,9 +102,10 @@ class ScheduleAuthorityBootstrapAdapter @Inject constructor(
             }
         }
 
-        // Policy Quarantine for unsupported configurations (Weather lead, SmartWake window, Hue pre-wake)
-        if (initialAlarm.weatherEarlyMinutes > 0 || initialAlarm.smartAlarmEnabled || initialAlarm.hueEnabled) {
-            Log.w(TAG, "Alarm ${initialAlarm.id} uses unsupported policy (WeatherLead/SmartWake/Hue); QUARANTINING for safety")
+        // Policy Quarantine for settings that define when the alarm rings (SmartWake window).
+        // Hue sunrise never moves the main alarm and has no runtime in this edition, so it does not block.
+        if (hasUnsupportedTiming(initialAlarm)) {
+            Log.w(TAG, "Alarm ${initialAlarm.id} uses unsupported policy (SmartWake); QUARANTINING for safety")
             return BootstrapDecision.QUARANTINE
         }
 

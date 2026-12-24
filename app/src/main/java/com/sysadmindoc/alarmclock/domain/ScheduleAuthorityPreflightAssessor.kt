@@ -19,6 +19,18 @@ enum class AlarmCohortClassification {
     UNKNOWN
 }
 
+/** Why an enabled alarm needs the user before the Owner route may take over. */
+enum class CutoverAlarmIssue(val repairableInAlarmEdit: Boolean) {
+    /** A smart alarm window is still stored; it can be cleared in the alarm editor. */
+    SMART_TIMING(true),
+
+    /** The alarm is older than the ledger and nothing durable proves its origin, so no row may be created. */
+    NO_AUTHORITY_EVIDENCE(false)
+}
+
+/** [schedulable]: false when the Owner could not arm this alarm at all, true when only the listed feature is unsupported. */
+data class CutoverAlarmFinding(val issues: Set<CutoverAlarmIssue>, val schedulable: Boolean)
+
 data class CutoverReadinessReport(
     val totalAlarmCount: Int,
     val enabledAlarmCount: Int,
@@ -29,7 +41,8 @@ data class CutoverReadinessReport(
     val legacyBypassesReachable: Boolean,
     val cutoverReady: Boolean,
     val blockerReasons: List<String>,
-    val classifications: Map<Long, AlarmCohortClassification>
+    val classifications: Map<Long, AlarmCohortClassification>,
+    val findings: Map<Long, CutoverAlarmFinding> = emptyMap()
 )
 
 /**
@@ -49,6 +62,14 @@ class ScheduleAuthorityPreflightAssessor @Inject constructor(
     companion object {
         private const val TAG = "ScheduleAuthorityPreflightAssessor"
 
+        private val SAVED_TOKEN = Regex("auth_(\\d+)_gen_(\\d+)_[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+
+        /** The full form that saving and restoring write; a matching prefix alone proves nothing. */
+        internal fun isSavedWithAlarm(token: String, alarm: com.sysadmindoc.alarmclock.data.model.Alarm): Boolean {
+            val (id, generation) = SAVED_TOKEN.matchEntire(token)?.destructured ?: return false
+            return id.toLongOrNull() == alarm.id && (generation.toIntOrNull() ?: 0) in 1..alarm.generation
+        }
+
         const val BLOCKER_LEGACY_WRITER_REACHABLE = "LEGACY_WRITER_REACHABLE"
         const val BLOCKER_OS_REGISTRATION_UNPROVEN = "OS_REGISTRATION_UNPROVEN"
         const val BLOCKER_PENDING_RECONCILIATION = "PENDING_RECONCILING"
@@ -64,6 +85,7 @@ class ScheduleAuthorityPreflightAssessor @Inject constructor(
         val allAlarms = alarmRepository.getAll()
         val classifications = mutableMapOf<Long, AlarmCohortClassification>()
         val blockerReasons = mutableSetOf<String>()
+        val findings = mutableMapOf<Long, CutoverAlarmFinding>()
 
         var enabledCount = 0
         var ownerReadyCount = 0
@@ -90,6 +112,18 @@ class ScheduleAuthorityPreflightAssessor @Inject constructor(
 
             enabledCount++
 
+            val authority = authorityDao.getAuthorityByAlarmId(alarm.id)
+            // A row saved together with its alarm proves the alarm by itself; only later rows rely on the marker.
+            val createdWithAlarm = authority != null && verifiedRestoreEpoch != null && verifiedRestoreEpoch > 0L &&
+                authority.restoreEpoch == verifiedRestoreEpoch && isSavedWithAlarm(authority.instanceToken, alarm)
+            if (!alarm.isQuickAlarm) {
+                val issues = buildSet {
+                    if (alarm.smartAlarmEnabled) add(CutoverAlarmIssue.SMART_TIMING)
+                    if (authority == null && currentLocalId.isNullOrBlank()) add(CutoverAlarmIssue.NO_AUTHORITY_EVIDENCE)
+                }
+                if (issues.isNotEmpty()) findings[alarm.id] = CutoverAlarmFinding(issues, schedulable = authority != null)
+            }
+
             // Check active session
             val isFiring = (persistedActiveId == alarm.id && persistedState == "FIRING") ||
                            (memoryActiveSnapshot != null && memoryActiveSnapshot.alarmId == alarm.id && memoryActiveSnapshot.state == "FIRING")
@@ -104,7 +138,7 @@ class ScheduleAuthorityPreflightAssessor @Inject constructor(
             }
 
             // Check missing evidence / restore epoch / incarnation
-            if (verifiedRestoreEpoch == null || currentLocalId.isNullOrBlank()) {
+            if (verifiedRestoreEpoch == null || (currentLocalId.isNullOrBlank() && !createdWithAlarm)) {
                 classifications[alarm.id] = AlarmCohortClassification.UNKNOWN
                 unknownCount++
                 blockerReasons.add(BLOCKER_UNEXPOSED_AUTHORITY)
@@ -112,7 +146,6 @@ class ScheduleAuthorityPreflightAssessor @Inject constructor(
             }
 
             // Check authority row in DB
-            val authority = authorityDao.getAuthorityByAlarmId(alarm.id)
             if (authority == null) {
                 classifications[alarm.id] = AlarmCohortClassification.UNKNOWN
                 unknownCount++
@@ -133,7 +166,7 @@ class ScheduleAuthorityPreflightAssessor @Inject constructor(
             }
 
             // Check policy unsupported features
-            if (alarm.weatherEarlyMinutes > 0 || alarm.smartAlarmEnabled || alarm.hueEnabled) {
+            if (ScheduleAuthorityBootstrapAdapter.hasUnsupportedTiming(alarm)) {
                 classifications[alarm.id] = AlarmCohortClassification.QUARANTINED
                 quarantinedCount++
                 blockerReasons.add(BLOCKER_UNSUPPORTED_SCHEDULING_POLICY)
@@ -141,7 +174,7 @@ class ScheduleAuthorityPreflightAssessor @Inject constructor(
             }
 
             // Validate authority identity
-            if (authority.instanceToken != currentLocalId ||
+            if ((!createdWithAlarm && authority.instanceToken != currentLocalId) ||
                 authority.restoreEpoch != verifiedRestoreEpoch ||
                 authority.definitionRevision != expectedDefRev ||
                 authority.lifecycle != expectedLifecycle ||
@@ -188,7 +221,8 @@ class ScheduleAuthorityPreflightAssessor @Inject constructor(
             legacyBypassesReachable = legacyBypassesReachable,
             cutoverReady = isReady,
             blockerReasons = blockerReasons.toList().sorted(),
-            classifications = classifications
+            classifications = classifications,
+            findings = findings
         )
     }
 }

@@ -59,7 +59,7 @@ cd AlarmClockXtreme
 | Shareable Alarms | Share a single alarm as an `acx://alarm?data=` link; imports open a review screen, stay disabled, and can strip private references before saving |
 | Early Dismiss | Skip upcoming alarm from the persistent notification |
 | Calendar Auto-Alarm | Keeps one reusable alarm shifted before tomorrow's first timed calendar event |
-| Commute-Aware Auto-Alarm | Optional event-location commute buffer uses Google Routes transit ETA when you supply a key, and falls back to no-key bad-weather buffers |
+| Commute-Aware Auto-Alarm | Optional event-location commute buffer uses Google Routes transit ETA when you supply a key; the forecast never moves the alarm |
 | Manual Alarm Order | Drag alarms into a custom list order that persists across app restarts, backup, and restore |
 | Wear OS Tile + Complication | Shows the next alarm on the watch tile and compatible watch faces; the tile also exposes skip controls before fire and snooze/dismiss controls while ringing and honors the public-label privacy setting |
 
