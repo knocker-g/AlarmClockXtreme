@@ -12,11 +12,13 @@ data class UnreservedAlarm(val alarmId: Long, val hour: Int, val minute: Int, va
 /**
  * @param unknown the alarms could not even be read, so none of them can be confirmed
  * @param announced the user was already alerted with a sound about everything in this state
+ * @param exhausted the automatic attempts for everything in this state are used up
  */
 data class ReservationAlertState(
     val alarms: List<UnreservedAlarm> = emptyList(),
     val unknown: Boolean = false,
-    val announced: Boolean = false
+    val announced: Boolean = false,
+    val exhausted: Boolean = false
 ) {
     val isEmpty: Boolean get() = alarms.isEmpty() && !unknown
 
@@ -36,6 +38,7 @@ object ReservationAlerts {
     private const val KEY = "unreserved_alarms"
     private const val UNKNOWN = "?"
     private const val ANNOUNCED = "!"
+    private const val EXHAUSTED = "#"
 
     /** Outcomes that say nothing about the reservation: the attempt was refused before it looked at the alarm. */
     private val UNDECIDED = setOf("RESTORE_PREPARED_FENCE")
@@ -92,21 +95,27 @@ object ReservationAlerts {
     /** Everything in the current state was announced; only a new failure may sound again. */
     @Synchronized
     fun markAnnounced(context: Context): ReservationAlertState = load(context).let { before ->
-        if (before.isEmpty) before else store(context, before, before.copy(announced = true), keepAnnounced = true)
+        if (before.isEmpty) before else store(context, before, before.copy(announced = true))
+    }
+
+    /** The automatic attempts are used up. It counts until something new fails or everything is reserved. */
+    @Synchronized
+    fun markExhausted(context: Context): ReservationAlertState = load(context).let { before ->
+        if (before.isEmpty) before else store(context, before, before.copy(exhausted = true))
     }
 
     private fun store(
         context: Context,
         before: ReservationAlertState,
-        changed: ReservationAlertState,
-        keepAnnounced: Boolean = false
+        changed: ReservationAlertState
     ): ReservationAlertState {
         val known = before.alarms.map { it.alarmId }.toSet()
         val somethingNew = changed.unknown && !before.unknown || changed.alarms.any { it.alarmId !in known }
-        val after = changed.copy(announced = changed.announced && !changed.isEmpty && (keepAnnounced || !somethingNew))
+        val same = !changed.isEmpty && !somethingNew
+        val after = changed.copy(announced = changed.announced && same, exhausted = changed.exhausted && same)
         if (after != before) {
             val raw = after.alarms.map { "${it.alarmId},${it.hour},${it.minute},${if (it.needsPermission) 1 else 0}" } +
-                listOfNotNull(UNKNOWN.takeIf { after.unknown }, ANNOUNCED.takeIf { after.announced })
+                listOfNotNull(UNKNOWN.takeIf { after.unknown }, ANNOUNCED.takeIf { after.announced }, EXHAUSTED.takeIf { after.exhausted })
             // The in-memory state counts for this process even when the disk refuses the write.
             prefs(context).edit().apply { if (raw.isEmpty()) remove(KEY) else putString(KEY, raw.joinToString(";")) }.commit()
             mutableState.value = after
@@ -116,13 +125,13 @@ object ReservationAlerts {
 
     private fun read(context: Context): ReservationAlertState {
         val parts = runCatching { prefs(context).getString(KEY, null) }.getOrNull().orEmpty().split(';').filter { it.isNotBlank() }
-        val entries = parts.filter { it != ANNOUNCED }
+        val entries = parts.filter { it != ANNOUNCED && it != EXHAUSTED }
         val alarms = entries.mapNotNull { part ->
             val n = part.split(',').mapNotNull { it.toLongOrNull() }
             if (n.size == 4 && n[1] in 0..23 && n[2] in 0..59) UnreservedAlarm(n[0], n[1].toInt(), n[2].toInt(), n[3] == 1L) else null
         }
         // An entry that cannot be read still means that something was not reserved.
-        return ReservationAlertState(alarms, unknown = alarms.size != entries.size, announced = ANNOUNCED in parts)
+        return ReservationAlertState(alarms, unknown = alarms.size != entries.size, announced = ANNOUNCED in parts, exhausted = EXHAUSTED in parts)
     }
 
     private fun prefs(context: Context) = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)

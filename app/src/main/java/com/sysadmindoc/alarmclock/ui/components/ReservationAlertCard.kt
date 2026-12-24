@@ -73,7 +73,7 @@ internal fun ReservationAlertContent(
     AppSurfaceCard(modifier = modifier.fillMaxWidth().testTag("reservation-alert")) {
         AppInlineNotice(
             title = stringResource(R.string.reservation_alert_title),
-            message = ReservationAlertNotifier.message(LocalContext.current, state),
+            message = ReservationAlertNotifier.message(LocalContext.current, state, retrying),
             icon = Icons.Default.Warning,
             color = AccentRed,
             modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
