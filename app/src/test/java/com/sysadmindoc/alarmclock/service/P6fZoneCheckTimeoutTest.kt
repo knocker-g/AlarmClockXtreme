@@ -16,7 +16,6 @@ import com.sysadmindoc.alarmclock.data.repository.AlarmEventRepository
 import com.sysadmindoc.alarmclock.directboot.outputauthority.SharedOutputAuthorityGate
 import com.sysadmindoc.alarmclock.domain.P6eRig
 import com.sysadmindoc.alarmclock.domain.ScheduleAuthorityOwner
-import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
 import java.time.Duration
@@ -106,7 +105,8 @@ class P6fZoneCheckTimeoutTest {
             preferencesManager = rig.prefs
             outputAuthorityGate = SharedOutputAuthorityGate(bootCount = 10L, processSessionToken = "p6f").apply { isEnabled = false }
             webhookService = mockk(relaxed = true)
-            wearNextAlarmBridge = mockk(relaxed = true) { coEvery { publishAlarmFiring(any()) } answers { rang += firstArg<Alarm>().id } }
+            wearNextAlarmBridge = mockk(relaxed = true)
+            testBeforeAudioStartHook = { AlarmService.activeAlarm.get()?.let { active -> rang += active.alarmId } }
             dismissActionExecutor = mockk(relaxed = true)
             weatherRepository = mockk(relaxed = true)
             calendarRepository = mockk(relaxed = true)
@@ -179,6 +179,25 @@ class P6fZoneCheckTimeoutTest {
             repeat(300) { tick() }
             assertFalse("The time of the left zone must not ring", rings(id))
             assertEquals(listOf(rig.alarm(id).nextTriggerTime), rig.os()[id])
+        } finally {
+            controller.destroy()
+        }
+    }
+
+    /** Also without any zone change, the sound does not wait for a record that cannot be written yet. */
+    @Test
+    fun databaseLocked_soundStartsAtOnce() = runBlocking<Unit> {
+        val (id, due) = dueNow()
+        occupy(database = true)
+        val controller = service()
+        try {
+            controller.get().onStartCommand(startIntent(rig.alarm(id), due), 0, 1)
+            val after = waitUntil("sound while the database is locked") { rings(id) }
+            assertTrue("Waited $after ms", after < 3_900L)
+            release.complete(Unit)
+            holder!!.join()
+            // Nothing is lost: the records are written afterwards.
+            waitUntil("records") { rig.incidents.getRecent(50).any { it.alarmId == id && it.reasonCode == "ALARM_NOTIFICATION_POSTED" } }
         } finally {
             controller.destroy()
         }
