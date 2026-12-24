@@ -313,28 +313,12 @@ class BootRescheduleWorker @AssistedInject constructor(
                 entrySource = com.sysadmindoc.alarmclock.domain.ReconcileEntrySource.SYSTEM_RECOVERY
             )
             val batchResult = if (routeAuthority.isOwnerRouteActive()) {
-                val bootstrapFailures = alarmScheduler.bootstrapMissingOwnerAuthorities()
+                val admission = alarmScheduler.bootstrapMissingOwnerAuthorities()
                 val replayed = checkNotNull(scheduleAuthorityReconciler).reconcileBootBatch(
                     alarmLookup = alarmRepository?.let { repo -> { id -> repo.getById(id) } }
                 )
-                val merged = if (bootstrapFailures.isEmpty()) {
-                    replayed
-                } else {
-                    val mergedOutcomes = linkedMapOf<Long, ScheduleOutcome>().apply {
-                        putAll(replayed.outcomes)
-                        for ((id, outcome) in bootstrapFailures) {
-                            putIfAbsent(id, outcome)
-                        }
-                    }
-                    ScheduleOutcome.BatchResult(
-                        armedCount = mergedOutcomes.values.count { it is ScheduleOutcome.Armed },
-                        blockedCount = mergedOutcomes.values.count { it is ScheduleOutcome.PermissionBlocked },
-                        failedCount = mergedOutcomes.values.count { it is ScheduleOutcome.RegistrationFailed },
-                        noArmCount = mergedOutcomes.values.count { it is ScheduleOutcome.NoArm },
-                        outcomes = mergedOutcomes
-                    )
-                }
-                merged.also { alarmScheduler.reconstructOwnerFireWatchdogs(it) }
+                replayed.withAdmissionOutcomes(admission)
+                    .also { alarmScheduler.reconstructOwnerFireWatchdogs(it) }
             } else {
                 alarmScheduler.rescheduleAllInBatches(
                     forceRecalculate = forceRecalculate,
@@ -1088,28 +1072,12 @@ class BootRescheduleWorker @AssistedInject constructor(
                 }
 
                 batchResult = if (routeAuthority.isOwnerRouteActive()) {
-                    val bootstrapFailures = alarmScheduler.bootstrapMissingOwnerAuthorities()
+                    val admission = alarmScheduler.bootstrapMissingOwnerAuthorities()
                     val replayed = checkNotNull(scheduleAuthorityReconciler).reconcileBootBatch(
                         alarmLookup = alarmRepository?.let { repo -> { id -> repo.getById(id) } }
                     )
-                    val merged = if (bootstrapFailures.isEmpty()) {
-                        replayed
-                    } else {
-                        val mergedOutcomes = linkedMapOf<Long, ScheduleOutcome>().apply {
-                            putAll(replayed.outcomes)
-                            for ((id, outcome) in bootstrapFailures) {
-                                putIfAbsent(id, outcome)
-                            }
-                        }
-                        ScheduleOutcome.BatchResult(
-                            armedCount = mergedOutcomes.values.count { it is ScheduleOutcome.Armed },
-                            blockedCount = mergedOutcomes.values.count { it is ScheduleOutcome.PermissionBlocked },
-                            failedCount = mergedOutcomes.values.count { it is ScheduleOutcome.RegistrationFailed },
-                            noArmCount = mergedOutcomes.values.count { it is ScheduleOutcome.NoArm },
-                            outcomes = mergedOutcomes
-                        )
-                    }
-                    merged.also { alarmScheduler.reconstructOwnerFireWatchdogs(it) }
+                    replayed.withAdmissionOutcomes(admission)
+                        .also { alarmScheduler.reconstructOwnerFireWatchdogs(it) }
                 } else {
                     alarmScheduler.rescheduleAllInBatches(
                         forceRecalculate = forceRecalculate,

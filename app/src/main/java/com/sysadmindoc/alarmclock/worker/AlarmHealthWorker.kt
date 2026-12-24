@@ -43,31 +43,16 @@ class AlarmHealthWorker @AssistedInject constructor(
 ) : CoroutineWorker(context, workerParams) {
 
     override suspend fun doWork(): Result {
+        val skipReschedule = inputData.getBoolean(KEY_SKIP_RESCHEDULE, false)
         val ownerBatch = try {
             if (routeAuthority.isOwnerRouteActive()) {
-                val bootstrapFailures = alarmScheduler.bootstrapMissingOwnerAuthorities()
+                val admission = alarmScheduler.bootstrapMissingOwnerAuthorities(moveStaleTargets = !skipReschedule)
                 val replayed = scheduleAuthorityReconciler.reconcilePendingBatch(
-                    repairSettled = !inputData.getBoolean(KEY_SKIP_RESCHEDULE, false),
+                    repairSettled = !skipReschedule,
                     alarmLookup = { id -> alarmRepository.getById(id) }
                 )
-                val merged = if (bootstrapFailures.isEmpty()) {
-                    replayed
-                } else {
-                    val mergedOutcomes = linkedMapOf<Long, com.sysadmindoc.alarmclock.domain.ScheduleOutcome>().apply {
-                        putAll(replayed.outcomes)
-                        for ((id, outcome) in bootstrapFailures) {
-                            putIfAbsent(id, outcome)
-                        }
-                    }
-                    com.sysadmindoc.alarmclock.domain.ScheduleOutcome.BatchResult(
-                        armedCount = mergedOutcomes.values.count { it is com.sysadmindoc.alarmclock.domain.ScheduleOutcome.Armed },
-                        blockedCount = mergedOutcomes.values.count { it is com.sysadmindoc.alarmclock.domain.ScheduleOutcome.PermissionBlocked },
-                        failedCount = mergedOutcomes.values.count { it is com.sysadmindoc.alarmclock.domain.ScheduleOutcome.RegistrationFailed },
-                        noArmCount = mergedOutcomes.values.count { it is com.sysadmindoc.alarmclock.domain.ScheduleOutcome.NoArm },
-                        outcomes = mergedOutcomes
-                    )
-                }
-                merged.also { alarmScheduler.reconstructOwnerFireWatchdogs(it) }
+                replayed.withAdmissionOutcomes(admission)
+                    .also { alarmScheduler.reconstructOwnerFireWatchdogs(it) }
             } else null
         } catch (e: CancellationException) {
             throw e
@@ -174,7 +159,6 @@ class AlarmHealthWorker @AssistedInject constructor(
             alarmManager?.canScheduleExactAlarms() != false
         } else true
 
-        val skipReschedule = inputData.getBoolean(KEY_SKIP_RESCHEDULE, false)
         if (ownerBatch == null && exactAlarmsAllowed && !skipReschedule) {
             try {
                 alarmScheduler.rescheduleAllInBatches(forceRecalculate = false)
