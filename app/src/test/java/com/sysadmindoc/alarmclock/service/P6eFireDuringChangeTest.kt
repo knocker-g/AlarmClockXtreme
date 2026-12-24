@@ -208,4 +208,41 @@ class P6eFireDuringChangeTest {
             }
         }
     }
+
+    /** The daily alarm rings, is moved two hours ahead meanwhile, and is then stopped or snoozed. */
+    @Test
+    fun dailyAlarmRedefinedWhileRinging_keepsTodaysNewTime_whetherStoppedOrSnoozed() = runBlocking {
+        for (snooze in listOf(false, true)) {
+            val at = ZonedDateTime.now().withSecond(0).withNano(0)
+            val due = at.toInstant().toEpochMilli()
+            val id = rig.create(rig.definition(hours = 0).copy(ringtoneUri = "silent", vibrationEnabled = false, nextTriggerTime = 0L))
+            rig.db.alarmDao().update(rig.alarm(id).copy(nextTriggerTime = due))
+            val controller = service()
+            val service = controller.get()
+            try {
+                service.onStartCommand(startIntent(rig.alarm(id), due), 0, 1)
+                waitUntil("ringing") { AlarmService.activeAlarm.get()?.alarmId == id }
+                val later = at.plusHours(2)
+                val expected = later.toInstant().toEpochMilli()
+                rig.repository.update(rig.alarm(id).copy(hour = later.hour, minute = later.minute))
+                rig.scheduler.schedule(rig.alarm(id))
+                assertEquals(listOf(expected), rig.os()[id])
+
+                val fireId = AlarmFireDismissContract.fireId(id, due)
+                if (snooze) {
+                    service.onStartCommand(AlarmFireDismissContract.snoozeServiceIntent(context, id, due, fireId), 0, 2)
+                } else {
+                    service.onStartCommand(AlarmFireDismissContract.dismissServiceIntent(context, id, due, fireId), 0, 2)
+                    waitUntil("stopped") { AlarmService.activeAlarm.get() == null }
+                }
+                repeat(100) { ShadowLooper.idleMainLooper(); delay(10L) }
+                println("P6E snooze=$snooze active=${AlarmService.activeAlarm.get()} next=${rig.alarm(id).nextTriggerTime - due} os=${rig.os()[id]?.map { it - due }}")
+                assertEquals("snooze=$snooze: today's new time stays reserved", listOf(expected), rig.os()[id])
+                if (snooze) assertNotNull("A refused snooze keeps ringing", AlarmService.activeAlarm.get())
+            } finally {
+                controller.destroy()
+                AlarmService.activeAlarm.set(null)
+            }
+        }
+    }
 }
