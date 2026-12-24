@@ -41,6 +41,7 @@ class P6fReservationWarningTest {
         context = ApplicationProvider.getApplicationContext()
         shadowOf(context as Application).grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
         shadowOf(context.getSystemService(UserManager::class.java)).setUserUnlocked(true)
+        android.provider.Settings.System.putString(context.contentResolver, "time_12_24", "24")
         ShadowAlarmManager.setCanScheduleExactAlarms(true)
         WorkManagerTestInitHelper.initializeTestWorkManager(context)
         resetProcess()
@@ -82,7 +83,6 @@ class P6fReservationWarningTest {
 
     @Test
     fun legacyBoot_failure_isShown_soundsOnceWhenGivenUp_andEndsWithTheReservation() {
-        android.provider.Settings.System.putString(context.contentResolver, "time_12_24", "24")
         val broken = overdue(5)
         val fine = rig.create(rig.definition(7))
         rig.loseOsReservations()
