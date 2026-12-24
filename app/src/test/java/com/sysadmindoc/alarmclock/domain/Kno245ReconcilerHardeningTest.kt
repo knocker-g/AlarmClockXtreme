@@ -211,7 +211,8 @@ class Kno245ReconcilerHardeningTest {
         )
         val validTokenResult = makeBootWorker().doWork()
         assertEquals("Valid token must bootstrap missing authority and succeed", ListenableWorker.Result.success(), validTokenResult)
-        assertEquals("Missing-authority enabled alarm must be armed once on boot", 1, appliedOps.size)
+        assertEquals("Missing-authority enabled alarm must be armed for one time only", 1, appliedOps.distinct().size)
+        assertEquals(db.alarmDao().getById(77L)!!.nextTriggerTime, db.scheduleAuthorityDao().getAuthorityByAlarmId(77L)!!.desiredTriggerMillis)
         val bootstrappedAuth = db.scheduleAuthorityDao().getAuthorityByAlarmId(77L)
         assertNotNull(bootstrappedAuth)
         assertEquals("SETTLED", bootstrappedAuth!!.reconcileState)
@@ -310,7 +311,7 @@ class Kno245ReconcilerHardeningTest {
         val pastTrigger = System.currentTimeMillis() - 60_000L
 
         // 1. Live valid SET
-        db.alarmDao().insert(Alarm(id = 101L, hour = 7, minute = 0, isEnabled = true, generation = 1, revision = 1))
+        db.alarmDao().insert(Alarm(id = 101L, hour = 7, minute = 0, isEnabled = true, generation = 1, revision = 1, nextTriggerTime = futureTrigger))
         db.scheduleAuthorityDao().insertAuthority(
             ScheduleAuthority(101L, "tok-101", 1L, 3L, "LIVE", "SET", futureTrigger, "SETTLED", 9L, "act-101")
         )
@@ -320,12 +321,12 @@ class Kno245ReconcilerHardeningTest {
             ScheduleAuthority(102L, "tok-102", 1L, 1L, "LIVE", "SET", futureTrigger, "QUARANTINE", 9L, "act-102")
         )
         // 3. Expired PAST_TRIGGER on boot
-        db.alarmDao().insert(Alarm(id = 103L, hour = 7, minute = 10, isEnabled = true, generation = 1, revision = 1))
+        db.alarmDao().insert(Alarm(id = 103L, hour = 7, minute = 10, isEnabled = true, generation = 1, revision = 1, nextTriggerTime = pastTrigger))
         db.scheduleAuthorityDao().insertAuthority(
             ScheduleAuthority(103L, "tok-103", 1L, 1L, "LIVE", "SET", pastTrigger, "SETTLED", 9L, "act-103")
         )
         // 4. Stale restoreEpoch mismatch
-        db.alarmDao().insert(Alarm(id = 104L, hour = 7, minute = 15, isEnabled = true, generation = 1, revision = 1))
+        db.alarmDao().insert(Alarm(id = 104L, hour = 7, minute = 15, isEnabled = true, generation = 1, revision = 1, nextTriggerTime = futureTrigger))
         db.scheduleAuthorityDao().insertAuthority(
             ScheduleAuthority(104L, "tok-104", 1L, 1L, "LIVE", "SET", futureTrigger, "SETTLED", 8L, "act-104")
         )
@@ -624,8 +625,11 @@ class Kno245ReconcilerHardeningTest {
         rig.health()
         val early = rig.target - 3_600_000L
         seedMorning(early, authorityTrigger = early + 60_000L)
-        // The main PendingIntent exists, so only the authority can refuse this candidate.
         rig.health()
+        assertEquals("Health moves the mismatched row, which then owns the slot", 301L, DirectBootAlarmCache.read(context)?.alarmId)
+        sql("UPDATE schedule_authority SET desiredTriggerMillis = ${early + 60_000L} WHERE alarmId = 301")
+        DirectBootAlarmCache.clear(context)
+        // The main PendingIntent exists, so only the authority can refuse this candidate.
         rig.scheduler.rescheduleAllInBatches(onlyAlarmId = 201L)
         assertEquals(201L, DirectBootAlarmCache.read(context)?.alarmId)
     }
@@ -670,5 +674,200 @@ class Kno245ReconcilerHardeningTest {
         assertFalse("Main and fallback must not both ring", fallbackArmed())
         assertEquals("Exactly the main reservation remains", listOf(rig.target), rig.osTriggers())
         assertEquals(listOf(0, 1), listOf(works(4L), works(5L)))
+    }
+
+    private fun sql(statement: String) = db.openHelper.writableDatabase.execSQL(statement)
+
+    private fun alarm201() = runBlocking { db.alarmDao().getById(201L)!! }
+
+    private fun LostReservationRig.boot(): ListenableWorker.Result = runBlocking {
+        val wp = mockk<WorkerParameters>(relaxed = true)
+        every { wp.runAttemptCount } returns 0
+        every { wp.inputData } returns workDataOf("source_action" to Intent.ACTION_BOOT_COMPLETED)
+        BootRescheduleWorker(
+            context = context, workerParams = wp, alarmScheduler = scheduler, holidayReconcileCoordinator = null,
+            alarmRepository = alarmRepository, preferencesManager = preferencesManager, upcomingCoordinator = null,
+            quickAlarmScheduler = null, alarmSessionRuntimeBridge = null, sessionRuntimeBridgeAuthority = null,
+            scheduleAuthorityReconciler = reconciler, routeAuthority = ownerRoute
+        ).doWork()
+    }
+
+    private fun assertMovedOnce(rig: LostReservationRig, expected: Long = rig.target) {
+        assertEquals("Exactly one OS reservation at the alarm's own next time", listOf(expected), rig.osTriggers())
+        assertEquals(expected, alarm201().nextTriggerTime)
+        val moved = rig.authority()
+        assertEquals(listOf("SET", expected, "SETTLED"), listOf(moved.desiredOperation, moved.desiredTriggerMillis, moved.reconcileState))
+        assertNotNull(OwnerWorkIdentity.settledWatchdog(moved, 201L, expected, 9L))
+        repeat(2) {
+            assertEquals(ListenableWorker.Result.success(), rig.boot())
+            assertEquals(ListenableWorker.Result.success(), rig.health())
+        }
+        assertEquals("Repeating the recovery starts no new operation", moved, rig.authority())
+        assertEquals(listOf(expected), rig.osTriggers())
+    }
+
+    /** Legacy advances only the alarm row: a ledger left at 0, in the past, or at a wrong future time. */
+    @Test
+    fun legacyLedger_isMovedToTheAlarmsNextTimeAtBoot() {
+        val rig = LostReservationRig(daily = true)
+        var revision = 4L
+        for (stale in listOf("0", "NULL", "${minutesAgo(1_440)}", "${rig.target + 86_400_000L}", "${rig.target - 3_600_000L}")) {
+            for (state in listOf("SETTLED", "RECONCILING")) {
+                shadowOf(context.getSystemService(android.app.AlarmManager::class.java)).scheduledAlarms.clear()
+                sql("UPDATE schedule_authority SET desiredTriggerMillis = $stale, reconcileState = '$state', actionKey = NULL WHERE alarmId = 201")
+                assertEquals("$stale $state", ListenableWorker.Result.success(), rig.boot())
+                assertMovedOnce(rig)
+                assertEquals("One new operation for $stale $state", ++revision, rig.authority().scheduleRevision)
+            }
+        }
+    }
+
+    @Test
+    fun legacyLedger_isMovedByHealthButNotByTheSkipRescheduleRun() {
+        val rig = LostReservationRig(daily = true)
+        sql("UPDATE schedule_authority SET desiredTriggerMillis = 0, actionKey = NULL WHERE alarmId = 201")
+        rig.health(skipReschedule = true)
+        assertEquals(emptyList<Long>(), rig.osTriggers())
+        assertEquals(ListenableWorker.Result.success(), rig.health())
+        assertMovedOnce(rig)
+    }
+
+    /** Alarms made before the ledger existed have no row, and no release ever wrote the local marker. */
+    @Test
+    fun legacyAlarmWithoutALedgerRow_isAdmittedAndKeepsItsOwnNextTime() {
+        val rig = LostReservationRig(daily = true)
+        val skippedAhead = rig.target + 86_400_000L
+        sql("DELETE FROM schedule_authority")
+        sql("UPDATE alarms SET nextTriggerTime = $skippedAhead WHERE id = 201")
+        assertEquals(ListenableWorker.Result.success(), rig.boot())
+        assertMovedOnce(rig, skippedAhead)
+    }
+
+    @Test
+    fun missingLedgerRow_failsClosedWhenTheMarkerIsUnreadableOrWasLost() {
+        val rig = LostReservationRig(daily = true)
+        val marker = java.io.File(context.noBackupFilesDir, com.sysadmindoc.alarmclock.data.local.LocalIncarnationMarkerStore.MARKER_FILE_NAME)
+        sql("DELETE FROM schedule_authority")
+        marker.writeText("not json")
+        assertEquals(ListenableWorker.Result.retry(), rig.boot())
+        assertEquals("not json", marker.readText())
+
+        // Another row was admitted under a marker that is gone now.
+        marker.delete()
+        runBlocking {
+            db.scheduleAuthorityDao().insertAuthority(
+                ScheduleAuthority(900L, "earlier-marker", 1L, 1L, "DISABLED", "CANCEL", null, "SETTLED", 9L, null)
+            )
+        }
+        assertEquals(ListenableWorker.Result.retry(), rig.boot())
+        assertFalse(marker.exists())
+        assertEquals(emptyList<Long>(), rig.osTriggers())
+    }
+
+    @Test
+    fun pausedAlarm_isLeftAloneUntilThePauseEnds_thenArmed() {
+        val rig = LostReservationRig(daily = true)
+        val paused = AppSettings(pauseUntilMillis = System.currentTimeMillis() + 600_000L)
+        // Legacy pause clears only the alarm row; Owner pause records a CANCEL.
+        for (ledger in listOf("desiredOperation = 'SET', desiredTriggerMillis = ${rig.target}", "desiredOperation = 'CANCEL', desiredTriggerMillis = NULL")) {
+            shadowOf(context.getSystemService(android.app.AlarmManager::class.java)).scheduledAlarms.clear()
+            sql("UPDATE alarms SET nextTriggerTime = 0 WHERE id = 201")
+            sql("UPDATE schedule_authority SET $ledger, actionKey = 'act-cancel-201-1' WHERE alarmId = 201")
+            coEvery { preferencesManager.getCurrentSettings() } returns paused
+            val before = rig.authority()
+            assertEquals(ListenableWorker.Result.success(), rig.boot())
+            assertEquals(ListenableWorker.Result.success(), rig.health())
+            assertEquals("Paused: $ledger", emptyList<Long>(), rig.osTriggers())
+            assertEquals(before, rig.authority())
+            coEvery { preferencesManager.getCurrentSettings() } returns AppSettings()
+            assertEquals(ListenableWorker.Result.success(), rig.health())
+            assertMovedOnce(rig)
+        }
+    }
+
+    @Test
+    fun legacyLedger_osFailureAndMissingPermissionAreReportedAndRecovered() {
+        val rig = LostReservationRig(daily = true)
+        sql("UPDATE schedule_authority SET desiredTriggerMillis = ${rig.target + 86_400_000L}, actionKey = NULL WHERE alarmId = 201")
+        val stale = rig.authority()
+        org.robolectric.shadows.ShadowAlarmManager.setCanScheduleExactAlarms(false)
+        assertEquals(ListenableWorker.Result.failure(), rig.boot())
+        assertEquals("Without permission nothing is claimed", stale, rig.authority())
+        assertEquals(rig.target, alarm201().nextTriggerTime)
+        org.robolectric.shadows.ShadowAlarmManager.setCanScheduleExactAlarms(true)
+
+        rig.exactAllowed = false
+        assertFalse(ListenableWorker.Result.success() == rig.boot())
+        assertEquals("The stale time is never armed instead", emptyList<Long>(), rig.osTriggers())
+        rig.exactAllowed = true
+        assertEquals(ListenableWorker.Result.success(), rig.boot())
+        assertMovedOnce(rig)
+    }
+
+    @Test
+    fun legacyLedger_isNotMovedForDisabledOtherEpochQuarantinedOrPreparedRestore() {
+        val rig = LostReservationRig(daily = true)
+        sql("UPDATE schedule_authority SET desiredTriggerMillis = 0, actionKey = NULL WHERE alarmId = 201")
+        for ((change, undo) in listOf(
+            "alarms SET isEnabled = 0 WHERE id = 201" to "alarms SET isEnabled = 1 WHERE id = 201",
+            "schedule_authority SET restoreEpoch = 8" to "schedule_authority SET restoreEpoch = 9",
+            "schedule_authority SET lifecycle = 'DISABLED'" to "schedule_authority SET lifecycle = 'LIVE'",
+            "schedule_authority SET reconcileState = 'QUARANTINE'" to "schedule_authority SET reconcileState = 'SETTLED'"
+        )) {
+            sql("UPDATE $change")
+            val before = rig.authority() to alarm201()
+            val result = rig.boot()
+            assertEquals(change, emptyList<Long>(), rig.osTriggers())
+            assertEquals(change, before, rig.authority() to alarm201())
+            assertEquals("Only a disabled alarm is a clean result: $change", alarm201().isEnabled, result != ListenableWorker.Result.success())
+            sql("UPDATE $undo")
+        }
+        assertEquals(ListenableWorker.Result.success(), rig.boot())
+        assertMovedOnce(rig)
+    }
+
+    /** Legacy left an elapsed time and its own check never runs here; a ringing or snoozed alarm keeps its session. */
+    @Test
+    fun elapsedLegacyOccurrence_waitsForItsSession_thenMovesToTheNextOne() {
+        val rig = LostReservationRig(trigger = minutesAgo(3), daily = true)
+        sql("UPDATE schedule_authority SET desiredTriggerMillis = 0, actionKey = NULL WHERE alarmId = 201")
+        val before = rig.authority()
+        for (session in listOf("FIRING", "SNOOZED")) {
+            coEvery { preferencesManager.getCurrentSettings() } returns AppSettings(activeAlarmId = 201L, activeAlarmState = session)
+            assertEquals(session, ListenableWorker.Result.retry(), rig.boot())
+            assertEquals(session, before, rig.authority())
+            assertEquals(session, emptyList<Long>(), rig.osTriggers())
+        }
+        coEvery { preferencesManager.getCurrentSettings() } returns AppSettings()
+        assertEquals(ListenableWorker.Result.success(), rig.boot())
+        assertMovedOnce(rig, java.time.Instant.ofEpochMilli(rig.target).atZone(java.time.ZoneId.systemDefault()).plusDays(1).toInstant().toEpochMilli())
+        assertEquals("The elapsed occurrence does not ring", null, startedService())
+    }
+
+    /** The ledger can match an elapsed time that only Legacy ever armed; no Owner check exists for it. */
+    @Test
+    fun matchingLedger_pastTheRescueWindow_movesToTheNextOccurrence() {
+        val rig = LostReservationRig(trigger = minutesAgo(1_500), daily = true)
+        assertEquals(ListenableWorker.Result.success(), rig.boot())
+        assertTrue(rig.osTriggers().single() > System.currentTimeMillis())
+        assertMovedOnce(rig, rig.osTriggers().single())
+    }
+
+    /** An edit lands after the move wrote its time but before it claimed the ledger: the edit wins. */
+    @Test
+    fun legacyLedger_moveLosesToAConcurrentEdit() {
+        val rig = LostReservationRig(daily = true)
+        sql("UPDATE schedule_authority SET desiredTriggerMillis = 0, actionKey = NULL WHERE alarmId = 201")
+        val edited = rig.target + 60_000L
+        rig.scheduler.testOnPreOsRegistrationBarrier = { _, _ ->
+            rig.scheduler.testOnPreOsRegistrationBarrier = null
+            runBlocking { alarmRepository.update(alarm201().copy(minute = (alarm201().minute + 1) % 60, nextTriggerTime = edited)) }
+        }
+        rig.boot()
+        assertEquals(edited, alarm201().nextTriggerTime)
+        assertTrue("The replaced time is never armed: ${rig.osTriggers()}", rig.osTriggers().all { it == edited })
+        assertEquals(ListenableWorker.Result.success(), rig.boot())
+        assertEquals(listOf(edited), rig.osTriggers())
+        assertEquals(edited, rig.authority().desiredTriggerMillis)
     }
 }

@@ -173,7 +173,7 @@ class ScheduleAuthorityBootstrapAdapter @Inject constructor(
         return admitAndPromoteAuthority(candidateAuthority)
     }
 
-    private suspend fun isSessionActiveOrUncertain(alarmId: Long): Boolean {
+    internal suspend fun isSessionActiveOrUncertain(alarmId: Long): Boolean {
         val currentSettings = preferencesManager.getCurrentSettings()
         val persistedActiveId = currentSettings.activeAlarmId
         val persistedState = currentSettings.activeAlarmState

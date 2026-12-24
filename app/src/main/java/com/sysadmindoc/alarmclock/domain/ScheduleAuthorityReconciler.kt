@@ -117,6 +117,15 @@ class ScheduleAuthorityReconciler private constructor(
                             results[id] = ScheduleOutcome.NoArm(id, "DISABLED_ALARM")
                             continue
                         }
+                        if (dbAlarm.nextTriggerTime != target) {
+                            // Every Owner SET records the alarm's own next time, so this target is not current.
+                            // AlarmScheduler.bootstrapMissingOwnerAuthorities moves such a row; never arm it.
+                            Log.w(TAG, "Refusing SET replay for alarm $id: authority target is not the alarm's next time")
+                            results[id] = ScheduleOutcome.RegistrationFailed(
+                                id, IllegalStateException("Authority target differs from the alarm's next time")
+                            )
+                            continue
+                        }
                     }
                     if (target == null || target <= 0L) {
                         results[id] = ScheduleOutcome.RegistrationFailed(id)
