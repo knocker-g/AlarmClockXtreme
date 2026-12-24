@@ -3449,11 +3449,17 @@ class AlarmService : Service() {
                         currentUnlockedClaimNonce = null
                         updateActiveAlarm(null, targetGen = startGen)
                         completeFiredOccurrence(alarmId, startGen)
-                        stopAlarmPlayback(startGen)
-                        if (isForeground.compareAndSet(true, false)) {
-                            stopForeground(STOP_FOREGROUND_REMOVE)
+                        // The playback may only be ended on the main thread; anywhere else it ends the process.
+                        withContext(Dispatchers.Main.immediate) {
+                            stopAlarmPlayback(startGen)
+                            // Another alarm may have started meanwhile and needs the service.
+                            if (currentAlarmId <= 0L) {
+                                if (isForeground.compareAndSet(true, false)) {
+                                    stopForeground(STOP_FOREGROUND_REMOVE)
+                                }
+                                stopSelf()
+                            }
                         }
-                        stopSelf()
                     }
                 }
             }
