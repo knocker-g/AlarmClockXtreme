@@ -1,0 +1,37 @@
+// CI diagnostics only: records when each test class and test starts and ends. It changes no task input or result.
+import org.gradle.api.tasks.testing.Test
+import org.gradle.api.tasks.testing.TestDescriptor
+import org.gradle.api.tasks.testing.TestListener
+import org.gradle.api.tasks.testing.TestResult
+
+class ProgressListener implements TestListener {
+    private final File file
+    private final String task
+
+    ProgressListener(File file, String task) {
+        this.file = file
+        this.task = task
+    }
+
+    private void line(String event, TestDescriptor test) {
+        if (test.className == null) return
+        String name = test.composite ? "" : test.name
+        synchronized (ProgressListener) {
+            file.append("${java.time.Instant.now()}\t${event}\t${task}\t${test.className}\t${name}\n".toString(), "UTF-8")
+        }
+    }
+
+    void beforeSuite(TestDescriptor suite) { line("START", suite) }
+    void afterSuite(TestDescriptor suite, TestResult result) { line("END", suite) }
+    void beforeTest(TestDescriptor test) { line("START", test) }
+    void afterTest(TestDescriptor test, TestResult result) { line("END", test) }
+}
+
+def progress = System.getenv("CI_TEST_PROGRESS_FILE")
+if (progress) {
+    allprojects {
+        tasks.withType(Test).configureEach { task ->
+            task.addTestListener(new ProgressListener(new File(progress), task.path))
+        }
+    }
+}
