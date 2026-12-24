@@ -31,8 +31,8 @@ internal object ReservationAlertNotifier {
 
     /** The attempts of a run are used up. Sounds once; a failure that was already announced is only shown again. */
     fun announce(context: Context) {
-        val state = ReservationAlerts.load(context)
-        if (!state.canRetry) return
+        if (!ReservationAlerts.load(context).canRetry) return
+        val state = ReservationAlerts.markExhausted(context)
         if (post(context, state, silent = state.announced)) ReservationAlerts.markAnnounced(context)
     }
 
@@ -74,8 +74,11 @@ internal object ReservationAlertNotifier {
         }
     }
 
-    fun message(context: Context, state: ReservationAlertState): String {
-        val retry = context.getString(R.string.reservation_alert_retrying)
+    /** @param retrying a new attempt is waiting or running although the earlier ones were used up */
+    fun message(context: Context, state: ReservationAlertState, retrying: Boolean = false): String {
+        val retry = context.getString(
+            if (state.exhausted && !retrying) R.string.reservation_alert_gave_up else R.string.reservation_alert_retrying
+        )
         if (state.unknown) return context.getString(R.string.reservation_alert_unknown) + " " + retry
         return context.getString(R.string.reservation_alert_message, times(context, state.alarms)) + " " +
             if (state.canRetry) retry else context.getString(R.string.reservation_alert_permission)

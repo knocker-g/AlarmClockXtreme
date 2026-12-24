@@ -275,6 +275,22 @@ class AlarmScheduler @Inject constructor(
     @androidx.annotation.VisibleForTesting
     internal var lastDirectBootReconcileResult: com.sysadmindoc.alarmclock.directboot.ReconcilerResult? = null
 
+    /**
+     * The V2 queue is only a projection, and the next one can be refused. What the alarm no longer has must not wait
+     * for it. Without a V2 queue, as in production, this does nothing.
+     */
+    private fun retireDirectBootV2(alarmId: Long, triggerTime: Long?, generation: Int) {
+        if (triggerTime != null && generation <= 0) return
+        if (!DirectBootAlarmCache.retireQueueEntries(context, alarmId, triggerTime, generation) || !v2RegistrationCapableProvider()) return
+        try {
+            testDirectBootReconcilerHook?.invoke(context) ?: com.sysadmindoc.alarmclock.directboot.DirectBootRegistrationReconciler
+                .getInstance(context)
+                .reconcile(com.sysadmindoc.alarmclock.directboot.RegistrationRequest(requestId = "RETIRE_$alarmId", reason = "RETIRE"))
+        } catch (e: Exception) {
+            Log.w("AlarmScheduler", "V2 reservation of alarm $alarmId could not be replaced", e)
+        }
+    }
+
     internal suspend fun runDirectBootProjectionHook(
         reason: String = "CE_MUTATION"
     ): DirectBootProjectionHookOutcome {
@@ -2566,6 +2582,36 @@ class AlarmScheduler @Inject constructor(
         }
     }
 
+    /**
+     * A one-time alarm that DirectBoot V2 rang before the unlock is over; otherwise its next time would be tomorrow.
+     * The evidence is the handed-over receipt or, until then, the delivery record. Does nothing while V2 is disabled.
+     */
+    private suspend fun settleOneTimeRungByDirectBootV2(alarm: Alarm, now: Long): ScheduleOutcome? {
+        if (!v2RegistrationCapableProvider()) return null
+        val rangAt = alarm.nextTriggerTime
+        if (alarm.isRecurringSchedule || alarm.isQuickAlarm || rangAt <= 0L || rangAt > now) return null
+        val receipts = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            repository.database.directBootOccurrenceReceiptDao().findByAlarmId(alarm.id)
+        }
+        val rang = receipts.any {
+            it.triggerTime == rangAt && it.generation == alarm.generation && it.consumerOutcome == "CONSUMED_DELIVERED"
+        } || (com.sysadmindoc.alarmclock.directboot.DirectBootDeliveryLedger.readUnacknowledgedRecords(context) as?
+            com.sysadmindoc.alarmclock.directboot.LedgerStorageState.ValidWithRecords)?.records.orEmpty().any {
+            it.alarmId == alarm.id && it.triggerTime == rangAt && it.generation == alarm.generation && it.kind == Alarm.KIND_NORMAL &&
+                it.provenance != com.sysadmindoc.alarmclock.directboot.DirectBootDeliveryRecord.PROVENANCE_LEGACY_DELIVERY
+        }
+        if (!rang) return null
+        repository.setEnabled(alarm.id, enabled = false, nextTrigger = 0)
+        val cancelled = cancelScheduledEntriesAssumingRecoveryLock(
+            alarmId = alarm.id,
+            expectedGeneration = alarm.generation.takeIf { it > 0 },
+            expectedMaxNextTrigger = rangAt,
+            expectedRestoreEpoch = currentRestoreEpochOrNull()
+        )
+        return if (cancelled) ScheduleOutcome.NoArm(alarm.id, "ONE_SHOT_CONSUMED")
+        else ScheduleOutcome.RegistrationFailed(alarm.id, IllegalStateException("OS cancel failed for a one-time alarm that already rang"))
+    }
+
     private suspend fun rescheduleAllInBatchesAssumingRecoveryLock(
         forceRecalculate: Boolean = false,
         batchSize: Int = 25,
@@ -2601,7 +2647,8 @@ class AlarmScheduler @Inject constructor(
                         return@withMainSlotLock ScheduleOutcome.NoArm(alarm.id, "ALREADY_DISABLED")
                     }
                     when (val markerInspection = DirectBootAlarmCache.inspectFiredOneShotMarker(context, freshAlarm, now)) {
-                        is DirectBootAlarmCache.FiredOneShotMarkerInspection.NotMatched -> null
+                        is DirectBootAlarmCache.FiredOneShotMarkerInspection.NotMatched ->
+                            settleOneTimeRungByDirectBootV2(freshAlarm, now)
                         is DirectBootAlarmCache.FiredOneShotMarkerInspection.ReadFailed -> {
                             Log.w(
                                 "AlarmScheduler",
@@ -4108,6 +4155,7 @@ class AlarmScheduler @Inject constructor(
                     triggerTime = triggerTime,
                     generation = expectedGeneration ?: 0
                 )
+                retireDirectBootV2(alarmId, triggerTime, expectedGeneration ?: 0)
             }
             recordScheduleIncident(
                 alarmId = alarmId,
@@ -4243,6 +4291,7 @@ class AlarmScheduler @Inject constructor(
             triggerTime = armed.triggerTime,
             generation = alarm.generation
         )
+        retireDirectBootV2(armed.alarmId, armed.triggerTime, alarm.generation)
         try {
             scheduleFireWatchdog(
                 alarm = alarm,
@@ -4494,6 +4543,7 @@ class AlarmScheduler @Inject constructor(
                 context, alarmId, fallbackBeforeCancel
             )
             DirectBootAlarmCache.cancelArmedFallback(context, alarmId, maxGeneration = expectedGeneration)
+            retireDirectBootV2(alarmId, triggerTime = null, generation = expectedGeneration ?: 0)
             shouldReplenishDirectBootV1 =
                 removeOutcome.status == DirectBootAlarmCache.DirectBootV1RemoveStatus.CLEARED
 

@@ -158,7 +158,6 @@ class FireWatchdogWorker @AssistedInject constructor(
                 return@withLegacyV1OccurrenceLock Result.success()
             }
 
-            refired = true
             val gate = outputAuthorityGateSeam ?: com.sysadmindoc.alarmclock.directboot.outputauthority.SharedOutputAuthorityGate.getInstance(context)
             var claimNonce: String? = null
             val occKey = if (gate.isEnabled) {
@@ -170,6 +169,18 @@ class FireWatchdogWorker @AssistedInject constructor(
                         type = AlarmIncidentEvent.TYPE_SCHEDULE,
                         status = AlarmIncidentEvent.STATUS_SKIPPED,
                         reasonCode = "FIRE_WATCHDOG_INVALID_KEY"
+                    )
+                    return@withLegacyV1OccurrenceLock Result.success()
+                }
+                // Rung or missed before the unlock, and already handed over: it is decided and does not ring again.
+                if (alarmRepository.database.directBootOccurrenceReceiptDao().findByAlarmId(alarmId).any { it.triggerTime == scheduledAt }) {
+                    recordIncident(
+                        alarmId = alarmId,
+                        fireId = fireId,
+                        scheduledAt = scheduledAt,
+                        type = AlarmIncidentEvent.TYPE_SCHEDULE,
+                        status = AlarmIncidentEvent.STATUS_SKIPPED,
+                        reasonCode = "FIRE_WATCHDOG_DECIDED_BEFORE_UNLOCK"
                     )
                     return@withLegacyV1OccurrenceLock Result.success()
                 }
@@ -192,6 +203,7 @@ class FireWatchdogWorker @AssistedInject constructor(
                 null
             }
 
+            refired = true
             // Re-fire through the same path WakeConfirmWorker uses so behavior can't
             // diverge from a normal fire. This goes straight to the service (not via
             // AlarmReceiver), so it writes no BROADCAST incident and cannot trigger a
