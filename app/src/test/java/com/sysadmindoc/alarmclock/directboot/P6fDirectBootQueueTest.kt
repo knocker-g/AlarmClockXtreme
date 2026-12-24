@@ -1,5 +1,6 @@
 package com.sysadmindoc.alarmclock.directboot
 
+import android.app.Application
 import android.content.ComponentName
 import android.content.Context
 import android.content.ContextWrapper
@@ -7,6 +8,7 @@ import android.content.Intent
 import android.os.Looper
 import android.provider.Settings
 import androidx.test.core.app.ApplicationProvider
+import androidx.work.testing.WorkManagerTestInitHelper
 import com.sysadmindoc.alarmclock.data.model.Alarm
 import com.sysadmindoc.alarmclock.directboot.outputauthority.OutputAuthorizationResult
 import com.sysadmindoc.alarmclock.directboot.outputauthority.SharedOutputAuthorityGate
@@ -22,14 +24,18 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ServiceController
+import org.robolectric.annotation.Config
 
 /**
  * P6-F, residual risk R5: several alarms before the first unlock, with V2 enabled for the test only.
  * The queue, the reconciler, the receiver and the service are the real ones. The device is simulated: its clock, its
  * boots, and AlarmManager, which forgets everything at a boot. All times lie in the past of the real clock, because
  * the receiver and the service read that one.
+ * The real application is left out: its first start saves a default alarm in the background, which has the ID 1 and
+ * therefore rightly takes the queue entry of alarm 1 away.
  */
 @RunWith(RobolectricTestRunner::class)
+@Config(application = Application::class)
 class P6fDirectBootQueueTest {
     private val context: Context = ApplicationProvider.getApplicationContext()
     private val de = context.createDeviceProtectedStorageContext()
@@ -70,6 +76,7 @@ class P6fDirectBootQueueTest {
 
     @Before
     fun setUp() {
+        WorkManagerTestInitHelper.initializeTestWorkManager(context)
         DirectBootServiceTestFixture.clearAllDirectBootPrefs(de)
         de.getSharedPreferences(DirectBootDeliveryLedger.PREFS_NAME, 0).edit().clear().commit()
         DirectBootServiceTestFixture.configureAudioAndVibrationEnvironment(context)
