@@ -2299,9 +2299,15 @@ class AlarmService : Service() {
 
     /** Any doubt rings: silence needs a later reservation that is already in place. */
     private suspend fun firesInLeftZone(alarm: Alarm, scheduledAt: Long): Boolean = try {
-        withTimeoutOrNull(LEFT_ZONE_CHECK_TIMEOUT_MS) {
-            withContext(Dispatchers.IO) { alarmScheduler.replaceFireOfLeftZone(alarm, scheduledAt) }
-        } ?: false
+        // A thread that waits for the database cannot be cancelled. The check runs in the scope of the service, so that
+        // the limit ends the waiting here in any case; the cancelled check rolls back when it gets the database.
+        val check = serviceScope.async(Dispatchers.IO) { alarmScheduler.replaceFireOfLeftZone(alarm, scheduledAt) }
+        try {
+            withTimeoutOrNull(LEFT_ZONE_CHECK_TIMEOUT_MS) { check.await() }
+                ?: false.also { alarmScheduler.leftZoneFireRings(alarm.id, scheduledAt) }
+        } finally {
+            check.cancel()
+        }
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {

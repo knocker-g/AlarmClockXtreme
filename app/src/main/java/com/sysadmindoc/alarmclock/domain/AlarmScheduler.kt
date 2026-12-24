@@ -1098,8 +1098,8 @@ class AlarmScheduler @Inject constructor(
         alarm: Alarm,
         requestWidgetUpdate: Boolean = true,
         notBeforeMillis: Long = 0L
-    ): ScheduleOutcome {
-        return withSchedulerRecoveryGate(
+    ): ScheduleOutcome = reportingReservation(alarm) {
+        withSchedulerRecoveryGate(
             onBlocked = { ScheduleOutcome.NoArm(alarm.id, "RESTORE_PREPARED_FENCE") }
         ) {
             scheduleAssumingRecoveryLock(
@@ -1107,6 +1107,69 @@ class AlarmScheduler @Inject constructor(
                 requestWidgetUpdate = requestWidgetUpdate,
                 notBeforeMillis = notBeforeMillis
             )
+        }
+    }
+
+    /** Reports what became of one alarm. A failure is attempted again in the background, a limited number of times. */
+    private suspend fun reportingReservation(alarm: Alarm, register: suspend () -> ScheduleOutcome): ScheduleOutcome {
+        val outcome = try {
+            register()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            reportReservations(mapOf(alarm.id to ScheduleOutcome.RegistrationFailed(alarm.id, e)), listOf(alarm))
+            retryReservations()
+            throw e
+        }
+        reportReservations(mapOf(alarm.id to outcome), listOf(alarm))
+        if (outcome is ScheduleOutcome.RegistrationFailed) retryReservations()
+        return outcome
+    }
+
+    private fun retryReservations() {
+        try {
+            com.sysadmindoc.alarmclock.worker.BootRescheduleWorker.enqueueReservationRetry(context)
+        } catch (e: Exception) {
+            Log.e("AlarmScheduler", "Reservation retry could not be enqueued", e)
+        }
+    }
+
+    /** A recovery run ended early, so nothing confirms the alarms it was about to reserve. */
+    internal suspend fun reportRecoveryInterrupted(cause: Exception) {
+        val enabled = readEnabledForReport() ?: return
+        reportReservations(enabled.associate { it.id to ScheduleOutcome.RegistrationFailed(it.id, cause) }, enabled)
+    }
+
+    internal suspend fun reportIfAlarmsUnreadable() {
+        readEnabledForReport()
+    }
+
+    private suspend fun readEnabledForReport(): List<Alarm>? = try {
+        repository.getEnabledNormalAlarms()
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Log.e("AlarmScheduler", "Enabled alarms could not be read", e)
+        updateReservationAlerts { ReservationAlerts.reportUnknown(context) }
+        null
+    }
+
+    /**
+     * Records which alarms are without a reservation and tells the user. Every route reports here.
+     * @param complete [alarms] are all enabled alarms
+     */
+    private fun reportReservations(outcomes: Map<Long, ScheduleOutcome>, alarms: List<Alarm>, complete: Boolean = false) =
+        updateReservationAlerts {
+            val normal = alarms.filterNot { it.isQuickAlarm }.associateBy { it.id }
+            ReservationAlerts.report(context, outcomes.filterKeys { it in normal || complete }, normal, if (complete) normal.keys else null)
+        }
+
+    private fun updateReservationAlerts(change: () -> ReservationAlertState) {
+        try {
+            val before = ReservationAlerts.load(context)
+            com.sysadmindoc.alarmclock.worker.ReservationAlertNotifier.update(context, before, change())
+        } catch (e: Exception) {
+            Log.e("AlarmScheduler", "Missing reservations could not be reported", e)
         }
     }
 
@@ -1545,6 +1608,11 @@ class AlarmScheduler @Inject constructor(
     /** Deliveries that were kept silent; the recovery work running at the same moment must not take them for rung. */
     private val replacedFires = java.util.concurrent.ConcurrentHashMap<Long, Long>()
 
+    /** The caller stopped waiting for [replaceFireOfLeftZone], so this delivery counts as rung. */
+    internal fun leftZoneFireRings(alarmId: Long, scheduledAt: Long) {
+        replacedFires.remove(alarmId, scheduledAt)
+    }
+
     /** Settles the ledger row that belongs to an operation AlarmManager has just accepted on the Legacy route. */
     private suspend fun settleLedgerAfterLegacy(
         alarmId: Long,
@@ -1617,6 +1685,7 @@ class AlarmScheduler @Inject constructor(
         } else {
             scheduleAssumingRecoveryLock(alarm, reassertSettled = true)
         }
+        reportReservations(mapOf(alarmId to outcome), listOf(alarm))
         // An accepted registration alone is not enough: the row itself must have been settled by it.
         val after = repository.getAuthorityByAlarmId(alarmId)
         return when {
@@ -1935,6 +2004,7 @@ class AlarmScheduler @Inject constructor(
                 AlarmRuntimeState.clear(context, alarmId)
                 WidgetUpdater.requestUpdate(context)
                 runDirectBootProjectionHook("CANCEL_SUSPENDING")
+                updateReservationAlerts { ReservationAlerts.remove(context, alarmId) }
             }
             cancelled
         }
@@ -1957,6 +2027,7 @@ class AlarmScheduler @Inject constructor(
                 AlarmRuntimeState.clear(context, alarmId)
                 WidgetUpdater.requestUpdate(context)
                 runDirectBootProjectionHook("CANCEL")
+                updateReservationAlerts { ReservationAlerts.remove(context, alarmId) }
             }
         }
     }
@@ -2084,20 +2155,22 @@ class AlarmScheduler @Inject constructor(
         expectedInstanceToken: String? = null,
         expectedRestoreEpoch: Long? = null,
         expectedDefinitionRevision: Long? = null
-    ): ScheduleOutcome = withSchedulerRecoveryGate(
-        onBlocked = { ScheduleOutcome.NoArm(alarm.id, "RESTORE_PREPARED_FENCE") }
-    ) {
-        scheduleAtAssumingRecoveryLock(
-            alarm = alarm,
-            triggerTime = triggerTime,
-            requestWidgetUpdate = requestWidgetUpdate,
-            targetGen = targetGen,
-            expectedRevision = expectedRevision,
-            expectedInstanceToken = expectedInstanceToken,
-            expectedRestoreEpoch = expectedRestoreEpoch,
-            expectedDefinitionRevision = expectedDefinitionRevision,
-            expectedMetaRestoreEpoch = expectedRestoreEpoch?.takeIf { it > 0L }
-        )
+    ): ScheduleOutcome = reportingReservation(alarm) {
+        withSchedulerRecoveryGate(
+            onBlocked = { ScheduleOutcome.NoArm(alarm.id, "RESTORE_PREPARED_FENCE") }
+        ) {
+            scheduleAtAssumingRecoveryLock(
+                alarm = alarm,
+                triggerTime = triggerTime,
+                requestWidgetUpdate = requestWidgetUpdate,
+                targetGen = targetGen,
+                expectedRevision = expectedRevision,
+                expectedInstanceToken = expectedInstanceToken,
+                expectedRestoreEpoch = expectedRestoreEpoch,
+                expectedDefinitionRevision = expectedDefinitionRevision,
+                expectedMetaRestoreEpoch = expectedRestoreEpoch?.takeIf { it > 0L }
+            )
+        }
     }
 
     private suspend fun scheduleAtAssumingRecoveryLock(
@@ -2413,7 +2486,14 @@ class AlarmScheduler @Inject constructor(
     }
 
     suspend fun rescheduleAll(forceRecalculate: Boolean = false) {
-        rescheduleAllInBatches(forceRecalculate = forceRecalculate)
+        try {
+            if (rescheduleAllInBatches(forceRecalculate = forceRecalculate).failedCount > 0) retryReservations()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            retryReservations()
+            throw e
+        }
     }
 
     suspend fun rescheduleAllInBatches(
@@ -2433,7 +2513,7 @@ class AlarmScheduler @Inject constructor(
             }
         ) {
             val zonePass = beginZonePass()
-            rescheduleAllInBatchesAssumingRecoveryLock(
+            try { rescheduleAllInBatchesAssumingRecoveryLock(
                 forceRecalculate = forceRecalculate || zonePass.changed,
                 batchSize = batchSize,
                 onlyAlarmId = onlyAlarmId,
@@ -2441,6 +2521,11 @@ class AlarmScheduler @Inject constructor(
             ).let { result ->
                 val unrecorded = if (onlyAlarmId == null) finishZonePass(zonePass, result.outcomes.values) else null
                 if (unrecorded == null) result else result.withAdmissionOutcomes(mapOf(ZONE_RECORD_OUTCOME_ID to unrecorded))
+            } } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                reportIfAlarmsUnreadable()
+                throw e
             }
         }
     }
@@ -2524,7 +2609,7 @@ class AlarmScheduler @Inject constructor(
         DirectBootAlarmCache.readArmedFallback(context)?.takeIf { it.alarmId !in enabledIds }
             ?.let { DirectBootAlarmCache.cancelSnapshot(context, it) }
         enabledAlarms.filter { onlyAlarmId == null || it.id == onlyAlarmId }.chunked(safeBatchSize).forEach { batch ->
-            batch.forEach { alarm ->
+            batch.forEach { alarm -> try {
                 val settlementOutcome: ScheduleOutcome? = withMainSlotLock(alarm.id) {
                     val freshAlarm = repository.getById(alarm.id)
                         ?: return@withMainSlotLock ScheduleOutcome.NoArm(alarm.id, "MISSING_ALARM")
@@ -2702,9 +2787,17 @@ class AlarmScheduler @Inject constructor(
                     is ScheduleOutcome.NoArm -> noArm++
                     else -> {}
                 }
-            }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // One alarm that cannot be stored must not keep the alarms after it from being reserved.
+                Log.e("AlarmScheduler", "Alarm ${alarm.id} could not be rescheduled", e)
+                outcomesMap[alarm.id] = ScheduleOutcome.RegistrationFailed(alarm.id, e)
+                failed++
+            } }
             yield()
         }
+        reportReservations(outcomesMap, enabledAlarms, complete = onlyAlarmId == null)
         WidgetUpdater.requestUpdate(context)
         syncBedtimeDndRule()
 
@@ -3206,7 +3299,15 @@ class AlarmScheduler @Inject constructor(
         return withSchedulerRecoveryGate(
             onBlocked = { ScheduleOutcome.NoArm(alarmId, "RESTORE_PREPARED_FENCE") }
         ) {
-            val alarm = repository.getById(alarmId) ?: return@withSchedulerRecoveryGate ScheduleOutcome.NoArm(alarmId, "MISSING_ALARM")
+            val alarm = try {
+                repository.getById(alarmId)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                updateReservationAlerts { ReservationAlerts.reportUnknown(context) }
+                retryReservations()
+                throw e
+            } ?: return@withSchedulerRecoveryGate ScheduleOutcome.NoArm(alarmId, "MISSING_ALARM")
 
             if (!alarm.isRecurringSchedule) {
                 // One-shot alarm: set enabled = false in Room DB first so process death cannot leave an enabled unarmed definition.
@@ -3219,11 +3320,20 @@ class AlarmScheduler @Inject constructor(
             } else {
                 // Repeating alarm: schedule next occurrence (FLAG_UPDATE_CURRENT
                 // replaces any stale early-fire PendingIntent with the same requestCode).
-                val outcome = scheduleAssumingRecoveryLock(
-                    alarm,
-                    notBeforeMillis = if (firedScheduledAt > 0L) firedScheduledAt + 60_000L else 0L,
-                    firedScheduledAt = firedScheduledAt
-                )
+                val outcome = try {
+                    scheduleAssumingRecoveryLock(
+                        alarm,
+                        notBeforeMillis = if (firedScheduledAt > 0L) firedScheduledAt + 60_000L else 0L,
+                        firedScheduledAt = firedScheduledAt
+                    )
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    reportReservations(mapOf(alarmId to ScheduleOutcome.RegistrationFailed(alarmId, e)), listOf(alarm))
+                    retryReservations()
+                    throw e
+                }
+                reportReservations(mapOf(alarmId to outcome), listOf(alarm))
                 if (outcome is ScheduleOutcome.RegistrationFailed) {
                     Log.w("AlarmScheduler", "Post-fire re-arm registration failed for alarm $alarmId; enqueuing BootRescheduleWorker for durable recovery")
                     try {
@@ -4105,6 +4215,7 @@ class AlarmScheduler @Inject constructor(
 
     internal suspend fun reconstructOwnerFireWatchdogs(batchResult: ScheduleOutcome.BatchResult) {
         if (!routeAuthority.isOwnerRouteActive()) return
+        readEnabledForReport()?.let { reportReservations(batchResult.outcomes, it, complete = true) }
         val epoch = currentRestoreEpochOrNull() ?: return
         for (outcome in batchResult.outcomes.values) {
             val armed = outcome as? ScheduleOutcome.Armed ?: continue

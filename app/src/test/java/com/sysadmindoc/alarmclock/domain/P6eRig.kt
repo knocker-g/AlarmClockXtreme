@@ -34,10 +34,14 @@ import org.robolectric.Shadows.shadowOf
  * The real repository, scheduler, Owner, reconciler and assessor over one in-memory database, with a route that can
  * be switched. No local incarnation marker exists, as on every installation.
  */
-internal class P6eRig(val context: Context, @Volatile var ownerActive: Boolean = false) {
-    val db = Room.inMemoryDatabaseBuilder(context, AlarmDatabase::class.java).allowMainThreadQueries().build()
+internal class P6eRig(val context: Context, @Volatile var ownerActive: Boolean = false, onDisk: String? = null) {
+    val db = (if (onDisk == null) Room.inMemoryDatabaseBuilder(context, AlarmDatabase::class.java) else
+        Room.databaseBuilder(context, AlarmDatabase::class.java, onDisk).setJournalMode(androidx.room.RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING))
+        .allowMainThreadQueries().build()
     val repository = AlarmRepository(db, db.alarmDao(), db.alarmGroupDao())
     var settings = AppSettings()
+    /** The run attempt that the workers see. */
+    var attempt = 0
     val prefs = mockk<PreferencesManager>(relaxed = true).also {
         coEvery { it.getCurrentSettings() } answers { settings }
         every { it.getCachedSettings() } answers { settings }
@@ -87,7 +91,7 @@ internal class P6eRig(val context: Context, @Volatile var ownerActive: Boolean =
     }
 
     private fun params(vararg input: Pair<String, Any?>) = mockk<WorkerParameters>(relaxed = true).also {
-        every { it.runAttemptCount } returns 0
+        every { it.runAttemptCount } answers { attempt }
         every { it.inputData } returns workDataOf(*input)
     }
 
