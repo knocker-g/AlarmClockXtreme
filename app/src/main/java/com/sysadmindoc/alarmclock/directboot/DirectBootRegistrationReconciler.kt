@@ -3,6 +3,7 @@ package com.sysadmindoc.alarmclock.directboot
 import android.content.Context
 import android.content.SharedPreferences
 import android.os.Process
+import android.util.Log
 import androidx.annotation.VisibleForTesting
 
 /**
@@ -151,6 +152,9 @@ class DirectBootRegistrationReconciler internal constructor(
 ) {
     companion object {
         const val DEFAULT_LEASE_DURATION_MS = 15_000L
+        private const val TAG = "DirectBootReconciler"
+        /** Longer than Android allows a started service to take until it is in the foreground. */
+        private const val HANDOVER_WAIT_MS = 15_000L
 
         @Volatile
         private var defaultInstance: DirectBootRegistrationReconciler? = null
@@ -226,9 +230,96 @@ class DirectBootRegistrationReconciler internal constructor(
         }
     }
 
+    /** The due head that [settleDueHeads] found deliverable in the current pass. Passes never overlap. */
+    @Volatile
+    private var recoveryQualified: DirectBootV2NormalIntentIdentity? = null
+
+    /**
+     * Decides due queue heads by the approved KNO-75 late policy, so that they cannot block the alarms behind them:
+     * due before this boot or more than 300 seconds ago is recorded as missed; a shorter delay within this boot is
+     * delivered late. Anything that cannot be proven leaves the head where it is.
+     */
+    private fun settleDueHeads(now: Long, currentBoot: BootProvenance): DirectBootV2NormalIntentIdentity? {
+        repeat(DirectBootAlarmCache.QUEUE_MAX_CAPACITY) {
+            synchronized(DirectBootStorageLock.lock) {
+                val head = extractQueueHead(DirectBootAlarmCache.inspectQueueStorageState(context)) ?: return null
+                if (head.kind != DirectBootQueueItem.KIND_NORMAL || head.triggerTime > now ||
+                    head.evaluateEligibility(now = 0L, allowLegacyV1 = false) != QueueCandidateStatus.ELIGIBLE
+                ) return null
+                val marker = when (val read = DirectBootRegistrationMarker.read(context)) {
+                    is MarkerReadResult.Success -> read.marker
+                    is MarkerReadResult.Absent -> null
+                    else -> return null
+                }
+                if (marker != null && now < marker.updatedAtEpochMs) return null
+                val elapsed = currentBoot.lastElapsedRealtime ?: return null
+                val dueAtElapsed = head.triggerTime - (now - elapsed)
+                val rebooted = dueAtElapsed < 0L || marker != null && isBootProvenanceUnverified(marker.bootProvenance, currentBoot)
+                val identity = DirectBootV2NormalIntentIdentity.fromQueueItem(head)
+                val result = DirectBootMissedTransitionEngine.transitionMissed(
+                    context = context,
+                    occurrenceIdentity = FiredOccurrenceIdentity(
+                        kind = head.kind,
+                        alarmId = head.alarmId,
+                        triggerTime = head.triggerTime,
+                        generation = head.generation,
+                        instanceToken = head.instanceToken,
+                        restoreEpoch = head.restoreEpoch
+                    ),
+                    missedAt = now,
+                    facts = OverdueQualifiedFacts.of(
+                        rebootDetected = rebooted,
+                        clockRollbackDetected = false,
+                        isCancelled = false // A cancelled alarm is taken out of the queue.
+                    ),
+                    provenance = if (rebooted) OverdueTriggerProvenance.ColdBoot
+                    else OverdueTriggerProvenance.QualifiedRecovery(dueAtElapsed),
+                    currentElapsedRealtimeMs = elapsed
+                )
+                when (result) {
+                    is MissedTransitionResult.Confirmed, is MissedTransitionResult.AlreadyApplied ->
+                        Log.i(TAG, "Due alarm ${head.alarmId} recorded as missed (rebooted=$rebooted)")
+                    // Two services must not start at once: the service in handover calls again when it owns the output.
+                    is MissedTransitionResult.Rejected.InsufficientLateness ->
+                        return identity.takeUnless { handoverInProgress(now, currentBoot) }
+                    else -> {
+                        Log.w(TAG, "Due alarm ${head.alarmId} stays undecided: ${result::class.simpleName}")
+                        return null
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    private fun handoverInProgress(now: Long, currentBoot: BootProvenance): Boolean {
+        val owner = (DirectBootDurableOwnerStore.read(context) as? OwnerReadResult.Success)?.owner ?: return false
+        return owner.state == OwnerState.HANDOVER_PENDING &&
+            DirectBootDurableOwnerStore.isSameBootProvenance(owner.bootProvenance, currentBoot) &&
+            now - owner.updatedAtEpochMs in 0 until HANDOVER_WAIT_MS
+    }
+
+    /**
+     * Reserves the alarm behind [firing] before the delivery is stored. If the process ends between that and the next
+     * pass, the reservation is already there; the pass afterwards sets the same PendingIntent again.
+     */
+    fun armSuccessorAhead(firing: DirectBootV2NormalIntentIdentity) {
+        val items = synchronized(DirectBootStorageLock.lock) {
+            (DirectBootAlarmCache.inspectQueueStorageState(context) as? QueueStorageState.ValidWithItems)?.items
+        } ?: return
+        if (items.size < 2 || !matchesIdentity(items[0], firing)) return
+        val next = items[1]
+        if (next.kind != DirectBootQueueItem.KIND_NORMAL || next.triggerTime <= clock() ||
+            next.evaluateEligibility(now = 0L, allowLegacyV1 = false) != QueueCandidateStatus.ELIGIBLE
+        ) return
+        val result = osBoundary.registerExactAlarm(DirectBootV2NormalIntentIdentity.fromQueueItem(next))
+        if (result !is ExactRegistrationResult.Accepted) Log.w(TAG, "Next alarm ${next.alarmId} not reserved ahead: $result")
+    }
+
     private fun executeReconciliationPass(passContext: EffectPassContext): ReconcilerResult {
         val now = clock()
         val currentBoot = currentBootProvenance()
+        recoveryQualified = settleDueHeads(now, currentBoot)
 
         val initialQueueState: QueueStorageState
         val initialMarker: DirectBootRegistrationMarker
@@ -365,7 +456,8 @@ class DirectBootRegistrationReconciler internal constructor(
             val derivedPlan = DirectBootRegistrationPlanner.plan(
                 queueState = freshQueueState,
                 nowEpochMs = now,
-                currentlyArmedIdentity = latestMarker.activeIdentity
+                currentlyArmedIdentity = latestMarker.activeIdentity,
+                recoveryQualified = recoveryQualified
             )
 
             // Discriminator C: AlreadyArmed on same boot without scheduled-state evidence surfaces RecoveryRequired
@@ -818,7 +910,8 @@ class DirectBootRegistrationReconciler internal constructor(
             freshPlan = DirectBootRegistrationPlanner.plan(
                 queueState = freshQueueState,
                 nowEpochMs = now,
-                currentlyArmedIdentity = null
+                currentlyArmedIdentity = null,
+                recoveryQualified = recoveryQualified
             )
 
             freshNewToArm = extractNewIdentity(freshPlan)

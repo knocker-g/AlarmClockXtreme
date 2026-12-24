@@ -632,6 +632,8 @@ class DirectBootAlarmService : Service() {
             return
         }
         val promotedOwner = promoteRes.owner
+        // An alarm of the same minute waited for this handover; it takes the output over as its own delivery.
+        handler.post { DirectBootAlarmReceiver.reconcileNext(deContext, "V2_ACTIVE") }
 
         // 4. Stop any prior local Alarm 1 playback/autoStop now that Alarm 2 owns V2_ACTIVE
         autoStopRunnable?.let { handler.removeCallbacks(it) }
@@ -824,6 +826,7 @@ class DirectBootAlarmService : Service() {
             updatedAtEpochMs = System.currentTimeMillis()
         )
         val writeRes = DirectBootDurableOwnerStore.write(deContext, idleOwner, expectedOwnerSeq = expectedOwner.ownerSeq)
+        if (writeRes is OwnerWriteResult.Success) DirectBootAlarmReceiver.reconcileNext(deContext, "HANDOVER_RELEASED")
         if (writeRes is OwnerWriteResult.Success &&
             UserManagerCompat.isUserUnlocked(this) &&
             DirectBootUnlockReceiver.hasUnretiredDeRecords(deContext)

@@ -275,6 +275,22 @@ class AlarmScheduler @Inject constructor(
     @androidx.annotation.VisibleForTesting
     internal var lastDirectBootReconcileResult: com.sysadmindoc.alarmclock.directboot.ReconcilerResult? = null
 
+    /**
+     * The V2 queue is only a projection, and the next one can be refused. What the alarm no longer has must not wait
+     * for it. Without a V2 queue, as in production, this does nothing.
+     */
+    private fun retireDirectBootV2(alarmId: Long, triggerTime: Long?, generation: Int) {
+        if (triggerTime != null && generation <= 0) return
+        if (!DirectBootAlarmCache.retireQueueEntries(context, alarmId, triggerTime, generation) || !v2RegistrationCapableProvider()) return
+        try {
+            testDirectBootReconcilerHook?.invoke(context) ?: com.sysadmindoc.alarmclock.directboot.DirectBootRegistrationReconciler
+                .getInstance(context)
+                .reconcile(com.sysadmindoc.alarmclock.directboot.RegistrationRequest(requestId = "RETIRE_$alarmId", reason = "RETIRE"))
+        } catch (e: Exception) {
+            Log.w("AlarmScheduler", "V2 reservation of alarm $alarmId could not be replaced", e)
+        }
+    }
+
     internal suspend fun runDirectBootProjectionHook(
         reason: String = "CE_MUTATION"
     ): DirectBootProjectionHookOutcome {
@@ -3998,6 +4014,7 @@ class AlarmScheduler @Inject constructor(
                     triggerTime = triggerTime,
                     generation = expectedGeneration ?: 0
                 )
+                retireDirectBootV2(alarmId, triggerTime, expectedGeneration ?: 0)
             }
             recordScheduleIncident(
                 alarmId = alarmId,
@@ -4132,6 +4149,7 @@ class AlarmScheduler @Inject constructor(
             triggerTime = armed.triggerTime,
             generation = alarm.generation
         )
+        retireDirectBootV2(armed.alarmId, armed.triggerTime, alarm.generation)
         try {
             scheduleFireWatchdog(
                 alarm = alarm,
@@ -4383,6 +4401,7 @@ class AlarmScheduler @Inject constructor(
                 context, alarmId, fallbackBeforeCancel
             )
             DirectBootAlarmCache.cancelArmedFallback(context, alarmId, maxGeneration = expectedGeneration)
+            retireDirectBootV2(alarmId, triggerTime = null, generation = expectedGeneration ?: 0)
             shouldReplenishDirectBootV1 =
                 removeOutcome.status == DirectBootAlarmCache.DirectBootV1RemoveStatus.CLEARED
 

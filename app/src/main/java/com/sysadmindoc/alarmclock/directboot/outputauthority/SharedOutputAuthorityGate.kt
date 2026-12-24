@@ -110,7 +110,12 @@ class SharedOutputAuthorityGate(
 
         synchronized(DirectBootStorageLock.lock) {
             // Cross-lane check against V2 & unlocked claim store inside DE lock to eliminate TOCTOU
-            checkV2CrossLane(deContext, key)?.let { return it }
+            // A mere queue entry is only a projection. It blocks the locked-boot V1 path when V2 holds the reservation;
+            // after the unlock the ordinary delivery goes ahead, and the claim written below keeps V2 from ringing too.
+            checkV2CrossLane(
+                deContext, key,
+                blockOnQueueCandidate = directBootModeOnly && isReservedByV2(deContext, key)
+            )?.let { return it }
 
             val unlockedBlocking = when (val unlockedState = DirectBootLegacyClaimStore.inspectUnlockedStorageState(deContext)) {
                 is LegacyClaimStorageState.Corrupt ->
@@ -368,7 +373,7 @@ class SharedOutputAuthorityGate(
         val deContext = if (context.isDeviceProtectedStorage) context else context.createDeviceProtectedStorageContext()
 
         // Cross-lane check against V2
-        checkV2CrossLane(deContext, key)?.let {
+        checkV2CrossLane(deContext, key, blockOnQueueCandidate = false)?.let {
             arbiter.releaseIfMatches(key, activeNonce)
             abortClaiming(deContext, key, activeNonce, effectiveBootCount, LegacyTerminalOutcome.DUPLICATE_ABORTED)
             return it
@@ -840,6 +845,16 @@ class SharedOutputAuthorityGate(
             )
         }
     }
+
+    /** An unreadable marker counts as a reservation. */
+    private fun isReservedByV2(context: Context, key: OutputOccurrenceKey): Boolean =
+        when (val read = com.sysadmindoc.alarmclock.directboot.DirectBootRegistrationMarker.read(context)) {
+            is com.sysadmindoc.alarmclock.directboot.MarkerReadResult.Absent -> false
+            is com.sysadmindoc.alarmclock.directboot.MarkerReadResult.Success ->
+                listOfNotNull(read.marker.activeIdentity, read.marker.registeringTarget)
+                    .any { it.alarmId == key.alarmId && it.triggerTime == key.scheduledAt }
+            else -> true
+        }
 
     private fun checkV2CrossLane(
         context: Context,
