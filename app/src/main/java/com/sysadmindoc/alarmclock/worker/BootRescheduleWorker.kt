@@ -440,7 +440,7 @@ class BootRescheduleWorker @AssistedInject constructor(
             Log.e(TAG, "Failed to reschedule alarms after $sourceAction", e)
             if (!reservationsAttempted) alarmScheduler.reportRecoveryInterrupted(e)
             if (runAttemptCount < MAX_ATTEMPTS) Result.retry() else Result.failure()
-        }.also { if (it is Result.Failure) ReservationAlertNotifier.announce(applicationContext) }
+        }.also { if (it == Result.failure()) ReservationAlertNotifier.announce(applicationContext) }
     }
 
     private suspend fun doWorkCanonical(
