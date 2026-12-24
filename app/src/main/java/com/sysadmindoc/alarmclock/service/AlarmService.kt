@@ -3055,6 +3055,7 @@ class AlarmService : Service() {
             return
         }
 
+        // Nothing before the sound may wait for the database: another writer can hold it for a long time.
         wearNextAlarmBridge.publishAlarmFiring(alarm)
         try {
             if (isForeground.compareAndSet(false, true)) {
@@ -3063,7 +3064,7 @@ class AlarmService : Service() {
                 getSystemService(NotificationManager::class.java)
                     .notify(NOTIFICATION_ID, notification)
             }
-            recordIncident(
+            recordIncidentAsync(
                 type = AlarmIncidentEvent.TYPE_NOTIFICATION,
                 status = AlarmIncidentEvent.STATUS_SUCCEEDED,
                 reasonCode = "ALARM_NOTIFICATION_POSTED",
@@ -3073,7 +3074,7 @@ class AlarmService : Service() {
             // Service may already be foregrounded or the system may reject
             // an update during teardown; neither is fatal — the alarm still
             // plays and the firing Activity is launched below.
-            recordIncident(
+            recordIncidentAsync(
                 type = AlarmIncidentEvent.TYPE_NOTIFICATION,
                 status = AlarmIncidentEvent.STATUS_FAILED,
                 reasonCode = "ALARM_NOTIFICATION_FAILED_${e.javaClass.simpleName}",
@@ -3088,7 +3089,7 @@ class AlarmService : Service() {
 
         val readiness = assessFiringUiReadiness(this)
         if (readiness != FiringUiReadinessReason.READY) {
-            recordIncident(
+            recordIncidentAsync(
                 type = AlarmIncidentEvent.TYPE_ACTIVITY_LAUNCH,
                 status = AlarmIncidentEvent.STATUS_FAILED,
                 reasonCode = "FIRING_UI_UNREACHABLE_${readiness.name}",
@@ -3105,14 +3106,14 @@ class AlarmService : Service() {
             )
             try {
                 startActivity(firingIntent)
-                recordIncident(
+                recordIncidentAsync(
                     type = AlarmIncidentEvent.TYPE_ACTIVITY_LAUNCH,
                     status = AlarmIncidentEvent.STATUS_SUCCEEDED,
                     reasonCode = "FIRING_ACTIVITY_LAUNCHED",
                     source = "AlarmService"
                 )
             } catch (e: Exception) {
-                recordIncident(
+                recordIncidentAsync(
                     type = AlarmIncidentEvent.TYPE_ACTIVITY_LAUNCH,
                     status = AlarmIncidentEvent.STATUS_FAILED,
                     reasonCode = "FIRING_ACTIVITY_FAILED_${e.javaClass.simpleName}",
@@ -3120,7 +3121,7 @@ class AlarmService : Service() {
                 )
             }
         } else {
-            recordIncident(
+            recordIncidentAsync(
                 type = AlarmIncidentEvent.TYPE_ACTIVITY_LAUNCH,
                 status = AlarmIncidentEvent.STATUS_SUCCEEDED,
                 reasonCode = "FIRING_ACTIVITY_FSI_POSTED",
