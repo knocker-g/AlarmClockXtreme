@@ -21,9 +21,11 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
 
 /** P6-F, R5: what follows after the unlock for an alarm that V2 rang before it. V2 is enabled for the test only. */
 @RunWith(RobolectricTestRunner::class)
+@Config(application = Application::class)
 class P6fDirectBootNextDayTest {
     private val context: Context = ApplicationProvider.getApplicationContext()
     private val de = context.createDeviceProtectedStorageContext()
