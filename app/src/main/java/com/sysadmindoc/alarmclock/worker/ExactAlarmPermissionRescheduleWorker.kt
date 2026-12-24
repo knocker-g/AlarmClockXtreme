@@ -36,6 +36,7 @@ class ExactAlarmPermissionRescheduleWorker @AssistedInject constructor(
                 Log.w(TAG, "Permission reschedule completed with ${batchResult.failedCount} registration failures; requesting retry (attempt ${runAttemptCount + 1}/$MAX_ATTEMPTS)")
                 Result.retry()
             } else {
+                if (batchResult.failedCount > 0) ReservationAlertNotifier.announce(applicationContext)
                 Result.success()
             }
         } catch (e: TimeoutCancellationException) {
