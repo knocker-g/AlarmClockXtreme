@@ -203,6 +203,30 @@ class P6fZoneCheckTimeoutTest {
         }
     }
 
+    /** Takes a minute, the shortest automatic stop there is. The stop used to end the process instead of the alarm. */
+    @Test
+    fun automaticStop_endsTheAlarmAndTheService() = runBlocking<Unit> {
+        rig.settings = AppSettings(autoSilenceMinutes = 1, repeatMissedAlarms = false)
+        val (id, due) = dueNow()
+        val controller = service()
+        try {
+            controller.get().onStartCommand(startIntent(rig.alarm(id), due), 0, 1)
+            waitUntil("ringing") { rings(id) }
+            assertFalse(shadowOf(controller.get()).isStoppedBySelf)
+            withTimeout(120_000L) {
+                while (!shadowOf(controller.get()).isStoppedBySelf) {
+                    shadowOf(Looper.getMainLooper()).idle()
+                    delay(20L)
+                }
+            }
+            assertEquals(null, AlarmService.activeAlarm.get())
+            assertTrue(shadowOf(controller.get()).isForegroundStopped)
+            assertTrue(rig.incidents.getRecent(50).any { it.alarmId == id && it.reasonCode == "AUTO_SILENCED_AFTER_1_MINUTES" })
+        } finally {
+            controller.destroy()
+        }
+    }
+
     private fun beyondTheLimit(database: Boolean) = runBlocking {
         val (id, due) = dueNow()
         val (other, _) = dueNow()
