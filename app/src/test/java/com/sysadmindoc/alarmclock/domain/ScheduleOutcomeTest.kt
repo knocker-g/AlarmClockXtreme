@@ -181,6 +181,8 @@ class ScheduleOutcomeTest {
         alarmRepo.save(alarm2)
 
         every { calculator.calculate(any()) } returns System.currentTimeMillis() + 3600_000L
+        // Without a time zone record the first run evaluates every alarm, which asks for the time from a given moment.
+        every { calculator.calculate(any(), any()) } returns System.currentTimeMillis() + 3600_000L
 
         val batchResult = scheduler.rescheduleAllInBatches()
         assertEquals(1, batchResult.totalProcessed)

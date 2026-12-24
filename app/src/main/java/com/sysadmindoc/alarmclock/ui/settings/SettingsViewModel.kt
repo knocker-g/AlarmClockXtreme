@@ -391,9 +391,6 @@ class SettingsViewModel @Inject constructor(
     fun updateCalendarCommuteBaselineMinutes(minutes: Int) = updateCalendarAutoAlarmSettings {
         it.copy(calendarCommuteBaselineMinutes = minutes.coerceIn(0, 240))
     }
-    fun updateCalendarCommuteWeatherExtraMinutes(minutes: Int) = updateCalendarAutoAlarmSettings {
-        it.copy(calendarCommuteWeatherExtraMinutes = minutes.coerceIn(0, 120))
-    }
     fun clearLearnedCommuteHistory() {
         viewModelScope.launch(Dispatchers.IO) { commuteHistoryStore.clear() }
     }

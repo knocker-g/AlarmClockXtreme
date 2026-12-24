@@ -9,6 +9,7 @@ import com.sysadmindoc.alarmclock.data.local.entity.ScheduleException
 import com.sysadmindoc.alarmclock.data.model.Alarm
 import com.sysadmindoc.alarmclock.data.repository.AlarmRepository
 import com.sysadmindoc.alarmclock.data.repository.HolidayRepository
+import com.sysadmindoc.alarmclock.domain.AlarmScheduler
 import com.sysadmindoc.alarmclock.domain.evaluator.DurableOneTimeOverrideAdapter
 import com.sysadmindoc.alarmclock.domain.evaluator.LocalHolidayClassifier
 import com.sysadmindoc.alarmclock.domain.evaluator.OneTimeOverrideOutcome
@@ -82,7 +83,10 @@ class UpcomingTimelineViewModel @Inject constructor(
         coordinator.observeProjection(
             nowEpochMsProvider = { nowEpochMsProvider() },
             evaluationZoneIdProvider = { zoneIdProvider() },
-            holidayClassifierProvider = { getHolidayClassifier() }
+            holidayClassifierProvider = { getHolidayClassifier() },
+            consumedOccurrenceKeysProvider = {
+                AlarmScheduler.consumedOccurrenceKeys(context, alarmRepository.getEnabledNormalAlarms(), zoneIdProvider())
+            }
         ),
         preferencesManager.settings,
         _overrideTarget,

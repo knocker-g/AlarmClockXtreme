@@ -626,7 +626,7 @@ class ScheduleOccurrenceEvaluatorTest {
     }
 
     @Test
-    fun `19 Personal HIDE timing fields solarOffset, smartAlarm, and weatherEarly return INVALID_SCHEDULE_NEEDS_REPAIR`() {
+    fun `19 Personal HIDE timing fields solarOffset and smartAlarm return INVALID_SCHEDULE_NEEDS_REPAIR and a stored weatherEarly is ignored`() {
         val solarAlarm = Alarm(id = 22L, hour = 7, minute = 0, isEnabled = true, scheduleKind = Alarm.SCHEDULE_KIND_REPEATING, repeatDays = setOf(DayOfWeek.WEDNESDAY), solarOffsetMinutes = 15)
         val evaluatedSolar = evaluator.evaluateOccurrence(solarAlarm, fromTimeMs, evaluationZoneId = zoneId)
         assertNotNull(evaluatedSolar)
@@ -640,7 +640,9 @@ class ScheduleOccurrenceEvaluatorTest {
         val weatherAlarm = Alarm(id = 24L, hour = 7, minute = 0, isEnabled = true, scheduleKind = Alarm.SCHEDULE_KIND_REPEATING, repeatDays = setOf(DayOfWeek.WEDNESDAY), weatherEarlyMinutes = 10)
         val evaluatedWeather = evaluator.evaluateOccurrence(weatherAlarm, fromTimeMs, evaluationZoneId = zoneId)
         assertNotNull(evaluatedWeather)
-        assertEquals(OccurrenceDecision.INVALID_SCHEDULE_NEEDS_REPAIR, evaluatedWeather!!.decision)
+        assertEquals(OccurrenceDecision.NORMAL_TRIGGER, evaluatedWeather!!.decision)
+        assertEquals("The lead never moves the time", evaluatedWeather.baseTriggerTimeEpochMs, evaluatedWeather.targetTriggerTimeEpochMs)
+        assertEquals(LocalTime.of(7, 0), java.time.Instant.ofEpochMilli(evaluatedWeather.targetTriggerTimeEpochMs).atZone(zoneId).toLocalTime())
     }
 
     @Test

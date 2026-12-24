@@ -79,6 +79,19 @@ class UpcomingTimelineComposeTest {
         )
     }
 
+    @Test
+    fun needsRepairBanner_opensTheEditor_andOtherStatesOfferNoRepair() {
+        var repairs = 0
+        composeTestRule.setContent {
+            androidx.compose.foundation.layout.Column {
+                UpcomingStatusBanner(UpcomingProjectionFreshness.STALE, onRepair = { repairs += 100 })
+                UpcomingStatusBanner(UpcomingProjectionFreshness.NEEDS_REPAIR, onRepair = { repairs++ })
+            }
+        }
+        composeTestRule.onNodeWithText(context.getString(R.string.upcoming_timeline_repair_action)).performClick()
+        assertEquals(1, repairs)
+    }
+
     // 1. Active Change Time Once exposes Cancel Override button and dispatches click
     @Test
     fun activeChangeTimeOnce_rendersCancelOverride_andDispatchesClick() {

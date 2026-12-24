@@ -282,7 +282,7 @@ class UpcomingScheduleReconcileCoordinator @Inject constructor(
         holidayClassifierProvider: suspend () -> LocalHolidayClassifier = { LocalHolidayClassifier.ALL_UNKNOWN },
         holidaySnapshotProvider: ((LocalDate) -> HolidaySnapshot)? = null,
         activeFiringAlarmIdsProvider: () -> Set<Long> = { emptySet() },
-        consumedOccurrenceKeysProvider: () -> Set<String> = { emptySet() },
+        consumedOccurrenceKeysProvider: suspend () -> Set<String> = { emptySet() },
         allowHidePersonalRuntimeFeatures: Boolean = false
     ): Flow<UpcomingScheduleProjection> {
         val alarmsDbFlow: Flow<Any?> = try {

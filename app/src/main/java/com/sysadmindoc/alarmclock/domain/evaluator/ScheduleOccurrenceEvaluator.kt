@@ -152,7 +152,6 @@ class ScheduleOccurrenceEvaluator(
                     alarm.timezonePolicy == Alarm.TIMEZONE_POLICY_FIXED ||
                     alarm.solarOffsetMinutes != 0 ||
                     alarm.smartAlarmEnabled ||
-                    alarm.weatherEarlyMinutes != 0 ||
                     (isExplicitRepeating && alarm.specificDate.isNotBlank())
 
             if (usesHideFeatures) {

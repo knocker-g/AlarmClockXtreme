@@ -240,6 +240,96 @@ class ScheduleAuthorityPreflightAssessorTest {
     }
 
     @Test
+    fun `Hue alone does not block an alarm`() = runBlocking {
+        coEvery { alarmRepository.getAll() } returns listOf(testAlarm.copy(hueEnabled = true))
+        authorityDao.insertMeta(testMeta)
+        authorityDao.insertAuthority(readyAuthority.copy(definitionRevision = ScheduleAuthorityBootstrapAdapter.computeDefinitionRevision(testAlarm.copy(hueEnabled = true))))
+
+        val report = assessor.assessCutoverReadiness()
+
+        assertEquals(AlarmCohortClassification.OWNER_READY, report.classifications[42L])
+        assertFalse(report.blockerReasons.contains(ScheduleAuthorityPreflightAssessor.BLOCKER_UNSUPPORTED_SCHEDULING_POLICY))
+    }
+
+    /** Rows written with the alarm itself carry their own token; the Owner schedules them without the marker. */
+    @Test
+    fun `row created with the alarm is ready although no local marker exists`() = runBlocking {
+        coEvery { localReader.readLocalEvidence() } returns LocalEvidenceReadResult.Success(MarkerState.ABSENT, null, CompletionState.UNKNOWN)
+        coEvery { alarmRepository.getAll() } returns listOf(testAlarm)
+        authorityDao.insertMeta(testMeta)
+        authorityDao.insertAuthority(readyAuthority.copy(instanceToken = "auth_42_gen_1_0f8fad5b-d9cb-469f-a165-70867728950e"))
+
+        val report = assessor.assessCutoverReadiness()
+
+        assertEquals(AlarmCohortClassification.OWNER_READY, report.classifications[42L])
+        assertFalse(report.cutoverReady)
+    }
+
+    /** Without a marker only the exact token that saving writes proves the row; a similar one proves nothing. */
+    @Test
+    fun `a token that only looks like a saved one is not accepted`() = runBlocking {
+        coEvery { localReader.readLocalEvidence() } returns LocalEvidenceReadResult.Success(MarkerState.ABSENT, null, CompletionState.UNKNOWN)
+        coEvery { alarmRepository.getAll() } returns listOf(testAlarm)
+        authorityDao.insertMeta(testMeta)
+        val uuid = "0f8fad5b-d9cb-469f-a165-70867728950e"
+        val good = readyAuthority.copy(instanceToken = "auth_42_gen_1_$uuid")
+        val bad = listOf(
+            good.copy(instanceToken = "auth_42_"), good.copy(instanceToken = "auth_42_gen_1_abc"), good.copy(instanceToken = "auth_42_gen_1_${uuid}x"),
+            good.copy(instanceToken = "auth_7_gen_1_$uuid"), good.copy(instanceToken = "auth_42_gen_99_$uuid"), good.copy(instanceToken = "auth_42_gen_0_$uuid"),
+            good.copy(restoreEpoch = good.restoreEpoch + 1), good.copy(definitionRevision = good.definitionRevision + 1), good.copy(lifecycle = "DISABLED")
+        )
+        for (row in bad + good) {
+            authorityDao.deleteAuthorityByAlarmId(42L)
+            authorityDao.insertAuthority(row)
+            val report = assessor.assessCutoverReadiness()
+            assertEquals("$row", row == good, report.classifications[42L] == AlarmCohortClassification.OWNER_READY)
+            assertFalse(report.cutoverReady)
+        }
+    }
+
+    /** Reports only: the alarm rows, the ledger and the enabled intent stay as they are, and a repaired alarm passes. */
+    @Test
+    fun `findings separate unschedulable alarms from unsupported features and clear after the repair`() = runBlocking {
+        coEvery { localReader.readLocalEvidence() } returns LocalEvidenceReadResult.Success(MarkerState.ABSENT, null, CompletionState.UNKNOWN)
+        val hue = testAlarm.copy(id = 1L, hueEnabled = true)
+        val weather = testAlarm.copy(id = 2L, weatherEarlyMinutes = 10, hueEnabled = true)
+        val both = testAlarm.copy(id = 3L, weatherEarlyMinutes = 10, smartAlarmEnabled = true)
+        val old = testAlarm.copy(id = 4L)
+        val oldSmart = testAlarm.copy(id = 5L, smartAlarmEnabled = true)
+        val off = testAlarm.copy(id = 6L, smartAlarmEnabled = true, isEnabled = false)
+        fun row(alarm: Alarm) = readyAuthority.copy(
+            alarmId = alarm.id, instanceToken = "auth_${alarm.id}_gen_1_0f8fad5b-d9cb-469f-a165-70867728950e",
+            definitionRevision = ScheduleAuthorityBootstrapAdapter.computeDefinitionRevision(alarm)
+        )
+        authorityDao.insertMeta(testMeta)
+        listOf(hue, weather, both).forEach { authorityDao.insertAuthority(row(it)) }
+        coEvery { alarmRepository.getAll() } returns listOf(hue, weather, both, old, oldSmart, off)
+        val rows = authorityDao.getAllAuthorities()
+
+        val report = assessor.assessCutoverReadiness()
+
+        assertEquals(
+            mapOf(
+                3L to CutoverAlarmFinding(setOf(CutoverAlarmIssue.SMART_TIMING), schedulable = true),
+                4L to CutoverAlarmFinding(setOf(CutoverAlarmIssue.NO_AUTHORITY_EVIDENCE), schedulable = false),
+                5L to CutoverAlarmFinding(setOf(CutoverAlarmIssue.SMART_TIMING, CutoverAlarmIssue.NO_AUTHORITY_EVIDENCE), schedulable = false)
+            ),
+            report.findings
+        )
+        assertEquals(AlarmCohortClassification.OWNER_READY, report.classifications[1L])
+        assertEquals(rows, authorityDao.getAllAuthorities())
+        assertFalse(report.cutoverReady)
+
+        val repaired = both.copy(smartAlarmEnabled = false)
+        authorityDao.deleteAuthorityByAlarmId(3L)
+        authorityDao.insertAuthority(row(repaired))
+        coEvery { alarmRepository.getAll() } returns listOf(repaired)
+        val after = assessor.assessCutoverReadiness()
+        assertEquals(emptyMap<Long, CutoverAlarmFinding>(), after.findings)
+        assertEquals(AlarmCohortClassification.OWNER_READY, after.classifications[3L])
+    }
+
+    @Test
     fun `legacyBypassesReachable is true when owner provider is null and reports explicit blockers`() = runBlocking {
         coEvery { alarmRepository.getAll() } returns listOf(testAlarm)
         authorityDao.insertMeta(testMeta)

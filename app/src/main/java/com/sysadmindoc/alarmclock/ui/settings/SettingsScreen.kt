@@ -278,7 +278,6 @@ fun SettingsScreen(
     var showTemperatureMenu by remember { mutableStateOf(false) }
     var showCalendarLeadMenu by remember { mutableStateOf(false) }
     var showCommuteBaselineMenu by remember { mutableStateOf(false) }
-    var showCommuteWeatherMenu by remember { mutableStateOf(false) }
     var showClearCommuteHistoryDialog by remember { mutableStateOf(false) }
     var showLanguageDialog by rememberSaveable { mutableStateOf(false) }
     val context = LocalContext.current
@@ -681,34 +680,6 @@ fun SettingsScreen(
                     }
                 )
 
-                SettingsActionRow(
-                    label = stringResource(R.string.settings_weather_buffer),
-                    value = stringResource(R.string.settings_minutes_short, state.settings.calendarCommuteWeatherExtraMinutes),
-                    supportingText = stringResource(R.string.settings_weather_buffer_description),
-                    onClick = { showCommuteWeatherMenu = true },
-                    enabled = state.settings.calendarCommuteAwareEnabled,
-                    dropdownMenu = {
-                        DropdownMenu(
-                            expanded = showCommuteWeatherMenu,
-                            onDismissRequest = { showCommuteWeatherMenu = false }
-                        ) {
-                            listOf(0, 10, 15, 20, 30, 45, 60).forEach { minutes ->
-                                DropdownMenuItem(
-                                    text = {
-                                        Text(
-                                            if (minutes == 0) stringResource(R.string.settings_no_weather_buffer)
-                                            else pluralStringResource(R.plurals.settings_minutes, minutes, minutes)
-                                        )
-                                    },
-                                    onClick = {
-                                        viewModel.updateCalendarCommuteWeatherExtraMinutes(minutes)
-                                        showCommuteWeatherMenu = false
-                                    }
-                                )
-                            }
-                        }
-                    }
-                )
                 BufferedSettingsTextField(
                     value = state.settings.googleRoutesApiKey,
                     onCommit = viewModel::updateGoogleRoutesApiKey,
