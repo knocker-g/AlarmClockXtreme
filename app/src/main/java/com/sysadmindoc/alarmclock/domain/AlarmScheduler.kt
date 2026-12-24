@@ -1510,14 +1510,16 @@ class AlarmScheduler @Inject constructor(
         val changedTime = repository.database.scheduleExceptionDao().getExceptionsForAlarmGeneration(alarm.id, alarm.generation)
             .any { it.overrideTriggerTime == scheduledAt }
         val now = System.currentTimeMillis()
-        if (changedTime || holdsSnooze(alarm, now, left) || calculator.calculate(alarm.sanitized()) <= now) return false
+        // The clock may have been set back since the delivery, so a reservation has to be later than both.
+        val after = maxOf(now, scheduledAt)
+        if (changedTime || holdsSnooze(alarm, now, left) || calculator.calculate(alarm.sanitized()) <= after) return false
         replacedFires[alarm.id] = scheduledAt
         var replaced = false
         try {
             val outcome = withSchedulerRecoveryGate<ScheduleOutcome>(
                 onBlocked = { ScheduleOutcome.NoArm(alarm.id, "RESTORE_PREPARED_FENCE") }
             ) { scheduleAssumingRecoveryLock(alarm) }
-            replaced = outcome is ScheduleOutcome.Armed && outcome.triggerTime > now
+            replaced = outcome is ScheduleOutcome.Armed && outcome.triggerTime > after
             return replaced
         } finally {
             if (!replaced) replacedFires.remove(alarm.id, scheduledAt)
