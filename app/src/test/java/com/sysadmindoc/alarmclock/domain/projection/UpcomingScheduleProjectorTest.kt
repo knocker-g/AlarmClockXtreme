@@ -520,6 +520,24 @@ class UpcomingScheduleProjectorTest {
     }
 
     @Test
+    fun `needsRepairAlarms_namesTheAlarmsBehindTheBanner_andIgnoresHue`() {
+        val base = Alarm(hour = 7, minute = 0, isEnabled = true, scheduleKind = Alarm.SCHEDULE_KIND_REPEATING, repeatDays = setOf(DayOfWeek.WEDNESDAY))
+        val projection = projector.projectUpcomingSchedule(
+            alarms = listOf(
+                base.copy(id = 1L, hueEnabled = true),
+                base.copy(id = 2L, smartAlarmEnabled = true),
+                base.copy(id = 3L, weatherEarlyMinutes = 10),
+                base.copy(id = 4L, smartAlarmEnabled = true, isEnabled = false)
+            ),
+            nowEpochMs = nowEpochMs, horizonDays = 7, evaluationZoneId = zoneId
+        )
+        assertEquals(listOf(2L), projection.needsRepairAlarms)
+        assertEquals("A stored weather lead is shown at the set time", setOf(LocalTime.of(7, 0)), projection.allOccurrences.filter { it.alarmId == 3L }.map { it.localDisplayTime }.toSet())
+        assertEquals(UpcomingProjectionFreshness.NEEDS_REPAIR, projection.projectionFreshness)
+        assertEquals(1L, projection.nextNormalOccurrence?.alarmId)
+    }
+
+    @Test
     fun `P13_idempotentReadZeroSideEffects`() {
         val alarm = Alarm(
             id = 111L,

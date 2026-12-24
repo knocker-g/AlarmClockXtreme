@@ -125,7 +125,6 @@ data class FiringUiState(
     val locationDismissStatus: String = "",
     val weatherTemp: String? = null,
     val weatherDescription: String? = null,
-    val firedEarlyForWeather: Boolean = false,
     // Snooze cap. snoozesRemaining is null when the alarm is uncapped.
     val snoozesUsed: Int = 0,
     val snoozesRemaining: Int? = null,
@@ -1032,11 +1031,7 @@ class AlarmFiringViewModel @Inject constructor(
                 else -> appContext.getString(R.string.alarmfiring_waiting_for_a_location_fix_leave, LocationDismissPolicy.coerceRadius(alarm.locationDismissRadius))
             },
             weatherTemp = weatherTemp,
-            weatherDescription = weatherDesc,
-            firedEarlyForWeather = alarm.weatherEarlyMinutes > 0 && weatherDesc != null &&
-                com.sysadmindoc.alarmclock.domain.AlarmScheduler.isSnowOrIceCode(
-                    cached?.current?.weatherCode ?: 0
-                )
+            weatherDescription = weatherDesc
         )
         // Start Simon sequence playback when Simon is the very first challenge.
         if (firstChallenge is Challenge.SimonSaysChallenge) {

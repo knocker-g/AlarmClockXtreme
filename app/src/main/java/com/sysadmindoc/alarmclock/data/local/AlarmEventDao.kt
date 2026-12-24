@@ -102,6 +102,17 @@ interface AlarmEventDao {
     )
     suspend fun findFinalTerminalEventsForAlarm(alarmId: Long): List<AlarmEvent>
 
+    /** Occurrences that rang; SKIPPED is left out because the user can take a skip back. */
+    @Query(
+        "SELECT DISTINCT scheduledTime FROM alarm_events " +
+            "WHERE alarmId = :alarmId AND scheduledTime BETWEEN :fromMs AND :toMs AND firedAt >= :firedSinceMs " +
+            "AND action IN ('DISMISSED', 'SNOOZED', 'MISSED')"
+    )
+    suspend fun findRungScheduledTimes(alarmId: Long, fromMs: Long, toMs: Long, firedSinceMs: Long): List<Long>
+
+    @Query("SELECT * FROM alarm_events WHERE alarmId = :alarmId ORDER BY actionAt DESC, id DESC LIMIT 1")
+    suspend fun findLatestForAlarm(alarmId: Long): AlarmEvent?
+
     @Query("DELETE FROM alarm_events")
     suspend fun deleteAll()
 }

@@ -629,16 +629,7 @@ fun AlarmFiringScreen(
                             color = AccentBlue
                         )
                     }
-                    if (state.firedEarlyForWeather) {
-                        AppStatusChip(
-                            label = stringResource(
-                                R.string.firing_weather_early,
-                                state.weatherDescription ?: stringResource(R.string.firing_weather_fallback)
-                            ),
-                            icon = Icons.Default.AcUnit,
-                            color = AccentBlue
-                        )
-                    } else if (state.weatherTemp != null) {
+                    if (state.weatherTemp != null) {
                         AppStatusChip(
                             label = stringResource(
                                 R.string.firing_weather_summary,

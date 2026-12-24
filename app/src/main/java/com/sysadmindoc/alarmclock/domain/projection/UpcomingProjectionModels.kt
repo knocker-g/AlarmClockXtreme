@@ -117,6 +117,7 @@ data class UpcomingDayGroup(
  * - [noCurrentOccurrenceAlarms]: list of enabled alarm IDs with valid definition but no future occurrence
  * - [disabledAlarms]: list of disabled alarm IDs
  * - [projectionFreshness]: overall composite freshness
+ * - [needsRepairAlarms]: enabled alarms whose definition must be changed before an occurrence can be shown
  */
 data class UpcomingScheduleProjection(
     val nextNormalOccurrence: UpcomingOccurrenceOutcome?,
@@ -126,7 +127,8 @@ data class UpcomingScheduleProjection(
     val disabledAlarms: List<Long>,
     val evaluationEpochMs: Long,
     val evaluationZoneId: ZoneId,
-    val projectionFreshness: UpcomingProjectionFreshness
+    val projectionFreshness: UpcomingProjectionFreshness,
+    val needsRepairAlarms: List<Long> = emptyList()
 )
 /**
  * Invalidation source or reason triggering an upcoming schedule projection update (KNO-156 / KNO-34 Slice B).
