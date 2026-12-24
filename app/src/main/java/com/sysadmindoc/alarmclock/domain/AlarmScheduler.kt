@@ -997,8 +997,10 @@ class AlarmScheduler @Inject constructor(
             ?: mainSlotMutexMap.computeIfAbsent(alarmId) { Mutex() }
     }
 
+    /** With [onBusy], a slot held by another operation is not waited for: [onBusy] supplies the result instead of [block]. */
     private suspend fun <T> withMainSlotLock(
         alarmId: Long,
+        onBusy: (() -> T)? = null,
         block: suspend () -> T
     ): T {
         val slotMutex = mainSlotMutex(alarmId)
@@ -1008,13 +1010,16 @@ class AlarmScheduler @Inject constructor(
                 block()
             }
         }
-        return slotMutex.withLock {
+        if (onBusy == null) slotMutex.lock() else if (!slotMutex.tryLock()) return onBusy()
+        try {
             val updatedLocks = (activeLocks ?: ScheduleAuthorityOwner.ActiveMainSlotLockContext.empty()).plus(slotMutex)
-            kotlinx.coroutines.withContext(updatedLocks) {
+            return kotlinx.coroutines.withContext(updatedLocks) {
                 withLegacyV1OccurrenceLock(alarmId) {
                     block()
                 }
             }
+        } finally {
+            slotMutex.unlock()
         }
     }
 
@@ -3993,7 +3998,8 @@ class AlarmScheduler @Inject constructor(
      * or it could not ring before the first unlock. Runs under the recovery gate, outside slot locks.
      *
      * @param replaceLater also takes the slot from an expired or later alarm. A cancellation fills an empty slot only.
-     * @param skipBusy never waits for another alarm's operation. Boot and health wait, so they converge.
+     * @param skipBusy never waits for another alarm's slot operation. Boot and health wait, so they converge.
+     *   It does wait for that alarm's short fire watchdog check, which would not refill the slot afterwards.
      */
     private suspend fun replenishDirectBootV1Snapshot(
         excludedAlarmId: Long = 0L,
@@ -4026,9 +4032,8 @@ class AlarmScheduler @Inject constructor(
 
             for (candidate in preliminaryCandidates) {
                 if (slotCovers(candidate.nextTriggerTime)) return
-                if (skipBusy && mainSlotMutex(candidate.id).isLocked) continue
 
-                val stopSearch = withMainSlotLock(candidate.id) {
+                val stopSearch = withMainSlotLock(candidate.id, onBusy = if (skipBusy) ({ false }) else null) {
                     val freshNow = System.currentTimeMillis()
                     if (!canScheduleExactAlarms()) return@withMainSlotLock true
 
