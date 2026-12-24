@@ -2582,6 +2582,35 @@ class AlarmScheduler @Inject constructor(
         }
     }
 
+    /**
+     * A one-time alarm that DirectBoot V2 rang before the unlock is over; otherwise its next time would be tomorrow.
+     * The evidence is the handed-over receipt or, until then, the delivery record. Neither exists while V2 is disabled.
+     */
+    private suspend fun settleOneTimeRungByDirectBootV2(alarm: Alarm, now: Long): ScheduleOutcome? {
+        val rangAt = alarm.nextTriggerTime
+        if (alarm.isRecurringSchedule || alarm.isQuickAlarm || rangAt <= 0L || rangAt > now) return null
+        val receipts = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            repository.database.directBootOccurrenceReceiptDao().findByAlarmId(alarm.id)
+        }
+        val rang = receipts.any {
+            it.triggerTime == rangAt && it.generation == alarm.generation && it.consumerOutcome == "CONSUMED_DELIVERED"
+        } || (com.sysadmindoc.alarmclock.directboot.DirectBootDeliveryLedger.readUnacknowledgedRecords(context) as?
+            com.sysadmindoc.alarmclock.directboot.LedgerStorageState.ValidWithRecords)?.records.orEmpty().any {
+            it.alarmId == alarm.id && it.triggerTime == rangAt && it.generation == alarm.generation && it.kind == Alarm.KIND_NORMAL &&
+                it.provenance != com.sysadmindoc.alarmclock.directboot.DirectBootDeliveryRecord.PROVENANCE_LEGACY_DELIVERY
+        }
+        if (!rang) return null
+        repository.setEnabled(alarm.id, enabled = false, nextTrigger = 0)
+        val cancelled = cancelScheduledEntriesAssumingRecoveryLock(
+            alarmId = alarm.id,
+            expectedGeneration = alarm.generation.takeIf { it > 0 },
+            expectedMaxNextTrigger = rangAt,
+            expectedRestoreEpoch = currentRestoreEpochOrNull()
+        )
+        return if (cancelled) ScheduleOutcome.NoArm(alarm.id, "ONE_SHOT_CONSUMED")
+        else ScheduleOutcome.RegistrationFailed(alarm.id, IllegalStateException("OS cancel failed for a one-time alarm that already rang"))
+    }
+
     private suspend fun rescheduleAllInBatchesAssumingRecoveryLock(
         forceRecalculate: Boolean = false,
         batchSize: Int = 25,
@@ -2617,7 +2646,8 @@ class AlarmScheduler @Inject constructor(
                         return@withMainSlotLock ScheduleOutcome.NoArm(alarm.id, "ALREADY_DISABLED")
                     }
                     when (val markerInspection = DirectBootAlarmCache.inspectFiredOneShotMarker(context, freshAlarm, now)) {
-                        is DirectBootAlarmCache.FiredOneShotMarkerInspection.NotMatched -> null
+                        is DirectBootAlarmCache.FiredOneShotMarkerInspection.NotMatched ->
+                            settleOneTimeRungByDirectBootV2(freshAlarm, now)
                         is DirectBootAlarmCache.FiredOneShotMarkerInspection.ReadFailed -> {
                             Log.w(
                                 "AlarmScheduler",
