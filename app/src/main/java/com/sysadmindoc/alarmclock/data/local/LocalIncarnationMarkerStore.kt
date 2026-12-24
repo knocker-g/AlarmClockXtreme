@@ -3,6 +3,7 @@ package com.sysadmindoc.alarmclock.data.local
 import android.content.Context
 import androidx.core.util.AtomicFile
 import com.sysadmindoc.alarmclock.domain.CompletionState
+import dagger.hilt.android.qualifiers.ApplicationContext
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -42,7 +43,7 @@ sealed interface LocalMarkerWriteResult {
 
 @Singleton
 class LocalIncarnationMarkerStore @Inject constructor(
-    private val context: Context
+    @ApplicationContext private val context: Context
 ) {
     companion object {
         const val CURRENT_FORMAT_VERSION = 1

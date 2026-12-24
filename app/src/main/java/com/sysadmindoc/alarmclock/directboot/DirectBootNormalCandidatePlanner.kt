@@ -193,10 +193,9 @@ object DirectBootNormalCandidatePlanner {
             }
 
             // Canonical Definition Revision verification
-            val expectedDefRev = ScheduleAuthorityBootstrapAdapter.computeDefinitionRevision(alarm)
-            if (authority.definitionRevision != expectedDefRev) {
+            if (!ScheduleAuthorityBootstrapAdapter.isDefinitionRevisionOf(alarm, authority.definitionRevision)) {
                 return NormalCandidatePlanResult.InconsistentSnapshot(
-                    "Definition revision mismatch on alarm ${alarm.id}: expected=$expectedDefRev, actual=${authority.definitionRevision}"
+                    "Definition revision mismatch on alarm ${alarm.id}: actual=${authority.definitionRevision}"
                 )
             }
 

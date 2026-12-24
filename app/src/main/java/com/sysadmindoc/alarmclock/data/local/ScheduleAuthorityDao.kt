@@ -130,6 +130,43 @@ interface ScheduleAuthorityDao {
     ): Int
 
     /**
+     * The Legacy counterpart of [settleAuthority]. The Legacy route changes the alarm row and AlarmManager without
+     * claiming the ledger, so an edit, a switch or a restore would leave its row pending for good. Called only after
+     * AlarmManager accepted the operation; it settles the row with the time that was accepted, and only while the row
+     * is still the one the caller read, the alarm still has that time and no restore came in between.
+     * [desiredTriggerMillis] is null for an accepted cancellation. The action key of an earlier Owner claim no longer
+     * describes the row and is dropped.
+     */
+    @Query("""
+        UPDATE schedule_authority
+        SET desiredOperation = :desiredOperation,
+            desiredTriggerMillis = :desiredTriggerMillis,
+            reconcileState = 'SETTLED',
+            actionKey = NULL
+        WHERE alarmId = :alarmId
+          AND instanceToken = :instanceToken
+          AND restoreEpoch = :restoreEpoch
+          AND scheduleRevision = :scheduleRevision
+          AND definitionRevision = :definitionRevision
+          AND lifecycle = 'LIVE'
+          AND (reconcileState = 'RECONCILING'
+               OR (reconcileState = 'SETTLED'
+                   AND (desiredOperation != :desiredOperation OR desiredTriggerMillis IS NOT :desiredTriggerMillis)))
+          AND EXISTS (SELECT 1 FROM alarms WHERE id = :alarmId AND isEnabled = 1
+                      AND nextTriggerTime = COALESCE(:desiredTriggerMillis, 0))
+          AND EXISTS (SELECT 1 FROM schedule_authority_meta WHERE id = 1 AND restoreEpoch = :restoreEpoch)
+    """)
+    suspend fun settleAcceptedLegacyOperation(
+        alarmId: Long,
+        instanceToken: String,
+        restoreEpoch: Long,
+        scheduleRevision: Long,
+        definitionRevision: Long,
+        desiredOperation: String,
+        desiredTriggerMillis: Long?
+    ): Int
+
+    /**
      * Generation-qualified lifecycle update for ScheduleAuthority (e.g. LIVE <-> DISABLED).
      * Strictly increments scheduleRevision by 1.
      *

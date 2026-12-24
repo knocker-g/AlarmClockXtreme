@@ -5,6 +5,7 @@ import com.sysadmindoc.alarmclock.data.local.AlarmDao
 import com.sysadmindoc.alarmclock.data.local.AlarmDatabase
 import com.sysadmindoc.alarmclock.data.local.AlarmGroupDao
 import com.sysadmindoc.alarmclock.data.local.entity.AlarmGroup
+import com.sysadmindoc.alarmclock.data.local.entity.ScheduleException
 import com.sysadmindoc.alarmclock.data.model.Alarm
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -111,7 +112,8 @@ class AlarmRepository @Inject constructor(
             } else {
                 sanitized
             }
-            val savedId = dao.insert(ordered)
+            // Saving over an existing alarm is an edit, and its ledger row must follow it.
+            val savedId = if (existing != null) updateInTx(existing, ordered).id else dao.insert(ordered)
 
             // When a brand-new Normal Alarm (id == 0) is created, admit V35 ScheduleAuthority & IssueSlot
             if (isTrueNewAlarm && !sanitized.isQuickAlarm) {
@@ -121,7 +123,7 @@ class AlarmRepository @Inject constructor(
                 val meta = authorityDao.getMetaById(1)
                     ?: throw IllegalStateException("Cannot admit ScheduleAuthority: ScheduleAuthorityMeta missing")
 
-                val currentDefRev = com.sysadmindoc.alarmclock.domain.ScheduleAuthorityBootstrapAdapter.computeDefinitionRevision(sanitized)
+                val currentDefRev = com.sysadmindoc.alarmclock.domain.ScheduleAuthorityBootstrapAdapter.computeDefinitionRevision(sanitized.copy(id = savedId))
                 val authority = com.sysadmindoc.alarmclock.data.local.entity.ScheduleAuthority(
                     alarmId = savedId,
                     instanceToken = "auth_${savedId}_gen_${sanitized.generation}_${java.util.UUID.randomUUID()}",
@@ -485,22 +487,65 @@ class AlarmRepository @Inject constructor(
         }
     }
 
-    suspend fun createGroupAndAlarm(groupName: String, alarm: Alarm): Long {
-        alarm.requireValidHolidayPolicy()
-        val id = database.withTransaction {
-            if (groupName.isNotBlank()) {
-                groupDao.insert(AlarmGroup(groupName))
+    suspend fun createGroupAndAlarm(groupName: String, alarm: Alarm): Long = save(alarm.copy(group = groupName))
+
+    enum class ConfirmedAlarmAdmission { CREATED, ALREADY_PRESENT, CHANGED, BLOCKED }
+
+    /**
+     * Creates the ledger row of an alarm that is older than the ledger, after the user confirmed the alarm exactly as
+     * [shown]. The row states that this content is adopted from now on; it proves nothing about the past. Id,
+     * generation, definition and exceptions stay as they are, so what already rang or was skipped keeps counting.
+     *
+     * Everything the user saw is compared again inside the transaction, and an existing row is never replaced.
+     */
+    suspend fun admitConfirmedAlarm(
+        shown: Alarm,
+        shownExceptions: List<ScheduleException>,
+        shownRestoreEpoch: Long
+    ): ConfirmedAlarmAdmission = database.withTransaction {
+        val authorityDao = database.scheduleAuthorityDao()
+        val issuedDao = database.issuedOccurrenceDao()
+        val current = dao.getById(shown.id)
+        val epoch = authorityDao.getMetaById(1)?.restoreEpoch ?: 0L
+        val slot = issuedDao.getSlot(shown.id)
+        when {
+            epoch <= 0L -> ConfirmedAlarmAdmission.BLOCKED
+            current == null || current != shown || !current.isEnabled || current.isQuickAlarm || current.generation <= 0 ||
+                epoch != shownRestoreEpoch ||
+                database.scheduleExceptionDao().getExceptionsForAlarmGeneration(current.id, current.generation) != shownExceptions ->
+                ConfirmedAlarmAdmission.CHANGED
+            authorityDao.getAuthorityByAlarmId(current.id) != null -> ConfirmedAlarmAdmission.ALREADY_PRESENT
+            database.durableOperationIntentDao().getUnresolvedIntentsByAlarmId(current.id).isNotEmpty() ||
+                slot?.currentIssueToken != null || issuedDao.countActivatedOccurrencesForAlarm(current.id) > 0 ->
+                ConfirmedAlarmAdmission.BLOCKED
+            else -> {
+                authorityDao.insertAuthority(
+                    com.sysadmindoc.alarmclock.data.local.entity.ScheduleAuthority(
+                        alarmId = current.id,
+                        instanceToken = "auth_${current.id}_gen_${current.generation}_${java.util.UUID.randomUUID()}",
+                        definitionRevision = com.sysadmindoc.alarmclock.domain.ScheduleAuthorityBootstrapAdapter
+                            .computeDefinitionRevision(current.sanitized()),
+                        scheduleRevision = current.revision.toLong().coerceAtLeast(1L),
+                        lifecycle = "LIVE",
+                        desiredOperation = "SET",
+                        desiredTriggerMillis = current.nextTriggerTime,
+                        reconcileState = "RECONCILING",
+                        restoreEpoch = epoch,
+                        actionKey = null
+                    )
+                )
+                if (slot == null) {
+                    issuedDao.insertSlotInitial(
+                        com.sysadmindoc.alarmclock.data.local.entity.IssueSlot(
+                            alarmId = current.id,
+                            generationId = current.generation.toLong(),
+                            currentIssueToken = null
+                        )
+                    )
+                }
+                ConfirmedAlarmAdmission.CREATED
             }
-            val sanitized = alarm.copy(group = groupName).sanitized()
-            val ordered = if (sanitized.id == 0L && sanitized.sortOrder == 0) {
-                sanitized.copy(sortOrder = dao.maxSortOrder() + AlarmDao.SORT_ORDER_STEP)
-            } else {
-                sanitized
-            }
-            dao.insert(ordered)
         }
-        coordinator?.invalidateAlarm(id, InvalidationReason.ALARM_DEFINITION_CHANGED)
-        return id
     }
 
     fun observeGroups(): Flow<List<String>> =
@@ -545,7 +590,7 @@ class AlarmRepository @Inject constructor(
                 savedIds.add(savedId)
 
                 if (!disabledAlarm.isQuickAlarm) {
-                    val currentDefRev = com.sysadmindoc.alarmclock.domain.ScheduleAuthorityBootstrapAdapter.computeDefinitionRevision(disabledAlarm)
+                    val currentDefRev = com.sysadmindoc.alarmclock.domain.ScheduleAuthorityBootstrapAdapter.computeDefinitionRevision(disabledAlarm.copy(id = savedId))
                     val authority = com.sysadmindoc.alarmclock.data.local.entity.ScheduleAuthority(
                         alarmId = savedId,
                         instanceToken = "auth_${savedId}_gen_${disabledAlarm.generation}_${java.util.UUID.randomUUID()}",
@@ -813,7 +858,7 @@ class AlarmRepository @Inject constructor(
 
                 if (!prepared.isQuickAlarm) {
                     issuedDao.deleteSlotByAlarmId(savedId)
-                    val currentDefRev = com.sysadmindoc.alarmclock.domain.ScheduleAuthorityBootstrapAdapter.computeDefinitionRevision(prepared)
+                    val currentDefRev = com.sysadmindoc.alarmclock.domain.ScheduleAuthorityBootstrapAdapter.computeDefinitionRevision(prepared.copy(id = savedId))
                     val authority = com.sysadmindoc.alarmclock.data.local.entity.ScheduleAuthority(
                         alarmId = savedId,
                         instanceToken = "auth_${savedId}_gen_${prepared.generation}_${java.util.UUID.randomUUID()}",

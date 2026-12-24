@@ -2711,5 +2711,49 @@
     <string name="wake_check_action_wake_up">I\'m Awake</string>
     <string name="active_session_lock_banner">This alarm is currently active and cannot be edited, disabled, or deleted until completed.</string>
     <string name="active_session_mutation_blocked">Cannot modify an active alarm until its session completes.</string>
+
+    <!-- Review of alarms from earlier versions -->
+    <string name="alarm_review_title">Check your alarms</string>
+    <string name="alarm_review_entry_message">Look at them once so that they keep ringing after future updates.</string>
+    <string name="alarm_review_open">Check now</string>
+    <string name="alarm_review_intro">These alarms were set in an earlier version or are not fully set. Nothing changes until you choose. Your existing alarms keep ringing as before.</string>
+    <string name="alarm_review_keep">Keep as is</string>
+    <string name="alarm_review_edit">Edit</string>
+    <string name="alarm_review_turn_off">Turn off</string>
+    <string name="alarm_review_retry">Try again</string>
+    <string name="alarm_review_need_confirm">Please check that these settings are right.</string>
+    <string name="alarm_review_need_edit">The smart wake window is no longer supported. Open Edit, turn it off and save.</string>
+    <string name="alarm_review_need_retry">This alarm has not been fully set yet.</string>
+    <string name="alarm_review_need_recreate">The saved details of this alarm do not match. Turn it off and create it again.</string>
+    <string name="alarm_review_result_changed">The alarm changed in the meantime. Check the details above and choose again.</string>
+    <string name="alarm_review_result_busy">This alarm is ringing, snoozed or being updated. Try again once it has finished.</string>
+    <string name="alarm_review_result_permission">Allow exact alarms for this app in the system settings, then try again.</string>
+    <string name="alarm_review_result_locked">This alarm rings soon and is protected by the cancellation lock.</string>
+    <string name="alarm_review_result_failed">That did not work. The alarm stays on; please try again.</string>
+    <string name="alarm_review_working">Working…</string>
+    <string name="alarm_review_load_failed">The alarms could not be checked.</string>
+    <string name="alarm_review_empty_title">Nothing to check</string>
+    <string name="alarm_review_empty_message">All alarms that are on have been checked.</string>
+    <string name="alarm_review_shift">Shift pattern</string>
+    <string name="alarm_review_next">Next: %1$s</string>
+    <string name="alarm_review_no_next">Next: not planned</string>
+    <string name="alarm_review_exception_time">Changed once: %1$s → %2$s</string>
+    <string name="alarm_review_exception_skip">Skipped once: %1$s</string>
+    <plurals name="alarm_review_entry_title">
+        <item quantity="one">%1$d alarm needs a check</item>
+        <item quantity="other">%1$d alarms need a check</item>
+    </plurals>
+    <plurals name="alarm_review_confirm_all">
+        <item quantity="one">Keep the alarm shown as is</item>
+        <item quantity="other">Keep the %1$d alarms shown as they are</item>
+    </plurals>
+    <plurals name="alarm_review_confirm_all_question">
+        <item quantity="one">Keep this alarm as is?</item>
+        <item quantity="other">Keep these %1$d alarms as they are?</item>
+    </plurals>
+    <plurals name="alarm_review_completed">
+        <item quantity="one">%1$d alarm done</item>
+        <item quantity="other">%1$d alarms done</item>
+    </plurals>
 </resources>
 
