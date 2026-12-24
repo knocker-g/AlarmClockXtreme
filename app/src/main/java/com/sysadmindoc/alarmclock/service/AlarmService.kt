@@ -2954,6 +2954,21 @@ class AlarmService : Service() {
         activeBridge: AlarmSessionRuntimeBridge? = null,
         expectedOwnerLease: com.sysadmindoc.alarmclock.domain.session.ForegroundOwnerLease? = null
     ) {
+        // Nothing before the sound may wait for the database: another writer can hold it for a long time. The records
+        // are written in their order meanwhile, and this start is complete when they are.
+        val records = mutableListOf<Job>()
+        deliverFiringSideEffects(alarm, startGen, settings, activeBridge, expectedOwnerLease, records)
+        records.joinAll()
+    }
+
+    private suspend fun deliverFiringSideEffects(
+        alarm: Alarm,
+        startGen: AlarmGeneration,
+        settings: AppSettings,
+        activeBridge: AlarmSessionRuntimeBridge?,
+        expectedOwnerLease: com.sysadmindoc.alarmclock.domain.session.ForegroundOwnerLease?,
+        records: MutableList<Job>
+    ) {
         if (isServiceDestroyed.get()) return
         val alarmId = startGen.alarmId
         val expectedDeliveryEpoch = deliveryEpoch.incrementAndGet()
@@ -3055,7 +3070,6 @@ class AlarmService : Service() {
             return
         }
 
-        // Nothing before the sound may wait for the database: another writer can hold it for a long time.
         wearNextAlarmBridge.publishAlarmFiring(alarm)
         try {
             if (isForeground.compareAndSet(false, true)) {
@@ -3064,7 +3078,8 @@ class AlarmService : Service() {
                 getSystemService(NotificationManager::class.java)
                     .notify(NOTIFICATION_ID, notification)
             }
-            recordIncidentAsync(
+            recordIncidentInOrder(
+                records = records,
                 type = AlarmIncidentEvent.TYPE_NOTIFICATION,
                 status = AlarmIncidentEvent.STATUS_SUCCEEDED,
                 reasonCode = "ALARM_NOTIFICATION_POSTED",
@@ -3074,7 +3089,8 @@ class AlarmService : Service() {
             // Service may already be foregrounded or the system may reject
             // an update during teardown; neither is fatal — the alarm still
             // plays and the firing Activity is launched below.
-            recordIncidentAsync(
+            recordIncidentInOrder(
+                records = records,
                 type = AlarmIncidentEvent.TYPE_NOTIFICATION,
                 status = AlarmIncidentEvent.STATUS_FAILED,
                 reasonCode = "ALARM_NOTIFICATION_FAILED_${e.javaClass.simpleName}",
@@ -3089,7 +3105,8 @@ class AlarmService : Service() {
 
         val readiness = assessFiringUiReadiness(this)
         if (readiness != FiringUiReadinessReason.READY) {
-            recordIncidentAsync(
+            recordIncidentInOrder(
+                records = records,
                 type = AlarmIncidentEvent.TYPE_ACTIVITY_LAUNCH,
                 status = AlarmIncidentEvent.STATUS_FAILED,
                 reasonCode = "FIRING_UI_UNREACHABLE_${readiness.name}",
@@ -3106,14 +3123,16 @@ class AlarmService : Service() {
             )
             try {
                 startActivity(firingIntent)
-                recordIncidentAsync(
+                recordIncidentInOrder(
+                    records = records,
                     type = AlarmIncidentEvent.TYPE_ACTIVITY_LAUNCH,
                     status = AlarmIncidentEvent.STATUS_SUCCEEDED,
                     reasonCode = "FIRING_ACTIVITY_LAUNCHED",
                     source = "AlarmService"
                 )
             } catch (e: Exception) {
-                recordIncidentAsync(
+                recordIncidentInOrder(
+                    records = records,
                     type = AlarmIncidentEvent.TYPE_ACTIVITY_LAUNCH,
                     status = AlarmIncidentEvent.STATUS_FAILED,
                     reasonCode = "FIRING_ACTIVITY_FAILED_${e.javaClass.simpleName}",
@@ -3121,7 +3140,8 @@ class AlarmService : Service() {
                 )
             }
         } else {
-            recordIncidentAsync(
+            recordIncidentInOrder(
+                records = records,
                 type = AlarmIncidentEvent.TYPE_ACTIVITY_LAUNCH,
                 status = AlarmIncidentEvent.STATUS_SUCCEEDED,
                 reasonCode = "FIRING_ACTIVITY_FSI_POSTED",
@@ -10242,6 +10262,29 @@ class AlarmService : Service() {
                     scheduledAt = triggerEpochMs
                 )
             }
+        }
+    }
+
+    /** Like [recordIncident], but without waiting. Each record follows the one before it in [records]. */
+    private fun recordIncidentInOrder(records: MutableList<Job>, type: String, status: String, reasonCode: String, source: String) {
+        val alarmId = currentAlarmId
+        val fireId = currentFireId
+        val scheduledAt = currentScheduledAt
+        if (alarmId <= 0L) return
+        val eventAt = System.currentTimeMillis()
+        val previous = records.lastOrNull()
+        records += serviceScope.launch {
+            previous?.join()
+            alarmIncidentRepository.record(
+                alarmId = alarmId,
+                fireId = fireId.ifBlank { AlarmIncidentEvent.fireIdFor(alarmId, scheduledAt) },
+                scheduledAt = scheduledAt,
+                eventAt = eventAt,
+                type = type,
+                status = status,
+                reasonCode = reasonCode,
+                source = source
+            )
         }
     }
 
