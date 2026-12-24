@@ -58,7 +58,8 @@ internal var missedAlarmCanonicalSessionRepositorySeam: com.sysadmindoc.alarmclo
 
 class MissedAlarmUnlockReceiver : BroadcastReceiver() {
 
-    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    @org.jetbrains.annotations.VisibleForTesting
+    internal val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action

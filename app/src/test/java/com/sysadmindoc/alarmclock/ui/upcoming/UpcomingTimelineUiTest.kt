@@ -32,10 +32,13 @@ import com.sysadmindoc.alarmclock.domain.projection.UpcomingScheduleReconcileCoo
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
+import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
@@ -83,6 +86,7 @@ class UpcomingTimelineUiTest {
     private lateinit var holidayRepo: HolidayRepository
     private lateinit var viewModel: UpcomingTimelineViewModel
 
+    private val viewModels = mutableListOf<UpcomingTimelineViewModel>()
     private val testDispatcher = UnconfinedTestDispatcher()
     private val zoneId = ZoneId.of("America/New_York")
     private val fixedNowMs = ZonedDateTime.of(2026, 11, 4, 6, 0, 0, 0, zoneId).toInstant().toEpochMilli()
@@ -151,7 +155,7 @@ class UpcomingTimelineUiTest {
             preferencesManager = preferencesManager,
             scheduleExceptionDao = exceptionDao,
             holidayRepository = holidayRepo
-        ).apply {
+        ).also { viewModels += it }.apply {
             nowEpochMsProvider = { fixedNowMs }
             zoneIdProvider = { zoneId }
         }
@@ -159,6 +163,8 @@ class UpcomingTimelineUiTest {
 
     @After
     fun tearDown() {
+        // A database result that arrives later would be dispatched to Main while the next test replaces it.
+        runBlocking { withTimeout(30_000L) { viewModels.forEach { it.viewModelScope.coroutineContext.job.cancelAndJoin() } } }
         try { Dispatchers.resetMain() } catch (_: Exception) {}
         originalTimeZone?.let { java.util.TimeZone.setDefault(it) }
         db.close()
@@ -797,7 +803,7 @@ class UpcomingTimelineUiTest {
             preferencesManager = preferencesManager,
             scheduleExceptionDao = exceptionDao,
             holidayRepository = holidayRepo
-        )
+        ).also { viewModels += it }
 
         val recreatedState = recreatedViewModel.uiState.first()
         assertFalse("isSubmitting must be false", recreatedState.isSubmitting)
@@ -836,7 +842,7 @@ class UpcomingTimelineUiTest {
             preferencesManager = preferencesManager,
             scheduleExceptionDao = exceptionDao,
             holidayRepository = holidayRepo
-        ).apply {
+        ).also { viewModels += it }.apply {
             nowEpochMsProvider = { fixedNowMs }
             zoneIdProvider = { zoneId }
         }
