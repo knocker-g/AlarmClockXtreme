@@ -43,7 +43,10 @@ class AlarmHealthWorker @AssistedInject constructor(
     private val routeAuthority: com.sysadmindoc.alarmclock.domain.ProductionSchedulingRouteAuthority = com.sysadmindoc.alarmclock.domain.ProductionSchedulingRouteAuthority()
 ) : CoroutineWorker(context, workerParams) {
 
-    override suspend fun doWork(): Result {
+    override suspend fun doWork(): Result =
+        checkHealth().also { if (it == Result.failure()) ReservationAlertNotifier.announce(applicationContext) }
+
+    private suspend fun checkHealth(): Result {
         val skipReschedule = inputData.getBoolean(KEY_SKIP_RESCHEDULE, false)
         val ownerBatch = try {
             if (routeAuthority.isOwnerRouteActive()) {
@@ -59,6 +62,7 @@ class AlarmHealthWorker @AssistedInject constructor(
             throw e
         } catch (e: Exception) {
             android.util.Log.e("AlarmHealthWorker", "ScheduleAuthority reconciliation failed", e)
+            alarmScheduler.reportRecoveryInterrupted(e)
             return if (runAttemptCount < MAX_ATTEMPTS) Result.retry() else Result.failure()
         }
 
@@ -80,6 +84,7 @@ class AlarmHealthWorker @AssistedInject constructor(
             throw e
         } catch (e: Exception) {
             android.util.Log.w("AlarmHealthWorker", "Pending WakeConfirm recovery failed", e)
+            alarmScheduler.reportIfAlarmsUnreadable()
             if (runAttemptCount < MAX_ATTEMPTS) {
                 return Result.retry()
             }
@@ -140,8 +145,16 @@ class AlarmHealthWorker @AssistedInject constructor(
         if (ownerBatch != null && ownerBatch.failedCount > 0) {
             return if (runAttemptCount < MAX_ATTEMPTS) Result.retry() else Result.failure()
         }
-        val completed = if (ownerBatch != null && ownerBatch.blockedCount > 0) Result.failure() else Result.success()
-        val hasEnabledAlarms = alarmRepository.getEnabled().isNotEmpty()
+        var completed = if (ownerBatch != null && ownerBatch.blockedCount > 0) Result.failure() else Result.success()
+        val hasEnabledAlarms = try {
+            alarmRepository.getEnabled().isNotEmpty()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            android.util.Log.e("AlarmHealthWorker", "Enabled alarms could not be read", e)
+            alarmScheduler.reportIfAlarmsUnreadable()
+            return if (runAttemptCount < MAX_ATTEMPTS) Result.retry() else Result.failure()
+        }
         if (!hasEnabledAlarms) {
             cancelWarningNotification()
             return completed
@@ -161,11 +174,15 @@ class AlarmHealthWorker @AssistedInject constructor(
         } else true
 
         if (ownerBatch == null && exactAlarmsAllowed && !skipReschedule) {
-            try {
-                alarmScheduler.rescheduleAllInBatches(forceRecalculate = false)
+            val reserved = try {
+                alarmScheduler.rescheduleAllInBatches(forceRecalculate = false).failedCount == 0
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 android.util.Log.e("AlarmHealthWorker", "Periodic health reschedule failed", e)
+                false
             }
+            if (!reserved) completed = if (runAttemptCount < MAX_ATTEMPTS) Result.retry() else Result.failure()
         }
 
         val issues = alarmHealthIssues(

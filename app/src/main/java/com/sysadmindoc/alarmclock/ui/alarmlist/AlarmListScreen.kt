@@ -143,6 +143,7 @@ import com.sysadmindoc.alarmclock.ui.components.AppInlineNotice
 import com.sysadmindoc.alarmclock.ui.components.AppSectionTitle
 import com.sysadmindoc.alarmclock.ui.components.AppStatusChip
 import com.sysadmindoc.alarmclock.ui.components.AppSurfaceCard
+import com.sysadmindoc.alarmclock.ui.components.ReservationAlertCard
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.FloatingActionButton
 import com.sysadmindoc.alarmclock.ui.components.AppInputShape
@@ -520,6 +521,7 @@ fun AlarmListScreen(
                 val alarmListContent: LazyListScope.() -> Unit = {
                     if (!state.isInitialLoading) {
                         item {
+                            Column {
                             AlarmHeader(
                                 remainingTime = state.remainingTime,
                                 hasAlarms = state.nextAlarm != null,
@@ -536,6 +538,9 @@ fun AlarmListScreen(
                                 onCycleSort = viewModel::cycleSortOrder,
                                 onOpenUpcomingTimeline = onOpenUpcomingTimeline
                             )
+                            // Part of the header item, so that the list keeps its spacing when there is nothing to show.
+                            ReservationAlertCard(Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp))
+                            }
                         }
 
                         val showGroupsAtTop = state.groupTabPosition == GroupTabPosition.TOP && state.groups.any { it.isNotBlank() }

@@ -2299,9 +2299,15 @@ class AlarmService : Service() {
 
     /** Any doubt rings: silence needs a later reservation that is already in place. */
     private suspend fun firesInLeftZone(alarm: Alarm, scheduledAt: Long): Boolean = try {
-        withTimeoutOrNull(LEFT_ZONE_CHECK_TIMEOUT_MS) {
-            withContext(Dispatchers.IO) { alarmScheduler.replaceFireOfLeftZone(alarm, scheduledAt) }
-        } ?: false
+        // A thread that waits for the database cannot be cancelled. The check runs in the scope of the service, so that
+        // the limit ends the waiting here in any case; the cancelled check rolls back when it gets the database.
+        val check = serviceScope.async(Dispatchers.IO) { alarmScheduler.replaceFireOfLeftZone(alarm, scheduledAt) }
+        try {
+            withTimeoutOrNull(LEFT_ZONE_CHECK_TIMEOUT_MS) { check.await() }
+                ?: false.also { alarmScheduler.leftZoneFireRings(alarm.id, scheduledAt) }
+        } finally {
+            check.cancel()
+        }
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
@@ -2948,6 +2954,21 @@ class AlarmService : Service() {
         activeBridge: AlarmSessionRuntimeBridge? = null,
         expectedOwnerLease: com.sysadmindoc.alarmclock.domain.session.ForegroundOwnerLease? = null
     ) {
+        // Nothing before the sound may wait for the database: another writer can hold it for a long time. The records
+        // are written in their order meanwhile, and this start is complete when they are.
+        val records = mutableListOf<Job>()
+        deliverFiringSideEffects(alarm, startGen, settings, activeBridge, expectedOwnerLease, records)
+        records.joinAll()
+    }
+
+    private suspend fun deliverFiringSideEffects(
+        alarm: Alarm,
+        startGen: AlarmGeneration,
+        settings: AppSettings,
+        activeBridge: AlarmSessionRuntimeBridge?,
+        expectedOwnerLease: com.sysadmindoc.alarmclock.domain.session.ForegroundOwnerLease?,
+        records: MutableList<Job>
+    ) {
         if (isServiceDestroyed.get()) return
         val alarmId = startGen.alarmId
         val expectedDeliveryEpoch = deliveryEpoch.incrementAndGet()
@@ -3057,7 +3078,8 @@ class AlarmService : Service() {
                 getSystemService(NotificationManager::class.java)
                     .notify(NOTIFICATION_ID, notification)
             }
-            recordIncident(
+            recordIncidentInOrder(
+                records = records,
                 type = AlarmIncidentEvent.TYPE_NOTIFICATION,
                 status = AlarmIncidentEvent.STATUS_SUCCEEDED,
                 reasonCode = "ALARM_NOTIFICATION_POSTED",
@@ -3067,7 +3089,8 @@ class AlarmService : Service() {
             // Service may already be foregrounded or the system may reject
             // an update during teardown; neither is fatal — the alarm still
             // plays and the firing Activity is launched below.
-            recordIncident(
+            recordIncidentInOrder(
+                records = records,
                 type = AlarmIncidentEvent.TYPE_NOTIFICATION,
                 status = AlarmIncidentEvent.STATUS_FAILED,
                 reasonCode = "ALARM_NOTIFICATION_FAILED_${e.javaClass.simpleName}",
@@ -3082,7 +3105,8 @@ class AlarmService : Service() {
 
         val readiness = assessFiringUiReadiness(this)
         if (readiness != FiringUiReadinessReason.READY) {
-            recordIncident(
+            recordIncidentInOrder(
+                records = records,
                 type = AlarmIncidentEvent.TYPE_ACTIVITY_LAUNCH,
                 status = AlarmIncidentEvent.STATUS_FAILED,
                 reasonCode = "FIRING_UI_UNREACHABLE_${readiness.name}",
@@ -3099,14 +3123,16 @@ class AlarmService : Service() {
             )
             try {
                 startActivity(firingIntent)
-                recordIncident(
+                recordIncidentInOrder(
+                    records = records,
                     type = AlarmIncidentEvent.TYPE_ACTIVITY_LAUNCH,
                     status = AlarmIncidentEvent.STATUS_SUCCEEDED,
                     reasonCode = "FIRING_ACTIVITY_LAUNCHED",
                     source = "AlarmService"
                 )
             } catch (e: Exception) {
-                recordIncident(
+                recordIncidentInOrder(
+                    records = records,
                     type = AlarmIncidentEvent.TYPE_ACTIVITY_LAUNCH,
                     status = AlarmIncidentEvent.STATUS_FAILED,
                     reasonCode = "FIRING_ACTIVITY_FAILED_${e.javaClass.simpleName}",
@@ -3114,7 +3140,8 @@ class AlarmService : Service() {
                 )
             }
         } else {
-            recordIncident(
+            recordIncidentInOrder(
+                records = records,
                 type = AlarmIncidentEvent.TYPE_ACTIVITY_LAUNCH,
                 status = AlarmIncidentEvent.STATUS_SUCCEEDED,
                 reasonCode = "FIRING_ACTIVITY_FSI_POSTED",
@@ -10235,6 +10262,29 @@ class AlarmService : Service() {
                     scheduledAt = triggerEpochMs
                 )
             }
+        }
+    }
+
+    /** Like [recordIncident], but without waiting. Each record follows the one before it in [records]. */
+    private fun recordIncidentInOrder(records: MutableList<Job>, type: String, status: String, reasonCode: String, source: String) {
+        val alarmId = currentAlarmId
+        val fireId = currentFireId
+        val scheduledAt = currentScheduledAt
+        if (alarmId <= 0L) return
+        val eventAt = System.currentTimeMillis()
+        val previous = records.lastOrNull()
+        records += serviceScope.launch {
+            previous?.join()
+            alarmIncidentRepository.record(
+                alarmId = alarmId,
+                fireId = fireId.ifBlank { AlarmIncidentEvent.fireIdFor(alarmId, scheduledAt) },
+                scheduledAt = scheduledAt,
+                eventAt = eventAt,
+                type = type,
+                status = status,
+                reasonCode = reasonCode,
+                source = source
+            )
         }
     }
 

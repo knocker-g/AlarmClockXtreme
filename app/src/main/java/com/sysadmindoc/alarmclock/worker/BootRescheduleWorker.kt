@@ -310,6 +310,7 @@ class BootRescheduleWorker @AssistedInject constructor(
         forceRecalculate: Boolean,
         authority: SessionRuntimeBridgeAuthority?
     ): Result {
+        var reservationsAttempted = false
         return try {
             upcomingCoordinator?.invalidateAll(com.sysadmindoc.alarmclock.domain.projection.InvalidationReason.SYSTEM_RECOVERY)
             quickAlarmScheduler?.reconcileQuickAlarms(
@@ -323,6 +324,7 @@ class BootRescheduleWorker @AssistedInject constructor(
                 replayed.withAdmissionOutcomes(admission)
                     .also { alarmScheduler.reconstructOwnerFireWatchdogs(it) }
             } else {
+                reservationsAttempted = true // Reports its own failures.
                 alarmScheduler.rescheduleAllInBatches(
                     forceRecalculate = forceRecalculate,
                     batchSize = RESCHEDULE_BATCH_SIZE
@@ -334,6 +336,7 @@ class BootRescheduleWorker @AssistedInject constructor(
                     )
                 }
             }
+            reservationsAttempted = true
 
             runDirectBootProjectionHook(sourceAction)
 
@@ -435,8 +438,9 @@ class BootRescheduleWorker @AssistedInject constructor(
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Failed to reschedule alarms after $sourceAction", e)
+            if (!reservationsAttempted) alarmScheduler.reportRecoveryInterrupted(e)
             if (runAttemptCount < MAX_ATTEMPTS) Result.retry() else Result.failure()
-        }
+        }.also { if (it == Result.failure()) ReservationAlertNotifier.announce(applicationContext) }
     }
 
     private suspend fun doWorkCanonical(
@@ -2747,6 +2751,7 @@ class BootRescheduleWorker @AssistedInject constructor(
 
     companion object {
         const val WORK_NAME = "boot_reschedule_alarms"
+        const val RESERVATION_RETRY_WORK_NAME = "reservation_retry"
         const val POST_RESTORE_WORK_NAME = "post_restore_boot_reschedule_alarms"
         const val ACTION_RESTORE_FINALIZED = "com.sysadmindoc.alarmclock.RESTORE_FINALIZED"
         const val ACTION_PROCESS_START = "com.sysadmindoc.alarmclock.PROCESS_START"
@@ -2794,6 +2799,15 @@ class BootRescheduleWorker @AssistedInject constructor(
                 recordZoneChange = !recorded
             )
         }
+
+        /** One bounded run for reservations that failed; while it is pending, further failures join it. */
+        fun enqueueReservationRetry(context: Context, startNow: Boolean = false): Operation = enqueueWithPolicy(
+            context = context,
+            workName = RESERVATION_RETRY_WORK_NAME,
+            sourceAction = "RESERVATION_RETRY",
+            forceRecalculate = false,
+            existingWorkPolicy = if (startNow) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP
+        )
 
         internal suspend fun enqueuePostRestoreRecovery(context: Context): PostRestoreEnqueueOutcome {
             return try {
