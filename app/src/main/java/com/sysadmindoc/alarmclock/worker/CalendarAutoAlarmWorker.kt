@@ -217,7 +217,8 @@ class CalendarAutoAlarmWorker @AssistedInject constructor(
             return boundedRetryResult()
         }
         val savedId = repository.save(updated)
-        scheduler.schedule(updated.copy(id = savedId))
+        // Saving may have started a new generation; scheduling with the old one would be refused.
+        scheduler.schedule(repository.getById(savedId) ?: updated.copy(id = savedId))
         return Result.success()
     }
 

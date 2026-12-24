@@ -95,6 +95,7 @@ class ScheduleAuthorityPreflightAssessorTest {
             durableIntentDao = durableIntentDao,
             localReader = localReader,
             preferencesManager = preferencesManager,
+            exceptionDao = database.scheduleExceptionDao(),
             scheduleAuthorityOwnerProvider = null // Nullable provider represents legacy bypasses reachable
         )
     }

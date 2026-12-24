@@ -238,6 +238,9 @@ class AlarmService : Service() {
         // Grace period for a Media3 player to actually start before we assume it
         // stalled and fall back to the default tone.
         private const val PLAYBACK_START_TIMEOUT_MS = 8_000L
+
+        /** Leaves the foreground start well inside its limit when the recovery gate is busy. */
+        private const val LEFT_ZONE_CHECK_TIMEOUT_MS = 4_000L
         private const val TAG = "AlarmService"
 
         data class ActiveAlarmSnapshot(
@@ -514,6 +517,9 @@ class AlarmService : Service() {
     private var currentScheduledAt: Long = 0L
     @Volatile
     private var currentAlarmDbGeneration: Int = 0
+
+    /** The definition generation each alarm last rang with; unlike [currentAlarmDbGeneration] it outlives the teardown. */
+    private val rungDefinitions = java.util.concurrent.ConcurrentHashMap<Long, Pair<AlarmGeneration, Int>>()
     @Volatile
     private var isCurrentStartSnoozeRefire: Boolean = false
     private var alarmFiredAt: Long = 0
@@ -2280,9 +2286,43 @@ class AlarmService : Service() {
                     isStaleFireRejection = true
                 )
             }
+            if (currentSnoozeCount == 0 && firesInLeftZone(alarm, startGen.scheduledAt)) {
+                return StartCandidateValidation.Rejected(
+                    reasonCode = "STALE_FIRE_REJECTED_LEFT_TIME_ZONE",
+                    isStaleFireRejection = true
+                )
+            }
         }
 
         return StartCandidateValidation.Valid(alarm)
+    }
+
+    /** Any doubt rings: silence needs a later reservation that is already in place. */
+    private suspend fun firesInLeftZone(alarm: Alarm, scheduledAt: Long): Boolean = try {
+        withTimeoutOrNull(LEFT_ZONE_CHECK_TIMEOUT_MS) {
+            withContext(Dispatchers.IO) { alarmScheduler.replaceFireOfLeftZone(alarm, scheduledAt) }
+        } ?: false
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Log.w(TAG, "Time zone check failed for alarm ${alarm.id}; ringing", e)
+        false
+    }
+
+    /**
+     * A one-time alarm is switched off after it rang. When its definition was replaced while it was ringing (the
+     * calendar sync moves its alarm to the next day), the new definition has its own reservation and must stay on.
+     */
+    private suspend fun completeFiredOccurrence(alarmId: Long, firedGen: AlarmGeneration) {
+        val rung = rungDefinitions[alarmId]?.takeIf { it.first.matches(firedGen) }?.second ?: 0
+        if (rung > 0) {
+            val current = repository.getById(alarmId)
+            if (current != null && !current.isRecurringSchedule && current.generation > rung && current.isEnabled) {
+                Log.i(TAG, "Alarm $alarmId was redefined while ringing; keeping its new schedule")
+                return
+            }
+        }
+        alarmScheduler.handleAlarmFired(alarmId, firedGen.scheduledAt)
     }
 
     private suspend fun retireTerminalClaimOnAction(
@@ -2864,6 +2904,7 @@ class AlarmService : Service() {
         }
 
         currentAlarmDbGeneration = if (alarm.isQuickAlarm) 0 else alarm.generation
+        rungDefinitions[alarmId] = startGen to currentAlarmDbGeneration
         // Canonical Session Bridge boundary (R3-P3-B): strictly OFF in production (no active writes)
         checkCanonicalSessionBridgeBoundary(
             if (isCurrentStartSnoozeRefire) BridgeAction.SNOOZE_REFIRE else BridgeAction.ADMIT
@@ -3380,7 +3421,7 @@ class AlarmService : Service() {
                         currentClaimNonce = null
                         currentUnlockedClaimNonce = null
                         updateActiveAlarm(null, targetGen = startGen)
-                        alarmScheduler.handleAlarmFired(alarmId, startGen.scheduledAt)
+                        completeFiredOccurrence(alarmId, startGen)
                         stopAlarmPlayback(startGen)
                         if (isForeground.compareAndSet(true, false)) {
                             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -5300,7 +5341,7 @@ class AlarmService : Service() {
                         retryDismissTerminalClear(acceptedGen)
                     }
                 }
-                alarmScheduler.handleAlarmFired(alarmId, acceptedGen.scheduledAt)
+                completeFiredOccurrence(alarmId, acceptedGen)
                 webhookService.fireAsync(
                     event = WebhookEvent.AlarmDismissed,
                     alarmId = alarm.id,
@@ -5781,7 +5822,7 @@ class AlarmService : Service() {
                 currentUnlockedClaimNonce = null
                 updateActiveAlarm(null, targetGen = acceptedGen)
             }
-            alarmScheduler.handleAlarmFired(alarmId, acceptedGen.scheduledAt)
+            completeFiredOccurrence(alarmId, acceptedGen)
             wearNextAlarmBridge.publishAlarmIdle(alarmId)
             if (isForeground.compareAndSet(true, false)) {
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -9087,7 +9128,7 @@ class AlarmService : Service() {
                     )
                 }
             } else {
-                alarmScheduler.handleAlarmFired(incomingGen.alarmId, incomingGen.scheduledAt)
+                completeFiredOccurrence(incomingGen.alarmId, incomingGen)
             }
         }
         wearNextAlarmBridge.publishAlarmIdle(incomingGen.alarmId)
@@ -9344,7 +9385,7 @@ class AlarmService : Service() {
                 incomingGen.scheduledAt
             )
         } else {
-            alarmScheduler.handleAlarmFired(incomingGen.alarmId, incomingGen.scheduledAt)
+            completeFiredOccurrence(incomingGen.alarmId, incomingGen)
         }
 
         val refireAtWakeUp = currentWakeConfirmRefireCount
@@ -10014,7 +10055,7 @@ class AlarmService : Service() {
                     )
                 }
             } else {
-                alarmScheduler.handleAlarmFired(startGen.alarmId, startGen.scheduledAt)
+                completeFiredOccurrence(startGen.alarmId, startGen)
             }
             wearNextAlarmBridge.publishAlarmIdle(startGen.alarmId)
             withContext(Dispatchers.Main.immediate) {
@@ -10072,7 +10113,7 @@ class AlarmService : Service() {
             withContext(Dispatchers.Main.immediate) {
                 cancelGuardianWork(alarmId, scheduledAt)
                 clearAlarmRuntimeState(alarmId)
-                alarmScheduler.handleAlarmFired(alarmId, scheduledAt)
+                completeFiredOccurrence(alarmId, preemptedGen)
             }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to finalize preempted alarm ${preemptedGen.alarmId}", e)
