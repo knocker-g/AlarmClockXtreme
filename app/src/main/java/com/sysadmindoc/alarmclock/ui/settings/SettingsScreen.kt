@@ -139,6 +139,7 @@ import com.sysadmindoc.alarmclock.ui.components.AppInlineNotice
 import com.sysadmindoc.alarmclock.ui.components.AppSectionTitle
 import com.sysadmindoc.alarmclock.ui.components.AppStatusChip
 import com.sysadmindoc.alarmclock.ui.components.AppSurfaceCard
+import com.sysadmindoc.alarmclock.ui.components.ReservationAlertCard
 import com.sysadmindoc.alarmclock.ui.components.AppInputShape
 import com.sysadmindoc.alarmclock.ui.components.appOutlinedTextFieldColors
 import com.sysadmindoc.alarmclock.ui.components.appSwitchColors
@@ -394,6 +395,7 @@ fun SettingsScreen(
                     }
                     settingsItem("settings-home-readiness") {
                         Column {
+                            ReservationAlertCard(Modifier.padding(bottom = 12.dp))
                             AlarmReviewEntry(onOpen = onNavigateToAlarmReview)
                             WakeReadinessSection(
                                 state = state,
@@ -423,7 +425,8 @@ fun SettingsScreen(
             if (!isHome && pane.id == "readiness") {
             settingsItem("readiness-wake") {
             Column {
-                AlarmReviewEntry(onOpen = onNavigateToAlarmReview)
+                ReservationAlertCard(Modifier.padding(bottom = 12.dp))
+                            AlarmReviewEntry(onOpen = onNavigateToAlarmReview)
                 WakeReadinessSection(
                     state = state,
                     onOpenOnboardingChecklist = onOpenOnboardingChecklist

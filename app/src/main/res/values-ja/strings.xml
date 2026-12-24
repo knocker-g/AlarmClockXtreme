@@ -2660,4 +2660,14 @@
     <plurals name="alarm_review_completed">
         <item quantity="other">%1$d件が完了しました</item>
     </plurals>
+    <string name="reservation_alert_title">鳴らない可能性のあるアラームがあります</string>
+    <string name="reservation_alert_message">予約できていないか、確認できません：%1$s。直るまで、これらのアラームは鳴らない可能性があります。</string>
+    <string name="reservation_alert_unknown">アラームを読み込めないため、鳴るかどうかを確認できません。</string>
+    <string name="reservation_alert_retrying">自動で再試行しています。この表示が消えない場合は、端末を再起動し、空き容量を確認してください。直るまでは別の目覚ましも使ってください。</string>
+    <string name="reservation_alert_permission">端末の設定で、このアプリに「アラームとリマインダー」を許可してください。</string>
+    <string name="reservation_alert_retry_now">今すぐ再試行</string>
+    <string name="reservation_alert_retry_running">再試行中…</string>
+    <string name="reservation_alert_open_permission">端末の設定を開く</string>
+    <string name="reservation_alert_separator">、</string>
+    <string name="reservation_alert_more">%1$s ほか%2$d件</string>
 </resources>

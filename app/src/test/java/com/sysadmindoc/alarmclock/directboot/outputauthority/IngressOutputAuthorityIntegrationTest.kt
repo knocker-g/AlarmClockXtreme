@@ -40,7 +40,9 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.spyk
 import io.mockk.verify
+import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -106,8 +108,21 @@ class IngressOutputAuthorityIntegrationTest {
         com.sysadmindoc.alarmclock.receiver.missedAlarmTestPreferencesManager = preferencesManager
     }
 
+    private val missedReceivers = mutableListOf<MissedAlarmUnlockReceiver>()
+
+    private fun missedReceiver() = MissedAlarmUnlockReceiver().also { missedReceivers += it }
+
+    /**
+     * Ends when the receivers have finished. A replay that was tried shortly before waits 2.5 seconds for a proof of
+     * delivery; left running, it outlives the seams of its test and starts a service in one of the next tests.
+     */
+    private fun awaitReplays() = runBlocking {
+        withTimeout(30_000L) { missedReceivers.forEach { r -> r.scope.coroutineContext.job.children.forEach { it.join() } } }
+    }
+
     @After
     fun tearDown() {
+        awaitReplays()
         DirectBootLegacyClaimStore.resetSeamsForTesting()
         clearStorage()
         gate.arbiter.clearForTesting()
@@ -449,7 +464,7 @@ class IngressOutputAuthorityIntegrationTest {
         val missedAt = System.currentTimeMillis() - 60_000L
         seedMissedAlarmState(301L, missedAt)
 
-        val receiver = MissedAlarmUnlockReceiver()
+        val receiver = missedReceiver()
         val intent = Intent(Intent.ACTION_USER_PRESENT)
         receiver.onReceive(context, intent)
 
@@ -473,11 +488,10 @@ class IngressOutputAuthorityIntegrationTest {
         com.sysadmindoc.alarmclock.receiver.missedAlarmRoomReceiptCheckerSeam = { aId, sAt -> aId == 301L && sAt == missedAt }
         seedMissedAlarmState(301L, missedAt)
 
-        val receiver = MissedAlarmUnlockReceiver()
+        val receiver = missedReceiver()
         val intent = Intent(Intent.ACTION_USER_PRESENT)
         receiver.onReceive(context, intent)
-
-        Thread.sleep(500)
+        awaitReplays()
 
         val nextIntent = shadowOf(context as Application).nextStartedService
         assertNull("Missed replay MUST fail closed if receipt exists in Room", nextIntent)
@@ -491,7 +505,7 @@ class IngressOutputAuthorityIntegrationTest {
         val missedAt = System.currentTimeMillis() - 60_000L
         seedMissedAlarmState(301L, missedAt)
 
-        val receiver = MissedAlarmUnlockReceiver()
+        val receiver = missedReceiver()
         val intent = Intent(Intent.ACTION_USER_PRESENT)
         receiver.onReceive(context, intent)
 
@@ -753,7 +767,7 @@ class IngressOutputAuthorityIntegrationTest {
         }
 
         try {
-            val receiver = MissedAlarmUnlockReceiver()
+            val receiver = missedReceiver()
             receiver.onReceive(spyContext, Intent(Intent.ACTION_USER_PRESENT))
             assertTrue("Missed unlock abort failure incident must be recorded", abortIncidentLatch.await(5, TimeUnit.SECONDS))
         } finally {
@@ -766,9 +780,9 @@ class IngressOutputAuthorityIntegrationTest {
         assertEquals(LegacyClaimState.START_REQUESTED, rec!!.state)
 
         // Retry with normal context must NOT start service
-        val receiverRetry = MissedAlarmUnlockReceiver()
+        val receiverRetry = missedReceiver()
         receiverRetry.onReceive(context, Intent(Intent.ACTION_USER_PRESENT))
-        Thread.sleep(300)
+        awaitReplays()
         assertNull("Retry on preserved claim MUST NOT start service", shadowOf(context as Application).nextStartedService)
     }
 
