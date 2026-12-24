@@ -61,6 +61,19 @@ sealed interface ScheduleOutcome {
     ) : ScheduleOutcome {
         val totalProcessed: Int get() = outcomes.size
         val isFullSuccess: Boolean get() = failedCount == 0 && blockedCount == 0
+
+        /** Adds what the Owner admission step reported. An alarm that this batch armed stays armed. */
+        fun withAdmissionOutcomes(admission: Map<Long, ScheduleOutcome>): BatchResult {
+            if (admission.isEmpty()) return this
+            val merged = outcomes + admission.filterKeys { outcomes[it] !is Armed }
+            return BatchResult(
+                armedCount = merged.values.count { it is Armed },
+                blockedCount = merged.values.count { it is PermissionBlocked },
+                failedCount = merged.values.count { it is RegistrationFailed },
+                noArmCount = merged.values.count { it is NoArm },
+                outcomes = merged
+            )
+        }
     }
 
     val isArmed: Boolean get() = this is Armed

@@ -1056,27 +1056,15 @@ class AlarmScheduler @Inject constructor(
         if (existing != null || !routeAuthority.isOwnerRouteActive() || alarm.isQuickAlarm) {
             return existing
         }
-        val localReader = testLocalIncarnationEvidenceReaderProvider?.invoke()
-            ?: com.sysadmindoc.alarmclock.data.local.LocalIncarnationEvidenceReader(
-                com.sysadmindoc.alarmclock.data.local.LocalIncarnationMarkerStore(context)
-            )
+        val localReader = localIncarnationReader()
+        establishLocalIncarnationIfNeverWritten(localReader)
         val localRead = localReader.readLocalEvidence()
         val localId = (localRead as? com.sysadmindoc.alarmclock.data.local.LocalEvidenceReadResult.Success)?.localId
         if (localId.isNullOrBlank()) {
             Log.w("AlarmScheduler", "Cannot bootstrap ScheduleAuthority for alarm ${alarm.id}: local incarnation evidence unavailable")
             return null
         }
-        val bootstrapAdapter = testBootstrapAdapterProvider?.invoke()
-            ?: ScheduleAuthorityBootstrapAdapter(
-                database = repository.database,
-                authorityDao = repository.database.scheduleAuthorityDao(),
-                alarmRepository = repository,
-                calculator = calculator,
-                localReader = localReader,
-                preferencesManager = preferencesManager,
-                holidayRepository = holidayRepository
-            )
-        return when (bootstrapAdapter.bootstrapAuthorityForAlarm(alarm.id, localId)) {
+        return when (authorityBootstrapAdapter(localReader).bootstrapAuthorityForAlarm(alarm.id, localId)) {
             BootstrapDecision.RECONCILE,
             BootstrapDecision.ADOPT -> repository.getAuthorityByAlarmId(alarm.id)
             BootstrapDecision.QUARANTINE -> {
@@ -1086,37 +1074,120 @@ class AlarmScheduler @Inject constructor(
         }
     }
 
+    private fun localIncarnationReader() = testLocalIncarnationEvidenceReaderProvider?.invoke()
+        ?: com.sysadmindoc.alarmclock.data.local.LocalIncarnationEvidenceReader(
+            com.sysadmindoc.alarmclock.data.local.LocalIncarnationMarkerStore(context)
+        )
+
+    private fun authorityBootstrapAdapter(
+        localReader: com.sysadmindoc.alarmclock.data.local.LocalIncarnationEvidenceReader
+    ) = testBootstrapAdapterProvider?.invoke()
+        ?: ScheduleAuthorityBootstrapAdapter(
+            database = repository.database,
+            authorityDao = repository.database.scheduleAuthorityDao(),
+            alarmRepository = repository,
+            calculator = calculator,
+            localReader = localReader,
+            preferencesManager = preferencesManager,
+            holidayRepository = holidayRepository
+        )
+
     /**
-     * KNO-245: Bootstraps any enabled normal alarm that currently lacks a [ScheduleAuthority] row
-     * under the active Owner route, reusing [resolveOriginAuthorityForScheduling] and
-     * [ScheduleAuthorityBootstrapAdapter]. Missing or mismatched local incarnation evidence
-     * fails closed and is returned as [ScheduleOutcome.RegistrationFailed] so boot/health
-     * reconciliation never reports false success.
+     * No LEGACY_ONLY release writes the local marker, so on the first Owner run it does not exist yet.
+     * It is written only while it is certainly absent (not unreadable) and no row was admitted under an
+     * earlier marker: such a row proves that a marker existed here and was lost.
      */
-    internal suspend fun bootstrapMissingOwnerAuthorities(): Map<Long, ScheduleOutcome> {
+    private suspend fun establishLocalIncarnationIfNeverWritten(
+        localReader: com.sysadmindoc.alarmclock.data.local.LocalIncarnationEvidenceReader
+    ) {
+        val read = localReader.readLocalEvidence() as? com.sysadmindoc.alarmclock.data.local.LocalEvidenceReadResult.Success
+        if (read?.localState != MarkerState.ABSENT) return
+        val admittedUnderAMarker = repository.database.scheduleAuthorityDao().getAllAuthorities()
+            .any { !it.instanceToken.startsWith("auth_${it.alarmId}_") }
+        if (admittedUnderAMarker) {
+            Log.w("AlarmScheduler", "Local incarnation marker was lost; not replacing it")
+            return
+        }
+        val written = com.sysadmindoc.alarmclock.data.local.LocalIncarnationMarkerStore(context).writeMarker(
+            com.sysadmindoc.alarmclock.data.local.LocalMarkerPayload(
+                incarnationId = java.util.UUID.randomUUID().toString(),
+                completionState = CompletionState.COMPLETE
+            )
+        )
+        Log.i("AlarmScheduler", "First Owner run local incarnation marker: ${written.javaClass.simpleName}")
+    }
+
+    /**
+     * KNO-245: Admits every enabled normal alarm to the Owner ledger before the boot/health replay.
+     * A missing [ScheduleAuthority] row is bootstrapped through [ScheduleAuthorityBootstrapAdapter]; missing
+     * or mismatched local incarnation evidence fails closed. With [moveStaleTargets], a row that does not
+     * describe the alarm's own next time (see [ownerLedgerIsStale]) is moved through the normal recovery path.
+     *
+     * Returns every alarm that this step did not arm, so the replay never reports false success for it.
+     */
+    internal suspend fun bootstrapMissingOwnerAuthorities(moveStaleTargets: Boolean = true): Map<Long, ScheduleOutcome> {
         if (!routeAuthority.isOwnerRouteActive()) return emptyMap()
         val failures = linkedMapOf<Long, ScheduleOutcome>()
         val enabledAlarms = repository.getEnabledNormalAlarms()
         for (alarm in enabledAlarms) {
             if (alarm.id <= 0L || alarm.isQuickAlarm) continue
-            if (repository.getAuthorityByAlarmId(alarm.id) != null) continue
-            val bootstrapped = try {
-                resolveOriginAuthorityForScheduling(alarm.sanitized())
+            val outcome = try {
+                withSchedulerRecoveryGate<ScheduleOutcome?>(
+                    onBlocked = { ScheduleOutcome.RegistrationFailed(alarm.id, IllegalStateException("RESTORE_PREPARED_FENCE")) }
+                ) {
+                    admitToOwnerLedgerAssumingRecoveryLock(alarm.id, moveStaleTargets)
+                }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.w("AlarmScheduler", "Bootstrap failed for alarm ${alarm.id}", e)
-                failures[alarm.id] = ScheduleOutcome.RegistrationFailed(alarm.id, e)
-                continue
+                ScheduleOutcome.RegistrationFailed(alarm.id, e)
             }
-            if (bootstrapped == null) {
-                failures[alarm.id] = ScheduleOutcome.RegistrationFailed(
-                    alarm.id,
-                    IllegalStateException("Owner authority bootstrap quarantined or token unavailable")
-                )
-            }
+            if (outcome != null && outcome !is ScheduleOutcome.Armed) failures[alarm.id] = outcome
         }
         return failures
+    }
+
+    /** Returns null when the row can be replayed as it is. */
+    private suspend fun admitToOwnerLedgerAssumingRecoveryLock(alarmId: Long, moveStaleTargets: Boolean): ScheduleOutcome? {
+        fun failed(reason: String) = ScheduleOutcome.RegistrationFailed(alarmId, IllegalStateException(reason))
+        val alarm = repository.getById(alarmId)?.takeIf { it.isEnabled && !it.isQuickAlarm } ?: return null
+        val existing = repository.getAuthorityByAlarmId(alarmId)
+        val authority = existing ?: resolveOriginAuthorityForScheduling(alarm.sanitized())
+            ?: return failed("Owner authority bootstrap quarantined or token unavailable")
+        val now = System.currentTimeMillis()
+        if ((existing != null && !moveStaleTargets) || !ownerLedgerIsStale(alarm, authority, now)) return null
+        if (authority.lifecycle != "LIVE" || authority.restoreEpoch != currentRestoreEpochOrNull()) {
+            return failed("Stale authority belongs to another lifecycle or restore epoch")
+        }
+        if (preferencesManager.getCurrentSettings().isPaused()) return ScheduleOutcome.NoArm(alarmId, "PAUSED")
+        if (!canScheduleExactAlarms()) return ScheduleOutcome.PermissionBlocked(alarmId, "EXACT_ALARM_PERMISSION_REVOKED")
+        if (alarm.nextTriggerTime <= now &&
+            authorityBootstrapAdapter(localIncarnationReader()).isSessionActiveOrUncertain(alarmId)
+        ) {
+            return failed("Elapsed occurrence still has a session")
+        }
+        return rescheduleAllInBatchesAssumingRecoveryLock(onlyAlarmId = alarmId).outcomes[alarmId]
+            ?: failed("Alarm was not evaluated")
+    }
+
+    /**
+     * The Owner writes the alarm's next time first and then claims the same time, so a SET with any other
+     * time was left by the Legacy route (which advances only the alarm) or by a claim that never happened;
+     * in both cases the alarm's own time is the valid one. A settled CANCEL on an enabled alarm records a
+     * pause, holiday or permission block and is evaluated again under the current policy. A matching elapsed
+     * time belongs to its fire watchdog until the rescue window ends.
+     */
+    private fun ownerLedgerIsStale(
+        alarm: Alarm,
+        authority: com.sysadmindoc.alarmclock.data.local.entity.ScheduleAuthority,
+        now: Long
+    ): Boolean = when {
+        authority.reconcileState == "QUARANTINE" -> false
+        authority.desiredOperation == "CANCEL" -> authority.reconcileState == "SETTLED"
+        authority.desiredOperation != "SET" -> false
+        else -> alarm.nextTriggerTime <= 0L || authority.desiredTriggerMillis != alarm.nextTriggerTime ||
+            now - alarm.nextTriggerTime > FireWatchdogPolicy.MAX_AGE_MS
     }
 
     private suspend fun scheduleAssumingRecoveryLock(
