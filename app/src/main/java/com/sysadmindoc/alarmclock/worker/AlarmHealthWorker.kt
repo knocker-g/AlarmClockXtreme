@@ -44,7 +44,7 @@ class AlarmHealthWorker @AssistedInject constructor(
 ) : CoroutineWorker(context, workerParams) {
 
     override suspend fun doWork(): Result =
-        checkHealth().also { if (it is Result.Failure) ReservationAlertNotifier.announce(applicationContext) }
+        checkHealth().also { if (it == Result.failure()) ReservationAlertNotifier.announce(applicationContext) }
 
     private suspend fun checkHealth(): Result {
         val skipReschedule = inputData.getBoolean(KEY_SKIP_RESCHEDULE, false)
