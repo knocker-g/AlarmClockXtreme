@@ -333,7 +333,7 @@ class DirectBootRuntimeWiringTest {
                 context = ctx,
                 osBoundary = fakeBoundary,
                 clock = { now },
-                bootProvenanceProvider = { BootProvenance(bootCount = null, lastElapsedRealtime = android.os.SystemClock.elapsedRealtime(), bootEpochEstimateMs = now - android.os.SystemClock.elapsedRealtime()) }
+                bootProvenanceProvider = { BootProvenance(bootCount = null, lastElapsedRealtime = 3_600_000L, bootEpochEstimateMs = now - 3_600_000L) } // Both alarms became due in this boot.
             )
         }
 

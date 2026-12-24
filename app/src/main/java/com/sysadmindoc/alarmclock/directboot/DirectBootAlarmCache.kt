@@ -1374,6 +1374,26 @@ object DirectBootAlarmCache {
     }
 
     /**
+     * Takes entries of [alarmId] out of the V2 queue that its new reservation replaces, or all of them when the alarm
+     * was switched off, deleted or cancelled ([triggerTime] null). An occurrence of the same [generation] that is
+     * already due stays: it may be on its way right now. Returns true when the queue changed.
+     */
+    internal fun retireQueueEntries(context: Context, alarmId: Long, triggerTime: Long? = null, generation: Int = 0): Boolean =
+        synchronized(queueLock) {
+            val items = (inspectQueueStorageState(context) as? QueueStorageState.ValidWithItems)?.items ?: return false
+            val now = System.currentTimeMillis()
+            val kept = items.filterNot {
+                it.kind == DirectBootQueueItem.KIND_NORMAL && it.alarmId == alarmId && when {
+                    triggerTime == null -> generation <= 0 || it.generation <= generation
+                    it.generation > generation -> false
+                    it.generation < generation -> true
+                    else -> it.triggerTime != triggerTime && it.triggerTime > now
+                }
+            }
+            kept.size != items.size && writeQueueInternal(context, kept)
+        }
+
+    /**
      * Clears only the V2 queue payload from device-protected storage.
      */
     fun clearQueue(context: Context): Boolean {
