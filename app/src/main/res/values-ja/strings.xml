@@ -2664,6 +2664,7 @@
     <string name="reservation_alert_message">予約できていないか、確認できません：%1$s。直るまで、これらのアラームは鳴らない可能性があります。</string>
     <string name="reservation_alert_unknown">アラームを読み込めないため、鳴るかどうかを確認できません。</string>
     <string name="reservation_alert_retrying">自動で再試行しています。この表示が消えない場合は、端末を再起動し、空き容量を確認してください。直るまでは別の目覚ましも使ってください。</string>
+    <string name="reservation_alert_gave_up">自動の再試行では直りませんでした。アプリの「今すぐ再試行」を押すか、端末を再起動し、空き容量を確認してください。直るまでは別の目覚ましも使ってください。</string>
     <string name="reservation_alert_permission">端末の設定で、このアプリに「アラームとリマインダー」を許可してください。</string>
     <string name="reservation_alert_retry_now">今すぐ再試行</string>
     <string name="reservation_alert_retry_running">再試行中…</string>

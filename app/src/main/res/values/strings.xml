@@ -2759,6 +2759,7 @@
     <string name="reservation_alert_message">Not reserved, or not confirmed: %1$s. Until this is fixed, these alarms may not ring.</string>
     <string name="reservation_alert_unknown">Your alarms could not be read, so the app cannot confirm that any of them will ring.</string>
     <string name="reservation_alert_retrying">The app is trying again. If this message stays, restart the phone, check free storage, and use another alarm clock until then.</string>
+    <string name="reservation_alert_gave_up">Trying again automatically did not help. Use \"Try again now\" in the app, restart the phone, or check free storage. Use another alarm clock until this message is gone.</string>
     <string name="reservation_alert_permission">Allow \"Alarms &amp; reminders\" for this app in the system settings.</string>
     <string name="reservation_alert_retry_now">Try again now</string>
     <string name="reservation_alert_retry_running">Trying again…</string>

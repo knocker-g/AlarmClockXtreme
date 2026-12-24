@@ -37,7 +37,8 @@ object DirectBootRegistrationPlanner {
     fun plan(
         queueState: QueueStorageState,
         nowEpochMs: Long,
-        currentlyArmedIdentity: DirectBootV2NormalIntentIdentity? = null
+        currentlyArmedIdentity: DirectBootV2NormalIntentIdentity? = null,
+        recoveryQualified: DirectBootV2NormalIntentIdentity? = null
     ): DirectBootRegistrationPlan {
         return when (queueState) {
             is QueueStorageState.Absent -> {
@@ -79,7 +80,8 @@ object DirectBootRegistrationPlanner {
                 planForValidItems(
                     items = queueState.items,
                     nowEpochMs = nowEpochMs,
-                    currentlyArmedIdentity = currentlyArmedIdentity
+                    currentlyArmedIdentity = currentlyArmedIdentity,
+                    recoveryQualified = recoveryQualified
                 )
             }
         }
@@ -103,7 +105,8 @@ object DirectBootRegistrationPlanner {
     private fun planForValidItems(
         items: List<DirectBootQueueItem>,
         nowEpochMs: Long,
-        currentlyArmedIdentity: DirectBootV2NormalIntentIdentity?
+        currentlyArmedIdentity: DirectBootV2NormalIntentIdentity?,
+        recoveryQualified: DirectBootV2NormalIntentIdentity?
     ): DirectBootRegistrationPlan {
         val head = items.firstOrNull()
             ?: return if (currentlyArmedIdentity != null) {
@@ -148,8 +151,11 @@ object DirectBootRegistrationPlanner {
         // Rule 4: Overdue evaluation.
         // Overdue triggers are structurally valid, but must NOT be automatically re-armed in AlarmManager.
         // They are deferred to canonical policy without Queue deletion, fabricated delivery markers,
-        // or automatic late delivery.
-        if (nowEpochMs > 0L && head.triggerTime <= nowEpochMs) {
+        // or automatic late delivery. The only exception is the exact occurrence that the canonical
+        // policy has just qualified for a bounded late delivery.
+        if (nowEpochMs > 0L && head.triggerTime <= nowEpochMs &&
+            (recoveryQualified == null || DirectBootV2NormalIntentIdentity.fromQueueItem(head) != recoveryQualified)
+        ) {
             return DirectBootRegistrationPlan.BlockedOverdueNeedsCanonicalPolicy(
                 overdueHead = head,
                 oldIdentityToCancel = currentlyArmedIdentity
@@ -159,8 +165,10 @@ object DirectBootRegistrationPlanner {
         // Rule 5: Derive canonical V2 Normal Intent identity.
         val desiredIdentity = DirectBootV2NormalIntentIdentity.fromQueueItem(head)
 
-        // Rule 6: Identity comparison against currently armed OS alarm.
-        return if (currentlyArmedIdentity != null && currentlyArmedIdentity == desiredIdentity) {
+        // Rule 6: Identity comparison against currently armed OS alarm. One that is due and still in the queue has not
+        // been delivered, so its reservation is set again; the same PendingIntent is replaced, not added.
+        val armed = currentlyArmedIdentity?.takeIf { it != desiredIdentity || recoveryQualified != desiredIdentity }
+        return if (armed == desiredIdentity) {
             DirectBootRegistrationPlan.AlreadyArmed(
                 currentIdentity = desiredIdentity,
                 queueHead = head
@@ -168,7 +176,7 @@ object DirectBootRegistrationPlanner {
         } else {
             DirectBootRegistrationPlan.ArmNormal(
                 newIdentity = desiredIdentity,
-                oldIdentityToCancel = currentlyArmedIdentity,
+                oldIdentityToCancel = armed,
                 queueHead = head
             )
         }

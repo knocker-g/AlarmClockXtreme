@@ -70,6 +70,25 @@ class ReservationAlertCardTest {
         compose.onNodeWithTag("reservation-alert").assertDoesNotExist()
     }
 
+    /** Notifications are off here, so the card is the only place that can say it. */
+    @Test
+    fun saysWhenTheAutomaticAttemptsAreUsedUp_untilANewAttempt() {
+        fail()
+        compose.setContent { ReservationAlertCard() }
+        compose.onNodeWithText("The app is trying again.", substring = true).assertIsDisplayed()
+        com.sysadmindoc.alarmclock.worker.ReservationAlertNotifier.announce(context)
+        ReservationAlerts.forgetProcessStateForTesting()
+        ReservationAlerts.load(context)
+        compose.waitForIdle()
+        compose.onNodeWithText("Trying again automatically did not help.", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("The app is trying again.", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("Try again now").assertIsEnabled()
+
+        ReservationAlerts.report(context, mapOf(6L to ScheduleOutcome.RegistrationFailed(6L, IllegalStateException())), mapOf(6L to alarm.copy(id = 6L)))
+        compose.waitForIdle()
+        compose.onNodeWithText("The app is trying again.", substring = true).assertIsDisplayed()
+    }
+
     @Test
     fun survivesTheProcess() {
         fail()

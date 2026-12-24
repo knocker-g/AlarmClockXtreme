@@ -134,6 +134,10 @@ class DirectBootAlarmReceiver : BroadcastReceiver() {
                         TAG,
                         "V2 DirectBoot OS delivery rejected at preQualify: ${preQual::class.simpleName} (alarmId=$v2AlarmId)"
                     )
+                    // An undecided head may still be in front of this alarm; the pass decides it and reserves the next.
+                    if (preQual is DeliveryPrequalificationResult.NotQueueHead && preQual.headItem != null) {
+                        reconcileNext(deContext, "NOT_QUEUE_HEAD")
+                    }
                     return
                 }
                 val issued = sharedAuthorizer.issueTicket(identity, nowEpochMs = now)
@@ -157,6 +161,14 @@ class DirectBootAlarmReceiver : BroadcastReceiver() {
                 adapter = serviceAdapterSeam(deContext)
             }
 
+            if (canReconcileNext(deContext)) {
+                try {
+                    reconcilerSeam(deContext).armSuccessorAhead(identity)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Next alarm could not be reserved ahead", e)
+                }
+            }
+
             val adaptResult = adapter.adaptDelivery(ticketId = ticketIdForAdapt, identity = identity)
 
             if (adaptResult !is ServiceDeliveryAdaptationResult.TransitionCommitted &&
@@ -177,18 +189,7 @@ class DirectBootAlarmReceiver : BroadcastReceiver() {
             }
 
             if (req?.nextCandidateToArm != null) {
-                val canReconcileNext = (v2DeliveryCapableProvider() && gate.isEnabled) ||
-                    (BuildConfig.DEBUG && DirectBootAlarmCache.hasValidD4CapabilityForBoot(deContext))
-                if (canReconcileNext) {
-                    try {
-                        val recRes = reconcilerSeam(deContext).reconcile()
-                        Log.i(TAG, "Reconciler result after post-commit transition: ${recRes::class.simpleName}")
-                    } catch (e: Exception) {
-                        Log.e(TAG, "Reconciler invocation failed after post-commit transition", e)
-                    }
-                } else {
-                    Log.i(TAG, "Skipping post-commit V2 reconciler: no active V2 or D4 capability for next candidate")
-                }
+                reconcileNext(deContext, "POST_COMMIT")
             }
         }
 
@@ -389,6 +390,8 @@ class DirectBootAlarmReceiver : BroadcastReceiver() {
                             )
                             if (releaseRes !is OwnerWriteResult.Success) {
                                 Log.w(TAG, "Failed to release HANDOVER_PENDING owner after startForegroundService failure: $releaseRes")
+                            } else {
+                                reconcileNext(deContext, "SERVICE_START_FAILED")
                             }
                         }
                     }
@@ -437,6 +440,27 @@ class DirectBootAlarmReceiver : BroadcastReceiver() {
         @androidx.annotation.VisibleForTesting
         internal var reconcilerSeam: (Context) -> DirectBootRegistrationReconciler = { ctx ->
             DirectBootRegistrationReconciler.getInstance(ctx)
+        }
+
+        private fun canReconcileNext(deContext: Context): Boolean {
+            val gate = outputAuthorityGateSeam
+                ?: com.sysadmindoc.alarmclock.directboot.outputauthority.SharedOutputAuthorityGate.getInstance(deContext)
+            return (v2DeliveryCapableProvider() && gate.isEnabled) ||
+                (BuildConfig.DEBUG && DirectBootAlarmCache.hasValidD4CapabilityForBoot(deContext))
+        }
+
+        /** Decides and reserves the alarm that is now first in the queue. Does nothing while V2 is disabled. */
+        internal fun reconcileNext(deContext: Context, reason: String) {
+            if (!canReconcileNext(deContext)) {
+                Log.i(TAG, "Skipping V2 reconciler ($reason): no active V2 or D4 capability for next candidate")
+                return
+            }
+            try {
+                val result = reconcilerSeam(deContext).reconcile()
+                Log.i(TAG, "Reconciler result ($reason): ${result::class.simpleName}")
+            } catch (e: Exception) {
+                Log.e(TAG, "Reconciler invocation failed ($reason)", e)
+            }
         }
 
         @androidx.annotation.VisibleForTesting
