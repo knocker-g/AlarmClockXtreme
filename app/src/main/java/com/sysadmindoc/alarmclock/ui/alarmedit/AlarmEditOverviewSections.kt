@@ -62,6 +62,7 @@ import com.sysadmindoc.alarmclock.domain.LocationDismissPolicy
 import com.sysadmindoc.alarmclock.domain.NextAlarmCalculator
 import com.sysadmindoc.alarmclock.ui.components.WheelTimePicker
 import com.sysadmindoc.alarmclock.ui.components.AppFilterChip
+import com.sysadmindoc.alarmclock.ui.components.AppInlineNotice
 import com.sysadmindoc.alarmclock.ui.components.AppSectionTitle
 import com.sysadmindoc.alarmclock.ui.components.AppStatusChip
 import com.sysadmindoc.alarmclock.ui.components.AppSurfaceCard
@@ -78,6 +79,26 @@ import com.sysadmindoc.alarmclock.worker.GuardianReadiness
 import com.sysadmindoc.alarmclock.worker.GuardianSmsPath
 import java.time.DayOfWeek
 import java.util.Locale
+
+/**
+ * Names a stored timing setting that this edition does not run: a smart window keeps the alarm out of the upcoming
+ * schedule, a weather lead is ignored. Nothing changes unless the user clears it here and saves the alarm.
+ */
+@Composable
+internal fun UnsupportedTimingNotice(
+    smartAlarmEnabled: Boolean,
+    weatherEarlyMinutes: Int,
+    onClearSmartAlarm: () -> Unit,
+    onClearWeatherEarly: () -> Unit
+) {
+    @Composable
+    fun notice(message: String, onClear: () -> Unit) {
+        AppInlineNotice(message = message, icon = Icons.Default.Warning, color = MaterialTheme.colorScheme.error)
+        TextButton(onClick = onClear) { Text(stringResource(R.string.alarm_edit_unsupported_timing_clear)) }
+    }
+    if (smartAlarmEnabled) notice(stringResource(R.string.alarm_edit_unsupported_smart), onClearSmartAlarm)
+    if (weatherEarlyMinutes > 0) notice(stringResource(R.string.alarm_edit_unsupported_weather), onClearWeatherEarly)
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 internal fun LazyListScope.alarmEditOverviewSections(
@@ -105,6 +126,13 @@ internal fun LazyListScope.alarmEditOverviewSections(
             ),
             icon = if (state.isEditing) Icons.Default.Edit else Icons.Default.AddAlarm,
             color = MaterialTheme.colorScheme.primary
+        )
+
+        UnsupportedTimingNotice(
+            smartAlarmEnabled = state.smartAlarmEnabled,
+            weatherEarlyMinutes = state.weatherEarlyMinutes,
+            onClearSmartAlarm = { viewModel.updateSmartAlarm(false) },
+            onClearWeatherEarly = { viewModel.updateWeatherEarlyMinutes(0) }
         )
 
         if (state.isLoaded) {

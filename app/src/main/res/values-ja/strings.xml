@@ -118,8 +118,6 @@
     <string name="firing_location_locked">位置ロック中</string>
     <string name="firing_dismiss_locked">停止ロック中</string>
     <string name="firing_bypass_in_seconds">%1$d秒後にバイパス</string>
-    <string name="firing_weather_fallback">天気</string>
-    <string name="firing_weather_early">早めに作動: %1$s</string>
     <string name="firing_weather_summary">%1$s %2$s</string>
     <string name="firing_wakeup_check">起床チェック</string>
     <string name="firing_left_saved_place">保存済みの場所から離れました</string>
@@ -681,8 +679,9 @@
     <string name="alarm_edit_shift_dupont_description">夜勤4、非番3、昼勤3、非番1、夜勤3、非番3、昼勤4、非番7。</string>
     <string name="alarm_edit_shift_pitman_description">2日勤務、2日非番、3日勤務、2日非番、2日勤務、3日非番。</string>
     <string name="alarm_edit_shift_default_description">カスタムシフトパターン。</string>
-    <string name="alarm_edit_weather_early">天候による早めの作動</string>
-    <string name="alarm_edit_weather_early_hint">雪・みぞれ・凍結時は早めに作動します。キャッシュした気象データを使用します。</string>
+    <string name="alarm_edit_unsupported_smart">以前のバージョンのスマートアラーム設定が残っています。現在は動作しませんが、このアラームは今後の予定に表示されません。</string>
+    <string name="alarm_edit_unsupported_weather">以前のバージョンの「天候による早めの作動」設定が残っています。現在は動作せず、設定した時刻どおりに鳴ります。</string>
+    <string name="alarm_edit_unsupported_timing_clear">オフにする（保存で確定）</string>
     <string name="alarm_edit_early_dismiss">早めの停止ウィンドウ</string>
     <string name="alarm_edit_early_dismiss_hint">鳴動前に今後のアラームを早めにスキップできます。</string>
     <string name="alarm_edit_wifi_dismiss_ssid">Wi-Fi停止SSID (このネットワークに接続して停止)</string>
@@ -779,18 +778,15 @@
     <string name="settings_meeting_lead_time">会議のリードタイム</string>
     <string name="settings_meeting_lead_description">最初の会議の何分前にカレンダーアラームを作動させるか。</string>
     <string name="settings_commute_aware">通勤を考慮した自動アラーム</string>
-    <string name="settings_commute_aware_description">場所が指定されている最初の会議について、カレンダーのリードタイムに加えて交通機関や天気のバッファを追加します。</string>
+    <string name="settings_commute_aware_description">場所が指定されている最初の会議について、カレンダーのリードタイムに加えて交通機関のバッファを追加します。</string>
     <string name="settings_normal_commute">通常の通勤時間</string>
     <string name="settings_use_lead_time">リードタイムを使用</string>
     <string name="settings_use_meeting_lead">会議のリードタイムを使用</string>
     <string name="settings_normal_commute_description">ルート予測がこの基準値を超える場合は、自動アラームを早めます。</string>
-    <string name="settings_weather_buffer">悪天候バッファ</string>
-    <string name="settings_weather_buffer_description">イベント当日の予報が雪、凍結、嵐、または激しい降水の場合に追加されます。</string>
-    <string name="settings_no_weather_buffer">悪天候バッファなし</string>
     <string name="settings_routes_api_key">Google Routes API キー</string>
     <string name="settings_routes_api_placeholder">交通機関の到着予想時刻に必要 (任意)</string>
     <string name="settings_commute_fallback">オフライン時の通勤フォールバック</string>
-    <string name="settings_commute_fallback_description">3回のルート予測に成功した後、失敗時には保守的な45日間のデバイス内履歴と天候バッファを使用できます。</string>
+    <string name="settings_commute_fallback_description">3回のルート予測に成功した後、失敗時には保守的な45日間のデバイス内履歴を使用できます。</string>
     <string name="settings_commute_history">学習された通勤履歴</string>
     <string name="settings_clear">クリア</string>
     <string name="settings_commute_history_description">ハッシュ化されたルートキーと、ルートごとの最大8つの直近の所要時間をこのデバイスにのみ保存します。場所の情報はサポートバンドルから除外されます。</string>
@@ -2269,9 +2265,6 @@
     <plurals name="alarm_edit_minutes_before_alarm">
         <item quantity="other">アラームの %1$d 分前</item>
     </plurals>
-    <plurals name="alarm_edit_minutes_earlier">
-        <item quantity="other">%1$d 分早い</item>
-    </plurals>
     <plurals name="alarm_list_stats_fired">
         <item quantity="other">%1$d 回作動</item>
     </plurals>
@@ -2599,6 +2592,7 @@
     <string name="upcoming_timeline_reconciling">予定を更新中…</string>
     <string name="upcoming_timeline_stale">システム状態と同期中…</string>
     <string name="upcoming_timeline_needs_repair">確認が必要なアラームがあります</string>
+    <string name="upcoming_timeline_repair_action">アラームを編集</string>
     <string name="upcoming_timeline_no_current_alarms">鳴動予定のないアラーム (%1$d)</string>
     <string name="upcoming_timeline_disabled_alarms">無効なアラーム (%1$d)</string>
     <string name="upcoming_timeline_badge_holiday_skip">祝日スキップ</string>

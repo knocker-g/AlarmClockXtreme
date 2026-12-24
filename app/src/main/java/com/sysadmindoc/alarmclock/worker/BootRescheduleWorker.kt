@@ -41,6 +41,7 @@ import com.sysadmindoc.alarmclock.directboot.DirectBootUnlockReceiver
 import com.sysadmindoc.alarmclock.directboot.LedgerStorageState
 import com.sysadmindoc.alarmclock.directboot.QuickClaimOutputStatus
 import com.sysadmindoc.alarmclock.domain.AlarmScheduler
+import com.sysadmindoc.alarmclock.domain.fencing
 import com.sysadmindoc.alarmclock.domain.CanonicalSnoozeRecoverySweepOutcome
 import com.sysadmindoc.alarmclock.domain.QuickAlarmScheduler
 import com.sysadmindoc.alarmclock.domain.QuickReconcileReport
@@ -293,6 +294,8 @@ class BootRescheduleWorker @AssistedInject constructor(
     override suspend fun doWork(): Result {
         val sourceAction = inputData.getString(KEY_SOURCE_ACTION).orEmpty()
         val forceRecalculate = inputData.getBoolean(KEY_FORCE_RECALCULATE, false)
+        // A write that fails again keeps the change pending in memory, and the run reports a failure and retries.
+        if (inputData.getBoolean(KEY_RECORD_ZONE_CHANGE, false)) AlarmScheduler.recordTimeZoneChange(applicationContext)
         val authority = testCanonicalBridgeAuthorityOverride ?: sessionRuntimeBridgeAuthority
         if (authority == null || !authority.isBridgeActive()) {
             return doWorkLegacy(sourceAction, forceRecalculate, authority)
@@ -313,9 +316,9 @@ class BootRescheduleWorker @AssistedInject constructor(
                 entrySource = com.sysadmindoc.alarmclock.domain.ReconcileEntrySource.SYSTEM_RECOVERY
             )
             val batchResult = if (routeAuthority.isOwnerRouteActive()) {
-                val admission = alarmScheduler.bootstrapMissingOwnerAuthorities()
+                val admission = alarmScheduler.bootstrapMissingOwnerAuthorities(forceRecalculate = forceRecalculate)
                 val replayed = checkNotNull(scheduleAuthorityReconciler).reconcileBootBatch(
-                    alarmLookup = alarmRepository?.let { repo -> { id -> repo.getById(id) } }
+                    alarmLookup = alarmRepository?.let { admission.fencing(it) }
                 )
                 replayed.withAdmissionOutcomes(admission)
                     .also { alarmScheduler.reconstructOwnerFireWatchdogs(it) }
@@ -1072,9 +1075,9 @@ class BootRescheduleWorker @AssistedInject constructor(
                 }
 
                 batchResult = if (routeAuthority.isOwnerRouteActive()) {
-                    val admission = alarmScheduler.bootstrapMissingOwnerAuthorities()
+                    val admission = alarmScheduler.bootstrapMissingOwnerAuthorities(forceRecalculate = forceRecalculate)
                     val replayed = checkNotNull(scheduleAuthorityReconciler).reconcileBootBatch(
-                        alarmLookup = alarmRepository?.let { repo -> { id -> repo.getById(id) } }
+                        alarmLookup = alarmRepository?.let { admission.fencing(it) }
                     )
                     replayed.withAdmissionOutcomes(admission)
                         .also { alarmScheduler.reconstructOwnerFireWatchdogs(it) }
@@ -2753,6 +2756,7 @@ class BootRescheduleWorker @AssistedInject constructor(
         private const val TAG = "BootRescheduleWorker"
         private const val KEY_FORCE_RECALCULATE = "force_recalculate"
         private const val KEY_SOURCE_ACTION = "source_action"
+        private const val KEY_RECORD_ZONE_CHANGE = "record_zone_change"
         private const val MAX_ATTEMPTS = 3
         private const val RESCHEDULE_BATCH_SIZE = 25
 
@@ -2764,6 +2768,10 @@ class BootRescheduleWorker @AssistedInject constructor(
             bridgeAuthority: SessionRuntimeBridgeAuthority? = null
         ): Operation {
             val appContext = context.applicationContext
+            // An update re-evaluates once as well: an older version may have left times of another zone or rule.
+            val recorded = sourceAction != Intent.ACTION_TIMEZONE_CHANGED && sourceAction != Intent.ACTION_MY_PACKAGE_REPLACED ||
+                runCatching { AlarmScheduler.recordTimeZoneChange(appContext) }.getOrDefault(false)
+            if (!recorded) Log.w(TAG, "$sourceAction was not recorded; the worker records it again")
             val resolvedAuthority = bridgeAuthority
                 ?: (appContext as? AlarmClockApp)?.testCanonicalBridgeAuthorityOverride
                 ?: runCatching {
@@ -2782,7 +2790,8 @@ class BootRescheduleWorker @AssistedInject constructor(
                 workName = WORK_NAME,
                 sourceAction = sourceAction,
                 forceRecalculate = forceRecalculate,
-                existingWorkPolicy = policy
+                existingWorkPolicy = policy,
+                recordZoneChange = !recorded
             )
         }
 
@@ -2853,11 +2862,13 @@ class BootRescheduleWorker @AssistedInject constructor(
             workName: String,
             sourceAction: String,
             forceRecalculate: Boolean,
-            existingWorkPolicy: ExistingWorkPolicy
+            existingWorkPolicy: ExistingWorkPolicy,
+            recordZoneChange: Boolean = false
         ): Operation {
             val data = Data.Builder()
                 .putString(KEY_SOURCE_ACTION, sourceAction)
                 .putBoolean(KEY_FORCE_RECALCULATE, forceRecalculate)
+                .putBoolean(KEY_RECORD_ZONE_CHANGE, recordZoneChange)
                 .build()
 
             val request = OneTimeWorkRequestBuilder<BootRescheduleWorker>()

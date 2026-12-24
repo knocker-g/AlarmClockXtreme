@@ -725,7 +725,7 @@ class RestoreJournalSafetyClosureTest {
     }
 
     @Test
-    fun `T4 - weatherRepository getWeather network IO runs outside L1 recoveryMutex and revalidates epoch after IO`() = runBlocking {
+    fun `T4 - schedule never asks for the weather and fails closed when a restore starts while it waits for L1`() = runBlocking {
         org.robolectric.shadows.ShadowAlarmManager.setCanScheduleExactAlarms(true)
         io.mockk.mockkStatic(androidx.work.WorkManager::class)
         val mockWm = mockk<androidx.work.WorkManager>(relaxed = true)
@@ -751,15 +751,8 @@ class RestoreJournalSafetyClosureTest {
             coEvery { preferencesManager.getCurrentSettings() } returns weatherSettings
             every { preferencesManager.getCachedSettings() } returns weatherSettings
 
-            val weatherEntered = kotlinx.coroutines.CompletableDeferred<Unit>()
-            val weatherRelease = kotlinx.coroutines.CompletableDeferred<Unit>()
+            // KNO-76: scheduling has no weather step any more, so no network IO can run under L1 or outside it.
             val weatherRepo = mockk<com.sysadmindoc.alarmclock.data.repository.WeatherRepository>(relaxed = true)
-            every { weatherRepo.getCachedWeather(any(), any()) } returns null
-            coEvery { weatherRepo.getWeather(any(), any(), any(), any()) } coAnswers {
-                weatherEntered.complete(Unit)
-                weatherRelease.await()
-                Result.failure(java.io.IOException("simulated slow network"))
-            }
 
             val alarmRepo = com.sysadmindoc.alarmclock.data.repository.AlarmRepository(database, database.alarmDao(), database.alarmGroupDao())
             val realScheduler = AlarmScheduler(
@@ -772,29 +765,24 @@ class RestoreJournalSafetyClosureTest {
                 weatherRepository = weatherRepo
             )
 
-            val schedJob = launch(kotlinx.coroutines.Dispatchers.Default) {
+            val mutex = RestoreJournalCoordinator.recoveryMutexFor(context)
+            mutex.lock()
+            val schedJob = async(kotlinx.coroutines.Dispatchers.Default) {
                 realScheduler.schedule(weatherAlarm, requestWidgetUpdate = false)
             }
-
             try {
-                weatherEntered.await()
-                val mutex = RestoreJournalCoordinator.recoveryMutexFor(context)
-                assertFalse(
-                    "T4: recoveryMutex L1 MUST NOT be held while weatherRepository.getWeather network IO is in flight",
-                    mutex.isLocked
-                )
-
-                // Also verify Restore start can acquire L1 & transition to PHASE_PREPARED immediately,
-                // and after weather IO finishes, schedule() fails closed under L1 without arming.
-                restoreCoordinator.prepareTransaction(weatherSettings, listOf(weatherAlarm), emptyList())
+                kotlinx.coroutines.delay(50L)
+                assertFalse("T4: schedule() MUST wait on L1 while a restore start holds it", schedJob.isCompleted)
+                writeRawJournal(RestoreJournalCoordinator.PHASE_PREPARED, """{"settings":{},"alarms":[],"groups":[]}""")
             } finally {
-                weatherRelease.complete(Unit)
-                schedJob.join()
+                mutex.unlock()
             }
+            assertFalse("T4: schedule() MUST fail closed on PHASE_PREPARED", schedJob.await().isArmed)
+            io.mockk.verify { weatherRepo wasNot io.mockk.Called }
 
             val persistedAfter = alarmRepo.getById(weatherAlarm.id)!!
             assertEquals(
-                "T4: schedule() MUST fail closed on PHASE_PREPARED after weather IO without writing nextTriggerTime",
+                "T4: schedule() MUST fail closed on PHASE_PREPARED without writing nextTriggerTime",
                 0L,
                 persistedAfter.nextTriggerTime
             )
@@ -992,7 +980,7 @@ class RestoreJournalSafetyClosureTest {
     }
 
     @Test
-    fun `T4b - rescheduleAllInBatches prefetches weatherRepository getWeather outside L1 recoveryMutex`() = runBlocking {
+    fun `T4b - rescheduleAllInBatches never asks for the weather and fails closed when a restore starts while it waits for L1`() = runBlocking {
         org.robolectric.shadows.ShadowAlarmManager.setCanScheduleExactAlarms(true)
         io.mockk.mockkStatic(androidx.work.WorkManager::class)
         val mockWm = mockk<androidx.work.WorkManager>(relaxed = true)
@@ -1017,15 +1005,8 @@ class RestoreJournalSafetyClosureTest {
             coEvery { preferencesManager.getCurrentSettings() } returns weatherSettings
             every { preferencesManager.getCachedSettings() } returns weatherSettings
 
-            val weatherEntered = kotlinx.coroutines.CompletableDeferred<Unit>()
-            val weatherRelease = kotlinx.coroutines.CompletableDeferred<Unit>()
+            // KNO-76: scheduling has no weather step any more, so no network IO can run under L1 or outside it.
             val weatherRepo = mockk<com.sysadmindoc.alarmclock.data.repository.WeatherRepository>(relaxed = true)
-            every { weatherRepo.getCachedWeather(any(), any()) } returns null
-            coEvery { weatherRepo.getWeather(any(), any(), any(), any()) } coAnswers {
-                weatherEntered.complete(Unit)
-                weatherRelease.await()
-                Result.failure(java.io.IOException("simulated slow network"))
-            }
 
             val alarmRepo = com.sysadmindoc.alarmclock.data.repository.AlarmRepository(database, database.alarmDao(), database.alarmGroupDao())
             val realScheduler = AlarmScheduler(
@@ -1038,23 +1019,20 @@ class RestoreJournalSafetyClosureTest {
                 weatherRepository = weatherRepo
             )
 
+            val mutex = RestoreJournalCoordinator.recoveryMutexFor(context)
+            mutex.lock()
             val batchJob = async(kotlinx.coroutines.Dispatchers.Default) {
                 realScheduler.rescheduleAllInBatches(forceRecalculate = true)
             }
-
-            val batchResult = try {
-                weatherEntered.await()
-                val mutex = RestoreJournalCoordinator.recoveryMutexFor(context)
-                assertFalse(
-                    "T4b: recoveryMutex L1 MUST NOT be held while rescheduleAllInBatches prefetches weather IO",
-                    mutex.isLocked
-                )
-                restoreCoordinator.prepareTransaction(weatherSettings, listOf(weatherAlarm), emptyList())
-                weatherRelease.complete(Unit)
-                batchJob.await()
+            try {
+                kotlinx.coroutines.delay(50L)
+                assertFalse("T4b: the batch MUST wait on L1 while a restore start holds it", batchJob.isCompleted)
+                writeRawJournal(RestoreJournalCoordinator.PHASE_PREPARED, """{"settings":{},"alarms":[],"groups":[]}""")
             } finally {
-                if (!weatherRelease.isCompleted) weatherRelease.complete(Unit)
+                mutex.unlock()
             }
+            val batchResult = batchJob.await()
+            io.mockk.verify { weatherRepo wasNot io.mockk.Called }
 
             assertEquals("T4b: batch MUST fail closed after PHASE_PREPARED commit", 1, batchResult.blockedCount)
             assertEquals("T4b: zero alarms armed after PHASE_PREPARED", 0, batchResult.armedCount)

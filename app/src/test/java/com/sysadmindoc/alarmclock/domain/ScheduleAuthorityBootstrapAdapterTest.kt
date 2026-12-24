@@ -165,6 +165,20 @@ class ScheduleAuthorityBootstrapAdapterTest {
         assertEquals(BootstrapDecision.QUARANTINE, result)
     }
 
+    /** Hue sunrise has no runtime in this edition and never moves the main alarm. */
+    @Test
+    fun `Hue or a stored weather lead does not quarantine an alarm but smart timing still does`() = runBlocking {
+        coEvery { calculator.calculate(any(), any()) } returns System.currentTimeMillis() + 3_600_000L
+        authorityDao.insertMeta(ScheduleAuthorityMeta(id = 1, restoreEpoch = 100L, bootstrapState = "ENFORCED"))
+        for (blocked in listOf(testAlarm.copy(smartAlarmEnabled = true, weatherEarlyMinutes = 10), testAlarm.copy(hueEnabled = true, smartAlarmEnabled = true))) {
+            coEvery { alarmRepository.getById(42L) } returns blocked
+            assertEquals(BootstrapDecision.QUARANTINE, bootstrapAdapter.bootstrapAuthorityForAlarm(42L, "token-verified-42"))
+            assertEquals(null, authorityDao.getAuthorityByAlarmId(42L))
+        }
+        coEvery { alarmRepository.getById(42L) } returns testAlarm.copy(hueEnabled = true, weatherEarlyMinutes = 10)
+        assertEquals(BootstrapDecision.RECONCILE, bootstrapAdapter.bootstrapAuthorityForAlarm(42L, "token-verified-42"))
+    }
+
     @Test
     fun `persisted FIRING session with memory service absent quarantines alarm`() = runBlocking {
         coEvery { alarmRepository.getById(42L) } returns testAlarm

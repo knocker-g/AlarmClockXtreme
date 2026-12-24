@@ -42,6 +42,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -144,7 +145,8 @@ fun UpcomingTimelineScreen(
                     UpcomingEmptyView(
                         noCurrentOccurrenceCount = state.projection!!.noCurrentOccurrenceAlarms.size,
                         disabledAlarmCount = state.projection!!.disabledAlarms.size,
-                        freshness = state.projection!!.projectionFreshness
+                        freshness = state.projection!!.projectionFreshness,
+                        onRepair = state.projection!!.needsRepairAlarms.firstOrNull()?.let { id -> { onEditAlarm(id) } }
                     )
                 }
 
@@ -156,7 +158,10 @@ fun UpcomingTimelineScreen(
                     ) {
                         // Truthful Freshness / Transition banner
                         item(key = "status_banner") {
-                            UpcomingStatusBanner(freshness = state.projection!!.projectionFreshness)
+                            UpcomingStatusBanner(
+                                freshness = state.projection!!.projectionFreshness,
+                                onRepair = state.projection!!.needsRepairAlarms.firstOrNull()?.let { id -> { onEditAlarm(id) } }
+                            )
                         }
 
                         // Date-grouped chronological timeline items
@@ -219,7 +224,7 @@ fun UpcomingTimelineScreen(
 }
 
 @Composable
-fun UpcomingStatusBanner(freshness: UpcomingProjectionFreshness) {
+fun UpcomingStatusBanner(freshness: UpcomingProjectionFreshness, onRepair: (() -> Unit)? = null) {
     when (freshness) {
         UpcomingProjectionFreshness.RECONCILING -> {
             Surface(
@@ -298,8 +303,14 @@ fun UpcomingStatusBanner(freshness: UpcomingProjectionFreshness) {
                     Text(
                         text = stringResource(R.string.upcoming_timeline_needs_repair),
                         style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onErrorContainer
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.weight(1f)
                     )
+                    if (onRepair != null) {
+                        TextButton(onClick = onRepair) {
+                            Text(stringResource(R.string.upcoming_timeline_repair_action))
+                        }
+                    }
                 }
             }
         }
@@ -603,7 +614,8 @@ fun UpcomingBadge(text: String, color: Color, icon: ImageVector? = null) {
 fun UpcomingEmptyView(
     noCurrentOccurrenceCount: Int,
     disabledAlarmCount: Int,
-    freshness: UpcomingProjectionFreshness
+    freshness: UpcomingProjectionFreshness,
+    onRepair: (() -> Unit)? = null
 ) {
     Column(
         modifier = Modifier
@@ -612,7 +624,7 @@ fun UpcomingEmptyView(
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        UpcomingStatusBanner(freshness = freshness)
+        UpcomingStatusBanner(freshness = freshness, onRepair = onRepair)
 
         Spacer(Modifier.height(32.dp))
         Icon(

@@ -74,7 +74,7 @@ class UpcomingScheduleProjector @Inject constructor() {
         val allOccurrences = mutableListOf<UpcomingOccurrenceOutcome>()
         var hasReconcilingAlarm = isGlobalReconciling
         var hasStaleAlarm = false
-        var hasNeedsRepairAlarm = false
+        val needsRepairAlarms = linkedSetOf<Long>()
 
         for (alarm in alarms) {
             if (alarm.isQuickAlarm || alarm.kind == Alarm.KIND_QUICK) continue
@@ -101,7 +101,7 @@ class UpcomingScheduleProjector @Inject constructor() {
             val policy = ScheduleOccurrenceEvaluator.resolveEffectiveHolidayPolicy(alarm)
 
             if (!isExplicitOneTime && !isExplicitRepeating) {
-                hasNeedsRepairAlarm = true
+                needsRepairAlarms.add(alarm.id)
                 continue
             }
 
@@ -110,22 +110,21 @@ class UpcomingScheduleProjector @Inject constructor() {
                     alarm.timezonePolicy == Alarm.TIMEZONE_POLICY_FIXED ||
                     alarm.solarOffsetMinutes != 0 ||
                     alarm.smartAlarmEnabled ||
-                    alarm.weatherEarlyMinutes != 0 ||
                     (isExplicitRepeating && alarm.specificDate.isNotBlank())
                 if (usesHideFeatures) {
-                    hasNeedsRepairAlarm = true
+                    needsRepairAlarms.add(alarm.id)
                     continue
                 }
             }
 
             if (isExplicitOneTime) {
                 if (alarm.specificDate.isBlank()) {
-                    hasNeedsRepairAlarm = true
+                    needsRepairAlarms.add(alarm.id)
                     continue
                 }
                 val parsedDate = runCatching { LocalDate.parse(alarm.specificDate) }.getOrNull()
                 if (parsedDate == null) {
-                    hasNeedsRepairAlarm = true
+                    needsRepairAlarms.add(alarm.id)
                     continue
                 }
                 val triggerZdt = resolveZonedDateTime(parsedDate, alarm.time, schedulingZone)
@@ -181,7 +180,7 @@ class UpcomingScheduleProjector @Inject constructor() {
 
             if (isExplicitRepeating) {
                 if (alarm.repeatDays.isEmpty() && alarm.shiftPattern.isBlank() && policy != HolidayPolicy.INCLUDE) {
-                    hasNeedsRepairAlarm = true
+                    needsRepairAlarms.add(alarm.id)
                     continue
                 }
 
@@ -321,7 +320,7 @@ class UpcomingScheduleProjector @Inject constructor() {
                                         holidayState = holidaySnapshot.state
                                    )
                                 )
-                                hasNeedsRepairAlarm = true
+                                needsRepairAlarms.add(alarm.id)
                                 currentDate = currentDate.plusDays(1)
                                 continue
                             }
@@ -414,7 +413,7 @@ class UpcomingScheduleProjector @Inject constructor() {
         val compositeFreshness = when {
             hasReconcilingAlarm -> UpcomingProjectionFreshness.RECONCILING
             hasStaleAlarm -> UpcomingProjectionFreshness.STALE
-            hasNeedsRepairAlarm -> UpcomingProjectionFreshness.NEEDS_REPAIR
+            needsRepairAlarms.isNotEmpty() -> UpcomingProjectionFreshness.NEEDS_REPAIR
             allOccurrences.isEmpty() && noCurrentOccurrenceAlarms.isNotEmpty() -> UpcomingProjectionFreshness.NO_CURRENT
             else -> UpcomingProjectionFreshness.CURRENT
         }
@@ -427,7 +426,8 @@ class UpcomingScheduleProjector @Inject constructor() {
             disabledAlarms = disabledAlarmIds,
             evaluationEpochMs = nowEpochMs,
             evaluationZoneId = evaluationZoneId,
-            projectionFreshness = compositeFreshness
+            projectionFreshness = compositeFreshness,
+            needsRepairAlarms = needsRepairAlarms.toList()
         )
     }
 
