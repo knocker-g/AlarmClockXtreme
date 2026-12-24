@@ -2584,9 +2584,10 @@ class AlarmScheduler @Inject constructor(
 
     /**
      * A one-time alarm that DirectBoot V2 rang before the unlock is over; otherwise its next time would be tomorrow.
-     * The evidence is the handed-over receipt or, until then, the delivery record. Neither exists while V2 is disabled.
+     * The evidence is the handed-over receipt or, until then, the delivery record. Does nothing while V2 is disabled.
      */
     private suspend fun settleOneTimeRungByDirectBootV2(alarm: Alarm, now: Long): ScheduleOutcome? {
+        if (!v2RegistrationCapableProvider()) return null
         val rangAt = alarm.nextTriggerTime
         if (alarm.isRecurringSchedule || alarm.isQuickAlarm || rangAt <= 0L || rangAt > now) return null
         val receipts = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {

@@ -37,6 +37,7 @@ class P6fDirectBootNextDayTest {
         clear()
         org.robolectric.shadows.ShadowAlarmManager.setCanScheduleExactAlarms(true)
         gate.isEnabled = true
+        rig.scheduler.v2RegistrationCapableProvider = { true }
         Settings.Global.putInt(context.contentResolver, Settings.Global.BOOT_COUNT, 7)
     }
 
