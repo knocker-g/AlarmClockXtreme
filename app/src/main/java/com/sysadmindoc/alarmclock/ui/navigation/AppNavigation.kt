@@ -61,6 +61,7 @@ import com.sysadmindoc.alarmclock.ui.worldclock.WorldClockScreen
 import com.sysadmindoc.alarmclock.ui.news.NewsScreen
 import com.sysadmindoc.alarmclock.util.ReliabilityDoctor
 import androidx.hilt.navigation.compose.hiltViewModel
+import com.sysadmindoc.alarmclock.ui.settings.AlarmReviewScreen
 import com.sysadmindoc.alarmclock.ui.settings.NewsSourceSettingsScreen
 import com.sysadmindoc.alarmclock.ui.settings.SettingsViewModel
 import com.sysadmindoc.alarmclock.ui.holiday.HolidayCalendarScreen
@@ -83,6 +84,7 @@ sealed class Screen(val route: String) {
     // v1.8.0
     data object News : Screen("news")
     data object NewsSources : Screen("news_sources")
+    data object AlarmReview : Screen("alarm_review")
     data object HolidayCalendar : Screen("holiday_calendar")
     data object UpcomingTimeline : Screen("upcoming_timeline")
 }
@@ -603,6 +605,13 @@ private fun AppNavHost(
             )
         }
 
+        composable(Screen.AlarmReview.route) {
+            AlarmReviewScreen(
+                onNavigateBack = { navController.popBackStack() },
+                onEditAlarm = { id -> navController.navigate(Screen.AlarmEdit.createRoute(id)) }
+            )
+        }
+
         composable(Screen.Settings.route) {
             SettingsScreen(
                 onNavigateToStats = {
@@ -619,6 +628,9 @@ private fun AppNavHost(
                 },
                 onNavigateToHolidayCalendar = {
                     navController.navigate(Screen.HolidayCalendar.route)
+                },
+                onNavigateToAlarmReview = {
+                    navController.navigate(Screen.AlarmReview.route) { launchSingleTop = true }
                 },
                 onOpenOnboardingChecklist = {
                     navController.navigate(Screen.Onboarding.route) {

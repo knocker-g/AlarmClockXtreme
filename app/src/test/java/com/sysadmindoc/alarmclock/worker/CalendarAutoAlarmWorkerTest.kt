@@ -247,6 +247,33 @@ class CalendarAutoAlarmWorkerTest {
         coVerify(exactly = 1) { repository.save(match { it.hour == 9 && it.minute == 0 && it.specificDate == tomorrow.toString() }) }
     }
 
+    /** ACX P6-E: moving the event starts a new generation of the alarm, and exactly that one has to be armed. */
+    @Test
+    fun `a moved event arms the new time at once and keeps the ledger in step`() = runBlocking {
+        val tomorrow = java.time.LocalDate.now().plusDays(1)
+        coEvery { preferencesManager.getCurrentSettings() } returns AppSettings(calendarAutoAlarmEnabled = true, calendarAutoAlarmMinutesBefore = 60)
+        shadowOf(context as Application).grantPermissions(Manifest.permission.READ_CALENDAR)
+        org.robolectric.Robolectric.setupContentProvider(OneEventCalendar::class.java, android.provider.CalendarContract.AUTHORITY)
+        androidx.work.testing.WorkManagerTestInitHelper.initializeTestWorkManager(context)
+        org.robolectric.shadows.ShadowAlarmManager.setCanScheduleExactAlarms(true)
+        val rig = com.sysadmindoc.alarmclock.domain.P6eRig(context)
+        repository = rig.repository
+        scheduler = rig.scheduler
+        try {
+            for (hour in listOf(10, 12)) {
+                OneEventCalendar.beginMs = tomorrow.atTime(hour, 0).atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+                assertEquals(Result.success(), worker().doWork())
+                val alarm = rig.repository.getAll().single()
+                assertEquals(OneEventCalendar.beginMs - 3_600_000L, alarm.nextTriggerTime)
+                assertEquals(listOf(alarm.nextTriggerTime), rig.os()[alarm.id])
+                assertEquals(emptyList<Any>(), rig.report().reviews)
+                assertEquals(alarm.nextTriggerTime, rig.row(alarm.id)!!.desiredTriggerMillis)
+            }
+        } finally {
+            rig.db.close()
+        }
+    }
+
     class OneEventCalendar : android.content.ContentProvider() {
         override fun onCreate() = true
         override fun query(uri: android.net.Uri, projection: Array<String>?, selection: String?, args: Array<String>?, order: String?): android.database.Cursor =

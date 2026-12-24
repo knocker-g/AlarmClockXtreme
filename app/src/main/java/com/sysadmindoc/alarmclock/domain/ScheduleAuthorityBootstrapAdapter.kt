@@ -60,6 +60,12 @@ class ScheduleAuthorityBootstrapAdapter @Inject constructor(
             val content = "${alarm.id}:${alarm.hour}:${alarm.minute}:${alarm.repeatDays}:${alarm.label}:${alarm.ringtoneUri}:${alarm.scheduleKind}:${alarm.canonicalHolidayPolicy()}"
             return (content.hashCode().toLong() and 0x7FFFFFFFFFFFFFFFL).coerceAtLeast(1L)
         }
+
+        /** Rows saved before P6-E were computed before the new alarm had its id, so that form is the same proof. */
+        fun isDefinitionRevisionOf(alarm: Alarm, revision: Long): Boolean =
+            listOf(alarm, alarm.sanitized()).any {
+                revision == computeDefinitionRevision(it) || revision == computeDefinitionRevision(it.copy(id = 0L))
+            }
     }
 
     suspend fun bootstrapAuthorityForAlarm(alarmId: Long, instanceToken: String?): BootstrapDecision {
@@ -90,7 +96,7 @@ class ScheduleAuthorityBootstrapAdapter @Inject constructor(
             // Full ownership validation: instanceToken, restoreEpoch, definitionRevision, lifecycle
             if (existing.instanceToken != instanceToken ||
                 existing.restoreEpoch != verifiedRestoreEpoch ||
-                existing.definitionRevision != currentDefRev ||
+                !isDefinitionRevisionOf(initialAlarm, existing.definitionRevision) ||
                 existing.lifecycle != expectedLifecycle) {
                 Log.w(TAG, "Existing authority validation failed for alarm ${initialAlarm.id}; QUARANTINING")
                 return BootstrapDecision.QUARANTINE

@@ -2620,4 +2620,44 @@
     <string name="wake_check_action_wake_up">起きました</string>
     <string name="active_session_lock_banner">このアラームは実行中のため、完了するまで編集・無効化・削除できません。</string>
     <string name="active_session_mutation_blocked">実行中のアラームは完了するまで変更できません。</string>
+
+    <!-- Review of alarms from earlier versions -->
+    <string name="alarm_review_title">アラームの確認</string>
+    <string name="alarm_review_entry_message">今後の更新後も鳴り続けるよう、一度内容をご確認ください。</string>
+    <string name="alarm_review_open">確認する</string>
+    <string name="alarm_review_intro">以前のバージョンで設定したか、設定が完了していないアラームです。選ぶまで何も変わらず、今のアラームはこれまでどおり鳴ります。</string>
+    <string name="alarm_review_keep">この内容で使い続ける</string>
+    <string name="alarm_review_edit">編集する</string>
+    <string name="alarm_review_turn_off">オフにする</string>
+    <string name="alarm_review_retry">再試行</string>
+    <string name="alarm_review_need_confirm">この設定で正しいかご確認ください。</string>
+    <string name="alarm_review_need_edit">スマートアラーム（時間幅）は現在対応していません。「編集する」で解除して保存してください。</string>
+    <string name="alarm_review_need_retry">このアラームの設定はまだ完了していません。</string>
+    <string name="alarm_review_need_recreate">このアラームの保存内容に食い違いがあります。オフにして、新しく作り直してください。</string>
+    <string name="alarm_review_result_changed">確認中に内容が変わりました。上の内容を確かめて、もう一度選んでください。</string>
+    <string name="alarm_review_result_busy">鳴動中・スヌーズ中、または更新中です。終わってからもう一度お試しください。</string>
+    <string name="alarm_review_result_permission">端末の設定でこのアプリに「アラームとリマインダー」を許可してから、もう一度お試しください。</string>
+    <string name="alarm_review_result_locked">まもなく鳴るため、キャンセルロックで保護されています。</string>
+    <string name="alarm_review_result_failed">完了できませんでした。アラームはオンのままです。もう一度お試しください。</string>
+    <string name="alarm_review_working">処理中…</string>
+    <string name="alarm_review_load_failed">アラームを確認できませんでした。</string>
+    <string name="alarm_review_empty_title">確認が必要なアラームはありません</string>
+    <string name="alarm_review_empty_message">オンになっているアラームはすべて確認済みです。</string>
+    <string name="alarm_review_shift">シフト勤務</string>
+    <string name="alarm_review_next">次回：%1$s</string>
+    <string name="alarm_review_no_next">次回：予定なし</string>
+    <string name="alarm_review_exception_time">今回だけ変更：%1$s → %2$s</string>
+    <string name="alarm_review_exception_skip">今回だけスキップ：%1$s</string>
+    <plurals name="alarm_review_entry_title">
+        <item quantity="other">確認が必要なアラームが%1$d件あります</item>
+    </plurals>
+    <plurals name="alarm_review_confirm_all">
+        <item quantity="other">表示した%1$d件をまとめて確認</item>
+    </plurals>
+    <plurals name="alarm_review_confirm_all_question">
+        <item quantity="other">この%1$d件を今の内容で使い続けますか？</item>
+    </plurals>
+    <plurals name="alarm_review_completed">
+        <item quantity="other">%1$d件が完了しました</item>
+    </plurals>
 </resources>
