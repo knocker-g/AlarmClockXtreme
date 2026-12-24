@@ -1293,17 +1293,18 @@ class AlarmScheduler @Inject constructor(
         exceptions: List<ScheduleException>
     ): AlarmRuntimeState.OccurrenceDates {
         val now = System.currentTimeMillis()
+        val notRungAt = replacedFires[alarm.id]
         val recorded = AlarmRuntimeState.occurrenceDates(context, alarm)
         // Without any record the alarm comes from an older version: all of its own history counts. A record of
         // another generation means that the definition was just changed.
         val since = recorded?.since ?: if (AlarmRuntimeState.hasOccurrenceDates(context, alarm)) now else alarm.createdAt
         val settings = preferencesManager.getCurrentSettings()
         val active = settings.activeAlarmScheduledAt.takeIf {
-            settings.activeAlarmId == alarm.id && settings.activeAlarmState in setOf("FIRING", "SNOOZED")
+            it != notRungAt && settings.activeAlarmId == alarm.id && settings.activeAlarmState in setOf("FIRING", "SNOOZED")
         }
         val history = repository.database.alarmEventDao()
-            .findRungScheduledTimes(alarm.id, now - RECENT_OCCURRENCE_MILLIS, now, since)
-        suspend fun rang(at: Long): Boolean = at in history || at == active ||
+            .findRungScheduledTimes(alarm.id, now - RECENT_OCCURRENCE_MILLIS, now, since).filter { it != notRungAt }
+        suspend fun rang(at: Long): Boolean = at != notRungAt && (at in history || at == active ||
             alarmIncidentRepository.occurrenceDeliveryCount(alarm.id, at) > 0 ||
             when (DirectBootAlarmCache.inspectFiredEvidenceForOccurrence(context, alarm.id, at, now)) {
                 is DirectBootAlarmCache.DirectBootV1FiredEvidenceStatus.DeliveredConsumed -> true
@@ -1312,7 +1313,7 @@ class AlarmScheduler @Inject constructor(
                 is DirectBootAlarmCache.DirectBootV1FiredEvidenceStatus.ReadFailed -> true
                 is DirectBootAlarmCache.DirectBootV1FiredEvidenceStatus.OutputStartFailed,
                 DirectBootAlarmCache.DirectBootV1FiredEvidenceStatus.AbsentOrOtherOccurrence -> false
-            }
+            })
 
         if (!alarm.isRecurringSchedule && alarm.scheduleKind != Alarm.SCHEDULE_KIND_REPEATING) {
             // A one-time alarm is switched off after it rang; this covers only the moment before that.
@@ -1482,6 +1483,137 @@ class AlarmScheduler @Inject constructor(
         (-48..56).map { java.time.ZoneOffset.ofTotalSeconds(it * 900) }
             .filter { Instant.ofEpochMilli(at).atOffset(it).toLocalTime() == time }.singleOrNull()
 
+    /** True while stored times may still belong to a zone that the device has left; read-only form of [beginZonePass]. */
+    private fun zoneChangePending(): Boolean = synchronized(zoneLock) {
+        val prefs = zonePrefs(context)
+        prefs.getInt(KEY_ZONE_CHANGES_SEEN, 0) != prefs.getInt(KEY_ZONE_CHANGES_DONE, 0) ||
+            storedZone(context, KEY_ZONE_APPLIED) != ZoneId.systemDefault()
+    }
+
+    /**
+     * Until the recovery work has run after a zone change or an app update, AlarmManager may still deliver a time of
+     * the zone the device has left. Returns true when [scheduledAt] is such a time and the alarm now holds a later
+     * reservation instead, so that this delivery must stay silent. Whatever cannot be shown to be such a time (a
+     * snooze, a changed time, a failed new reservation) returns false and rings.
+     */
+    internal suspend fun replaceFireOfLeftZone(alarm: Alarm, scheduledAt: Long): Boolean {
+        if (alarm.isQuickAlarm || alarm.usesFixedTimezone || alarm.solarOffsetMinutes != 0 ||
+            alarm.nextTriggerTime != scheduledAt || !zoneChangePending()
+        ) return false
+        val here = ZoneId.systemDefault()
+        val left = storedZone(context, KEY_ZONE_APPLIED)?.takeIf { it != here }
+        fun isTimeOf(zone: ZoneId) =
+            instantOf(Instant.ofEpochMilli(scheduledAt).atZone(zone).toLocalDate(), alarm.time, zone) == scheduledAt
+        val fromLeftZone = if (left != null) isTimeOf(left) else
+            (-48..56).any { Instant.ofEpochMilli(scheduledAt).atOffset(java.time.ZoneOffset.ofTotalSeconds(it * 900)).toLocalTime() == alarm.time }
+        if (isTimeOf(here) || !fromLeftZone) return false
+        val changedTime = repository.database.scheduleExceptionDao().getExceptionsForAlarmGeneration(alarm.id, alarm.generation)
+            .any { it.overrideTriggerTime == scheduledAt }
+        val now = System.currentTimeMillis()
+        // The clock may have been set back since the delivery, so a reservation has to be later than both.
+        val after = maxOf(now, scheduledAt)
+        if (changedTime || holdsSnooze(alarm, now, left) || calculator.calculate(alarm.sanitized()) <= after) return false
+        replacedFires[alarm.id] = scheduledAt
+        var replaced = false
+        try {
+            val outcome = withSchedulerRecoveryGate<ScheduleOutcome>(
+                onBlocked = { ScheduleOutcome.NoArm(alarm.id, "RESTORE_PREPARED_FENCE") }
+            ) { scheduleAssumingRecoveryLock(alarm) }
+            replaced = outcome is ScheduleOutcome.Armed && outcome.triggerTime > after
+            return replaced
+        } finally {
+            if (!replaced) replacedFires.remove(alarm.id, scheduledAt)
+        }
+    }
+
+    /** Deliveries that were kept silent; the recovery work running at the same moment must not take them for rung. */
+    private val replacedFires = java.util.concurrent.ConcurrentHashMap<Long, Long>()
+
+    /** Settles the ledger row that belongs to an operation AlarmManager has just accepted on the Legacy route. */
+    private suspend fun settleLedgerAfterLegacy(
+        alarmId: Long,
+        revision: Long?,
+        instanceToken: String?,
+        restoreEpoch: Long?,
+        definitionRevision: Long?,
+        acceptedTrigger: Long?
+    ) {
+        if (routeAuthority.isOwnerRouteActive() || revision == null || instanceToken == null || restoreEpoch == null ||
+            definitionRevision == null
+        ) return
+        try {
+            repository.database.scheduleAuthorityDao().settleAcceptedLegacyOperation(
+                alarmId = alarmId,
+                instanceToken = instanceToken,
+                restoreEpoch = restoreEpoch,
+                scheduleRevision = revision,
+                definitionRevision = definitionRevision,
+                desiredOperation = if (acceptedTrigger != null) "SET" else "CANCEL",
+                desiredTriggerMillis = acceptedTrigger
+            )
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // The alarm itself is armed. The row stays pending, and the next recovery run settles it.
+            Log.w("AlarmScheduler", "Ledger row of alarm $alarmId could not be settled", e)
+        }
+    }
+
+    enum class ConfirmAlarmResult { CONFIRMED, CHANGED, BUSY, NEEDS_EDIT, PERMISSION_MISSING, NOT_REGISTERED }
+
+    /**
+     * Takes an alarm that is older than the ledger into the ledger, exactly as the user saw and confirmed it, and
+     * registers it again. The reservation uses the same PendingIntent, so the old one is replaced and never doubled.
+     * A second call for the same alarm only continues the first one.
+     */
+    internal suspend fun confirmExistingAlarm(
+        shown: Alarm,
+        shownExceptions: List<ScheduleException>,
+        shownRestoreEpoch: Long
+    ): ConfirmAlarmResult = withSchedulerRecoveryGate(onBlocked = { ConfirmAlarmResult.BUSY }) {
+        if (ScheduleAuthorityBootstrapAdapter.hasUnsupportedTiming(shown)) return@withSchedulerRecoveryGate ConfirmAlarmResult.NEEDS_EDIT
+        if (!canScheduleExactAlarms()) return@withSchedulerRecoveryGate ConfirmAlarmResult.PERMISSION_MISSING
+        val admission = withMainSlotLock(shown.id) {
+            if (zoneChangePending() || hasSession(shown.id)) AlarmRepository.ConfirmedAlarmAdmission.BLOCKED
+            else repository.admitConfirmedAlarm(shown, shownExceptions, shownRestoreEpoch)
+        }
+        when (admission) {
+            AlarmRepository.ConfirmedAlarmAdmission.CHANGED -> ConfirmAlarmResult.CHANGED
+            AlarmRepository.ConfirmedAlarmAdmission.BLOCKED -> ConfirmAlarmResult.BUSY
+            AlarmRepository.ConfirmedAlarmAdmission.CREATED,
+            AlarmRepository.ConfirmedAlarmAdmission.ALREADY_PRESENT -> registerPendingLedgerRow(shown.id)
+        }
+    }
+
+    /** Registers an alarm whose ledger row is still pending, for example after a missing permission or an interruption. */
+    internal suspend fun retryPendingRegistration(alarmId: Long): ConfirmAlarmResult =
+        withSchedulerRecoveryGate(onBlocked = { ConfirmAlarmResult.BUSY }) { registerPendingLedgerRow(alarmId) }
+
+    private suspend fun registerPendingLedgerRow(alarmId: Long): ConfirmAlarmResult {
+        val before = repository.getAuthorityByAlarmId(alarmId) ?: return ConfirmAlarmResult.CHANGED
+        if (before.reconcileState == "SETTLED") return ConfirmAlarmResult.CONFIRMED
+        val alarm = repository.getById(alarmId)?.takeIf { it.isEnabled && !it.isQuickAlarm } ?: return ConfirmAlarmResult.CHANGED
+        if (before.reconcileState != "RECONCILING") return ConfirmAlarmResult.NOT_REGISTERED
+        if (!canScheduleExactAlarms()) return ConfirmAlarmResult.PERMISSION_MISSING
+        if (zoneChangePending() || hasSession(alarmId)) return ConfirmAlarmResult.BUSY
+        val outcome = if (alarm.nextTriggerTime > System.currentTimeMillis() && !preferencesManager.getCurrentSettings().isPaused()) {
+            scheduleExistingTriggerAssumingRecoveryLock(alarm, alarm.nextTriggerTime, reassertSettled = true)
+        } else {
+            scheduleAssumingRecoveryLock(alarm, reassertSettled = true)
+        }
+        // An accepted registration alone is not enough: the row itself must have been settled by it.
+        val after = repository.getAuthorityByAlarmId(alarmId)
+        return when {
+            after?.instanceToken == before.instanceToken && after.restoreEpoch == before.restoreEpoch &&
+                after.reconcileState == "SETTLED" -> ConfirmAlarmResult.CONFIRMED
+            outcome is ScheduleOutcome.PermissionBlocked -> ConfirmAlarmResult.PERMISSION_MISSING
+            else -> ConfirmAlarmResult.NOT_REGISTERED
+        }
+    }
+
+    private suspend fun hasSession(alarmId: Long): Boolean =
+        authorityBootstrapAdapter(localIncarnationReader()).isSessionActiveOrUncertain(alarmId)
+
     /**
      * The Owner writes the alarm's next time first and then claims the same time, so a SET with any other
      * time was left by the Legacy route (which advances only the alarm) or by a claim that never happened;
@@ -1517,6 +1649,9 @@ class AlarmScheduler @Inject constructor(
         val originRestoreEpoch = originAuthority?.restoreEpoch
         val originEpochFence = currentRestoreEpochOrNull()?.takeIf { it > 0L }
         val originDefinitionRevision = originAuthority?.definitionRevision
+        suspend fun settleCancelled() = settleLedgerAfterLegacy(
+            sanitizedAlarm.id, originRevision, originInstanceToken, originRestoreEpoch, originDefinitionRevision, null
+        )
 
         if (routeAuthority.isOwnerRouteActive() && originAuthority == null) {
             Log.w("AlarmScheduler", "Aborting schedule() for alarm ${sanitizedAlarm.id}: Owner route active but authority record absent")
@@ -1591,6 +1726,7 @@ class AlarmScheduler @Inject constructor(
                 repository.updateNextTrigger(sanitizedAlarm.id, 0)
             }
             requestWidgetUpdateIfNeeded(requestWidgetUpdate)
+            settleCancelled()
             if (projectToDirectBoot) runDirectBootProjectionHook("SCHEDULE_PAUSED")
             return ScheduleOutcome.NoArm(sanitizedAlarm.id, "PAUSED")
         }
@@ -1704,6 +1840,7 @@ class AlarmScheduler @Inject constructor(
                 }
             }
             requestWidgetUpdateIfNeeded(requestWidgetUpdate)
+            settleCancelled()
             if (projectToDirectBoot) runDirectBootProjectionHook("SCHEDULE_NO_NEXT_OCCURRENCE")
             return ScheduleOutcome.NoArm(sanitizedAlarm.id, "NO_NEXT_OCCURRENCE")
         }
@@ -1744,6 +1881,7 @@ class AlarmScheduler @Inject constructor(
                 }
                 repository.updateNextTrigger(sanitizedAlarm.id, 0)
                 requestWidgetUpdateIfNeeded(requestWidgetUpdate)
+                settleCancelled()
                 if (projectToDirectBoot) runDirectBootProjectionHook("SCHEDULE_HOLIDAY_SKIPPED")
                 return ScheduleOutcome.NoArm(sanitizedAlarm.id, "HOLIDAY_SKIPPED")
             }
@@ -2170,6 +2308,9 @@ class AlarmScheduler @Inject constructor(
                     )
                 }
             }
+            settleLedgerAfterLegacy(
+                sanitizedAlarm.id, expectedRevision, expectedInstanceToken, expectedRestoreEpoch, expectedDefinitionRevision, triggerTime
+            )
             val resolvedEpoch = effectiveMetaRestoreEpoch ?: (currentRestoreEpochOrNull() ?: 0L)
             val postOsAlarm = repository.getById(sanitizedAlarm.id)
             val stillValidForSupportingEffects = (postOsAlarm == null && !requireDbPresence) ||

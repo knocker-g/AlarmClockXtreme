@@ -501,6 +501,15 @@ abstract class AlarmDatabase : RoomDatabase() {
 
             override fun onOpen(db: SupportSQLiteDatabase) {
                 installDurableIntentTriggers(db)
+                // Databases created before PR #58 never got their first restore epoch, and without it no alarm can be
+                // saved or restored. While no ledger row exists, nothing refers to an epoch, so this is the same first
+                // value as in onCreate. With rows present the epoch was lost, and a new one would be a guess.
+                db.execSQL(
+                    "INSERT INTO schedule_authority_meta (id, restoreEpoch, bootstrapState) " +
+                        "SELECT 1, ${System.currentTimeMillis()}, 'INITIALIZED' " +
+                        "WHERE NOT EXISTS (SELECT 1 FROM schedule_authority_meta) " +
+                        "AND NOT EXISTS (SELECT 1 FROM schedule_authority)"
+                )
             }
         }
 

@@ -24,12 +24,38 @@ enum class CutoverAlarmIssue(val repairableInAlarmEdit: Boolean) {
     /** A smart alarm window is still stored; it can be cleared in the alarm editor. */
     SMART_TIMING(true),
 
-    /** The alarm is older than the ledger and nothing durable proves its origin, so no row may be created. */
+    /** The alarm is older than the ledger and nothing durable proves its origin; only the user can adopt it. */
     NO_AUTHORITY_EVIDENCE(false)
 }
 
 /** [schedulable]: false when the Owner could not arm this alarm at all, true when only the listed feature is unsupported. */
 data class CutoverAlarmFinding(val issues: Set<CutoverAlarmIssue>, val schedulable: Boolean)
+
+/** What an enabled alarm still needs before the Owner route could take it over. */
+enum class AlarmReviewNeed {
+    /** Older than the ledger: the user looks at it and decides to keep it. */
+    CONFIRM,
+
+    /** Uses a setting that is not supported; it is cleared in the alarm editor first. */
+    EDIT,
+
+    /** Known, but its registration has not been completed. */
+    RETRY,
+
+    /** Ringing, snoozed or in the middle of another operation. */
+    WAIT,
+
+    /** The stored state contradicts itself and must not be repaired by guessing. */
+    RECREATE
+}
+
+/** An alarm as it was read for the user; a confirmation is valid only for exactly this content. */
+data class AlarmReview(
+    val alarm: com.sysadmindoc.alarmclock.data.model.Alarm,
+    val exceptions: List<com.sysadmindoc.alarmclock.data.local.entity.ScheduleException>,
+    val restoreEpoch: Long,
+    val need: AlarmReviewNeed
+)
 
 data class CutoverReadinessReport(
     val totalAlarmCount: Int,
@@ -42,7 +68,9 @@ data class CutoverReadinessReport(
     val cutoverReady: Boolean,
     val blockerReasons: List<String>,
     val classifications: Map<Long, AlarmCohortClassification>,
-    val findings: Map<Long, CutoverAlarmFinding> = emptyMap()
+    val findings: Map<Long, CutoverAlarmFinding> = emptyMap(),
+    /** Empty means that every enabled alarm is in order. It never means that the route may be switched. */
+    val reviews: List<AlarmReview> = emptyList()
 )
 
 /**
@@ -56,6 +84,7 @@ class ScheduleAuthorityPreflightAssessor @Inject constructor(
     private val durableIntentDao: DurableOperationIntentDao,
     private val localReader: LocalIncarnationEvidenceReader,
     private val preferencesManager: PreferencesManager,
+    private val exceptionDao: com.sysadmindoc.alarmclock.data.local.ScheduleExceptionDao,
     private val scheduleAuthorityOwnerProvider: javax.inject.Provider<ScheduleAuthorityOwner>? = null
 ) {
 
@@ -64,7 +93,7 @@ class ScheduleAuthorityPreflightAssessor @Inject constructor(
 
         private val SAVED_TOKEN = Regex("auth_(\\d+)_gen_(\\d+)_[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
-        /** The full form that saving and restoring write; a matching prefix alone proves nothing. */
+        /** The full form that saving, restoring and the user's confirmation write; a matching prefix alone proves nothing. */
         internal fun isSavedWithAlarm(token: String, alarm: com.sysadmindoc.alarmclock.data.model.Alarm): Boolean {
             val (id, generation) = SAVED_TOKEN.matchEntire(token)?.destructured ?: return false
             return id.toLongOrNull() == alarm.id && (generation.toIntOrNull() ?: 0) in 1..alarm.generation
@@ -111,18 +140,18 @@ class ScheduleAuthorityPreflightAssessor @Inject constructor(
             }
 
             enabledCount++
+            // Quick alarms have their own scheduler on both routes and never enter the ledger.
+            if (alarm.isQuickAlarm) continue
 
             val authority = authorityDao.getAuthorityByAlarmId(alarm.id)
             // A row saved together with its alarm proves the alarm by itself; only later rows rely on the marker.
             val createdWithAlarm = authority != null && verifiedRestoreEpoch != null && verifiedRestoreEpoch > 0L &&
                 authority.restoreEpoch == verifiedRestoreEpoch && isSavedWithAlarm(authority.instanceToken, alarm)
-            if (!alarm.isQuickAlarm) {
-                val issues = buildSet {
-                    if (alarm.smartAlarmEnabled) add(CutoverAlarmIssue.SMART_TIMING)
-                    if (authority == null && currentLocalId.isNullOrBlank()) add(CutoverAlarmIssue.NO_AUTHORITY_EVIDENCE)
-                }
-                if (issues.isNotEmpty()) findings[alarm.id] = CutoverAlarmFinding(issues, schedulable = authority != null)
+            val issues = buildSet {
+                if (alarm.smartAlarmEnabled) add(CutoverAlarmIssue.SMART_TIMING)
+                if (authority == null && currentLocalId.isNullOrBlank()) add(CutoverAlarmIssue.NO_AUTHORITY_EVIDENCE)
             }
+            if (issues.isNotEmpty()) findings[alarm.id] = CutoverAlarmFinding(issues, schedulable = authority != null)
 
             // Check active session
             val isFiring = (persistedActiveId == alarm.id && persistedState == "FIRING") ||
@@ -153,7 +182,6 @@ class ScheduleAuthorityPreflightAssessor @Inject constructor(
                 continue
             }
 
-            val expectedDefRev = ScheduleAuthorityBootstrapAdapter.computeDefinitionRevision(alarm)
             val expectedLifecycle = "LIVE"
 
             // Check unresolved DurableOperationIntents
@@ -176,7 +204,7 @@ class ScheduleAuthorityPreflightAssessor @Inject constructor(
             // Validate authority identity
             if ((!createdWithAlarm && authority.instanceToken != currentLocalId) ||
                 authority.restoreEpoch != verifiedRestoreEpoch ||
-                authority.definitionRevision != expectedDefRev ||
+                !ScheduleAuthorityBootstrapAdapter.isDefinitionRevisionOf(alarm, authority.definitionRevision) ||
                 authority.lifecycle != expectedLifecycle ||
                 authority.reconcileState == "QUARANTINE") {
                 classifications[alarm.id] = AlarmCohortClassification.QUARANTINED
@@ -198,6 +226,29 @@ class ScheduleAuthorityPreflightAssessor @Inject constructor(
                 blockerReasons.add(BLOCKER_UNEXPOSED_AUTHORITY)
             }
         }
+
+        val reviews = allAlarms
+            .filter { it.isEnabled && !it.isQuickAlarm && classifications[it.id] != AlarmCohortClassification.OWNER_READY }
+            .map { alarm ->
+                val authority = authorityDao.getAuthorityByAlarmId(alarm.id)
+                val need = when {
+                    classifications[alarm.id] == AlarmCohortClassification.ACTIVE_SESSION_OWNED ||
+                        durableIntentDao.getUnresolvedIntentsByAlarmId(alarm.id).isNotEmpty() -> AlarmReviewNeed.WAIT
+                    ScheduleAuthorityBootstrapAdapter.hasUnsupportedTiming(alarm) -> AlarmReviewNeed.EDIT
+                    verifiedRestoreEpoch == null || verifiedRestoreEpoch <= 0L -> AlarmReviewNeed.RECREATE
+                    authority == null -> AlarmReviewNeed.CONFIRM
+                    authority.reconcileState == "RECONCILING" && authority.restoreEpoch == verifiedRestoreEpoch &&
+                        authority.lifecycle == "LIVE" &&
+                        ScheduleAuthorityBootstrapAdapter.isDefinitionRevisionOf(alarm, authority.definitionRevision) -> AlarmReviewNeed.RETRY
+                    else -> AlarmReviewNeed.RECREATE
+                }
+                AlarmReview(
+                    alarm = alarm,
+                    exceptions = exceptionDao.getExceptionsForAlarmGeneration(alarm.id, alarm.generation),
+                    restoreEpoch = verifiedRestoreEpoch ?: 0L,
+                    need = need
+                )
+            }
 
         // Hard-block cutover: legacy OS writers remain active in production AlarmScheduler/AlarmService
         val legacyBypassesReachable = true
@@ -222,7 +273,8 @@ class ScheduleAuthorityPreflightAssessor @Inject constructor(
             cutoverReady = isReady,
             blockerReasons = blockerReasons.toList().sorted(),
             classifications = classifications,
-            findings = findings
+            findings = findings,
+            reviews = reviews
         )
     }
 }

@@ -249,6 +249,7 @@ fun SettingsScreen(
     onNavigateToBedtime: () -> Unit = {},
     onNavigateToNewsSources: () -> Unit = {},
     onNavigateToHolidayCalendar: () -> Unit = {},
+    onNavigateToAlarmReview: () -> Unit = {},
     onOpenOnboardingChecklist: () -> Unit = {},
     viewModel: SettingsViewModel = hiltViewModel()
 ) {
@@ -392,10 +393,13 @@ fun SettingsScreen(
                         )
                     }
                     settingsItem("settings-home-readiness") {
-                        WakeReadinessSection(
-                            state = state,
-                            onOpenOnboardingChecklist = onOpenOnboardingChecklist
-                        )
+                        Column {
+                            AlarmReviewEntry(onOpen = onNavigateToAlarmReview)
+                            WakeReadinessSection(
+                                state = state,
+                                onOpenOnboardingChecklist = onOpenOnboardingChecklist
+                            )
+                        }
                     }
                     settingsItem("settings-home-categories") {
                         SettingsCategoryHome(
@@ -418,10 +422,13 @@ fun SettingsScreen(
                 }
             if (!isHome && pane.id == "readiness") {
             settingsItem("readiness-wake") {
-            WakeReadinessSection(
-                state = state,
-                onOpenOnboardingChecklist = onOpenOnboardingChecklist
-            )
+            Column {
+                AlarmReviewEntry(onOpen = onNavigateToAlarmReview)
+                WakeReadinessSection(
+                    state = state,
+                    onOpenOnboardingChecklist = onOpenOnboardingChecklist
+                )
+            }
             }
             settingsItem("readiness-on-call") {
                 OnCallModeSection(state, viewModel)
