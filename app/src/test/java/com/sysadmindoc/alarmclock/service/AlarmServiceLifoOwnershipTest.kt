@@ -945,11 +945,14 @@ class AlarmServiceLifoOwnershipTest {
             awaitLatch(lA)
 
             assertFalse("Audio MUST NOT start for preempted A", service.testAudioStarted.get())
-            assertTrue(
-                incidentRepository.getRecent(20).any {
-                    it.alarmId == alarmA.id && it.reasonCode == "EFFECT_ABORTED_OWNER_CHANGED_BEFORE_EFFECT"
-                }
-            )
+            // The service writes this record in the background, so the start can complete before it is stored.
+            withTimeout(30_000L) {
+                while (incidentRepository.getRecent(20).none {
+                        it.alarmId == alarmA.id && it.reasonCode == "EFFECT_ABORTED_OWNER_CHANGED_BEFORE_EFFECT"
+                    }
+                ) delay(10L)
+            }
+            assertFalse("Audio MUST NOT start for preempted A", service.testAudioStarted.get())
         } finally {
             setFieldIfPresent(service, "testBeforeAudioStartHook", null)
             controller.destroy()
