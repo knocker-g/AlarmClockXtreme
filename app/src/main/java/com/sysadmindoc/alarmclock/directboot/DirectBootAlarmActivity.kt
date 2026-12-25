@@ -16,6 +16,9 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.os.UserManagerCompat
 import com.sysadmindoc.alarmclock.R
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 
 class DirectBootAlarmActivity : Activity() {
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -33,6 +36,7 @@ class DirectBootAlarmActivity : Activity() {
     private var activeStopRequestSeq: Long = 0L
     private var isResumedState: Boolean = false
     private var hasWindowFocusState: Boolean = false
+    private val uiScope = MainScope()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -44,6 +48,34 @@ class DirectBootAlarmActivity : Activity() {
                 "trigPresent=$hasTriggerTimeExtra tokenPresent=${!incomingInstanceToken.isNullOrBlank()} " +
                 "unlocked=${UserManagerCompat.isUserUnlocked(this)}"
         )
+        uiScope.launch { followRingingOccurrence() }
+    }
+
+    /** The alarm can end without this screen: from the notification, by the automatic stop, or when the next one rings. */
+    private suspend fun followRingingOccurrence() {
+        var wasRinging = false
+        DirectBootAlarmService.ringingOccurrence.collect { ringing ->
+            when {
+                ringing == null -> if (wasRinging && !isFinishing) finish()
+                ringing.alarmId == alarmId && ringing.triggerTime == incomingTriggerTime &&
+                    ringing.generation == incomingGeneration && ringing.instanceToken == incomingInstanceToken.orEmpty() &&
+                    ringing.restoreEpoch == incomingRestoreEpoch.coerceAtLeast(0L) -> wasRinging = true
+                else -> {
+                    wasRinging = true
+                    onNewIntent(
+                        intent(
+                            context = this,
+                            alarmId = ringing.alarmId,
+                            timeLabel = ringing.timeLabel,
+                            generation = ringing.generation,
+                            instanceToken = ringing.instanceToken,
+                            restoreEpoch = ringing.restoreEpoch,
+                            triggerTime = ringing.triggerTime
+                        )
+                    )
+                }
+            }
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -87,6 +119,7 @@ class DirectBootAlarmActivity : Activity() {
     }
 
     override fun onDestroy() {
+        uiScope.cancel()
         activeStopRequestSeq++
         isResumedState = false
         hasWindowFocusState = false
