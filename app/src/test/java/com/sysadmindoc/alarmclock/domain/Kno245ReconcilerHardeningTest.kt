@@ -519,16 +519,22 @@ class Kno245ReconcilerHardeningTest {
 
     /** The alarm rang before the first unlock (or was missed while powered off), so no main receiver advanced it. */
     @Test
-    fun ownerWatchdog_registersTheNextOccurrenceOfARepeatingAlarmThatRangBeforeUnlock() {
+    fun ownerWatchdog_registersTheNextOccurrenceOfARepeatingAlarmThatRangBeforeUnlock() = nextDayAfterARingBeforeUnlock(replayFirst = false)
+
+    /** P6-G: the replay no longer leaves a proven ring to the watchdog, whose evidence another alarm can replace meanwhile. */
+    @Test
+    fun ownerReplay_registersIt_andTheWatchdogLeavesItAlone() = nextDayAfterARingBeforeUnlock(replayFirst = true)
+
+    private fun nextDayAfterARingBeforeUnlock(replayFirst: Boolean) {
         val rig = LostReservationRig(trigger = minutesAgo(3), daily = true)
         DirectBootAlarmCache.recordFired(context, 201L, rig.target, rig.target)
         assertTrue(DirectBootAlarmCache.recordFiredOutputOutcome(context, 201L, rig.target, rig.target, "OUTPUT_START_ACCEPTED"))
-        rig.health()
-        assertEquals("Precondition: replay skips the elapsed SET", emptyList<Long>(), rig.osTriggers())
+        val next = java.time.Instant.ofEpochMilli(rig.target).atZone(java.time.ZoneId.systemDefault()).plusDays(1).toInstant().toEpochMilli()
+        if (replayFirst) rig.health()
+        assertEquals("Before the watchdog", if (replayFirst) listOf(next) else emptyList(), rig.osTriggers())
 
         repeat(2) { assertEquals(ListenableWorker.Result.success(), rig.watchdog()) }
 
-        val next = java.time.Instant.ofEpochMilli(rig.target).atZone(java.time.ZoneId.systemDefault()).plusDays(1).toInstant().toEpochMilli()
         assertEquals("Exactly the next day's occurrence", listOf(next), rig.osTriggers())
         assertEquals(next, rig.authority().desiredTriggerMillis)
         assertEquals("SETTLED", rig.authority().reconcileState)
