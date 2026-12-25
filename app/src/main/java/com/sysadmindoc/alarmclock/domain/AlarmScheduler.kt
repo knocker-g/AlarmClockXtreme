@@ -4383,6 +4383,7 @@ class AlarmScheduler @Inject constructor(
         if (!routeAuthority.isOwnerRouteActive()) return
         readEnabledForReport()?.let { reportReservations(batchResult.outcomes, it, complete = true) }
         val epoch = currentRestoreEpochOrNull() ?: return
+        settleRungByDirectBootV1(epoch)
         for (outcome in batchResult.outcomes.values) {
             val armed = outcome as? ScheduleOutcome.Armed ?: continue
             // The replay result carries no generation, so a successor could be registered after it.
@@ -4393,6 +4394,28 @@ class AlarmScheduler @Inject constructor(
         }
         // The replay re-arms main reservations only; a fire before the first unlock consumed the DE slot.
         withSchedulerRecoveryGate(onBlocked = {}) { replenishDirectBootV1Snapshot(replaceLater = true) }
+    }
+
+    /**
+     * The replay skips an elapsed SET and leaves it to the watchdog. V1 keeps the evidence of one ring only, though: after
+     * another restart a second alarm can take its place before the watchdog runs, and the first one would ring again.
+     * So whatever V1 has demonstrably rung gets its next time here, as on the legacy route.
+     */
+    private suspend fun settleRungByDirectBootV1(epoch: Long) {
+        val now = System.currentTimeMillis()
+        val rung = repository.getEnabledNormalAlarms().filter { alarm ->
+            val at = alarm.nextTriggerTime
+            at in 1..now &&
+                DirectBootAlarmCache.inspectFiredEvidenceForOccurrence(context, alarm.id, at, now) is
+                    DirectBootAlarmCache.DirectBootV1FiredEvidenceStatus.DeliveredConsumed &&
+                !com.sysadmindoc.alarmclock.directboot.DirectBootAlarmService.isActivelyFiringV1Occurrence(alarm.id, at) &&
+                OwnerWorkIdentity.settledWatchdog(repository.getAuthorityByAlarmId(alarm.id), alarm.id, at, epoch) != null
+        }
+        for (alarm in rung) {
+            val outcome = rescheduleAllInBatches(onlyAlarmId = alarm.id).outcomes[alarm.id]
+            // The watchdog still has this occurrence and tries again.
+            if (outcome is ScheduleOutcome.RegistrationFailed) Log.w("AlarmScheduler", "Alarm ${alarm.id} rang before the unlock; its next time is not reserved yet", outcome.cause)
+        }
     }
 
     private suspend fun reconstructOwnerFireWatchdogLocked(armed: ScheduleOutcome.Armed, epoch: Long) {
