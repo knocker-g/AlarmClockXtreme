@@ -42,7 +42,8 @@ import org.robolectric.annotation.Config
  * - Legacy single-slot behavior preservation
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [30])
+// Not the real app: at its first start it saves a default alarm in the background, which then shows up in the V1 slot.
+@Config(sdk = [30], application = android.app.Application::class)
 class DirectBootQueueStorageTest {
 
     private lateinit var context: Context

@@ -34,7 +34,7 @@ import org.robolectric.Shadows.shadowOf
  * The real repository, scheduler, Owner, reconciler and assessor over one in-memory database, with a route that can
  * be switched. No local incarnation marker exists, as on every installation.
  */
-internal class P6eRig(val context: Context, @Volatile var ownerActive: Boolean = false, onDisk: String? = null) {
+internal class P6eRig(val context: Context, @Volatile var ownerActive: Boolean = false, onDisk: String? = null, private val projects: Boolean = false) {
     val db = (if (onDisk == null) Room.inMemoryDatabaseBuilder(context, AlarmDatabase::class.java) else
         Room.databaseBuilder(context, AlarmDatabase::class.java, onDisk).setJournalMode(androidx.room.RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING))
         .allowMainThreadQueries().build()
@@ -55,6 +55,14 @@ internal class P6eRig(val context: Context, @Volatile var ownerActive: Boolean =
     private val holidays = mockk<HolidayRepository>(relaxed = true).also {
         coEvery { it.isHoliday(any()) } returns false
     }
+    private val projector = if (projects) Provider {
+        com.sysadmindoc.alarmclock.directboot.DirectBootNormalProjector(
+            context.createDeviceProtectedStorageContext(), db,
+            com.sysadmindoc.alarmclock.directboot.DirectBootNormalProjectionCoordinator(
+                com.sysadmindoc.alarmclock.directboot.DirectBootNormalSnapshotReader(context, db)
+            )
+        )
+    } else null
     val incidents = AlarmIncidentRepository(db.alarmIncidentEventDao(), context)
     lateinit var scheduler: AlarmScheduler
     val owner: ScheduleAuthorityOwner = ScheduleAuthorityOwner(
@@ -86,7 +94,7 @@ internal class P6eRig(val context: Context, @Volatile var ownerActive: Boolean =
         scheduler = AlarmScheduler(
             context = context, repository = repository, calculator = NextAlarmCalculator(), preferencesManager = prefs,
             holidayRepository = holidays, alarmIncidentRepository = incidents, weatherRepository = mockk(relaxed = true),
-            scheduleAuthorityOwnerProvider = Provider { owner }, routeAuthority = route
+            scheduleAuthorityOwnerProvider = Provider { owner }, routeAuthority = route, directBootNormalProjectorProvider = projector
         )
     }
 
@@ -100,7 +108,7 @@ internal class P6eRig(val context: Context, @Volatile var ownerActive: Boolean =
             context = context, workerParams = params("source_action" to action, "force_recalculate" to force), alarmScheduler = scheduler,
             holidayReconcileCoordinator = null, alarmRepository = repository, preferencesManager = prefs, upcomingCoordinator = null,
             quickAlarmScheduler = null, alarmSessionRuntimeBridge = null, sessionRuntimeBridgeAuthority = null,
-            scheduleAuthorityReconciler = reconciler, routeAuthority = route
+            scheduleAuthorityReconciler = reconciler, routeAuthority = route, directBootNormalProjectorProvider = projector
         ).doWork()
     }
 

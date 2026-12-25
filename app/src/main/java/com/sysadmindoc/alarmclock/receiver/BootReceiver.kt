@@ -109,8 +109,11 @@ class BootReceiver : BroadcastReceiver() {
                         (reconcileResult.registrationResult == null ||
                             reconcileResult.registrationResult is ExactRegistrationResult.Accepted)
                     if (v2ArmedAndCapable) {
-                        lastLegacyFallbackResult = null
-                        Log.i("BootReceiver", "V2 DirectBoot reconciler armed and capable; skipping legacy V1 fallback")
+                        // V2 has the ordinary alarms only; the V1 slot rings what is not in its queue.
+                        lastLegacyFallbackResult = if (DirectBootAlarmCache.slotIsOutsideQueue(appContext)) {
+                            legacyFallbackScheduler(appContext)
+                        } else null
+                        Log.i("BootReceiver", "V2 DirectBoot reconciler armed and capable; V1 fallback: $lastLegacyFallbackResult")
                     } else {
                         val fallbackResult = legacyFallbackScheduler(appContext)
                         lastLegacyFallbackResult = fallbackResult
@@ -119,6 +122,18 @@ class BootReceiver : BroadcastReceiver() {
                         ) {
                             Log.w("BootReceiver", "DirectBoot fallback not armed: $fallbackResult")
                         }
+                    }
+                    return@launch
+                }
+
+                // Before the first unlock the work below cannot run: WorkManager would end the process on a thread of its
+                // own, and an alarm that rings in it. BOOT_COMPLETED does all of it after the unlock. Only the V2 queue
+                // can follow a new zone already now.
+                if (!androidx.core.os.UserManagerCompat.isUserUnlocked(appContext)) {
+                    if (action == Intent.ACTION_TIMEZONE_CHANGED && v2DeliveryCapableProvider()) {
+                        lastReconcileResult = reconcilerProvider(context).reconcile(
+                            RegistrationRequest(requestId = "TIMEZONE_CHANGED", reason = "TIMEZONE_CHANGED")
+                        )
                     }
                     return@launch
                 }

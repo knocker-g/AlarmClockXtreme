@@ -53,7 +53,7 @@ import java.util.concurrent.TimeUnit
  * - L29 concurrent in-process appends serialize safely under single-writer contract
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [30])
+@Config(sdk = [30], application = android.app.Application::class)
 class DirectBootDeliveryLedgerTest {
 
     private lateinit var context: Context

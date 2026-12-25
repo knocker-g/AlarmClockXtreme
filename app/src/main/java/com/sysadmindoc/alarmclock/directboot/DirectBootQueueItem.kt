@@ -4,6 +4,7 @@ import com.sysadmindoc.alarmclock.data.model.Alarm
 import org.json.JSONException
 import org.json.JSONObject
 import java.time.Instant
+import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -35,7 +36,11 @@ data class DirectBootQueueItem(
     val timezonePolicy: String = Alarm.TIMEZONE_POLICY_LOCAL,
     val fixedTimezoneId: String = "",
     val restoreEpoch: Long = 0L,
-    val schemaVersion: Int = if (restoreEpoch > 0L) CURRENT_SCHEMA_VERSION else 2
+    val schemaVersion: Int = if (restoreEpoch > 0L) CURRENT_SCHEMA_VERSION else 2,
+    /** The local date and time this item stands for. Set only when the CE side proved that it may follow the device zone. */
+    val localTrigger: String = "",
+    /** The zone in which [localTrigger] gave [triggerTime]. */
+    val projectedZone: String = ""
 ) {
     val logicalId: QueueLogicalId get() = QueueLogicalId(kind, alarmId)
 
@@ -85,6 +90,23 @@ data class DirectBootQueueItem(
         evaluateEligibility(now, allowLegacyV1) == QueueCandidateStatus.ELIGIBLE
 
     /**
+     * The same alarm at the same local time in [zone]. Whatever cannot be shown to be such a time keeps its instant:
+     * an item of an older version, one that the CE side did not release, or one whose values contradict each other.
+     */
+    fun inZone(zone: ZoneId): DirectBootQueueItem {
+        if (localTrigger.isBlank() || kind != KIND_NORMAL || timezonePolicy != Alarm.TIMEZONE_POLICY_LOCAL ||
+            projectedZone == zone.id
+        ) return this
+        return try {
+            val local = LocalDateTime.parse(localTrigger)
+            if (instantOf(local, ZoneId.of(projectedZone)) != triggerTime) return this
+            copy(triggerTime = instantOf(local, zone), projectedZone = zone.id)
+        } catch (_: Exception) {
+            this
+        }
+    }
+
+    /**
      * Serializes candidate into JSON for Device Protected Storage.
      * Privacy invariant: [timeLabel] is strictly generated from [triggerTime] to prevent
      * persisting user-authored labels, secrets, or contact information.
@@ -104,6 +126,11 @@ data class DirectBootQueueItem(
         put("fixedTimezoneId", fixedTimezoneId)
         put("restoreEpoch", restoreEpoch)
         put("schemaVersion", schemaVersion)
+        // Older versions ignore these two and keep the instant; the format version therefore stays the same.
+        if (localTrigger.isNotBlank()) {
+            put("localTrigger", localTrigger)
+            put("projectedZone", projectedZone)
+        }
     }
 
     fun toSnapshot(): DirectBootAlarmSnapshot {
@@ -125,6 +152,11 @@ data class DirectBootQueueItem(
         const val CURRENT_SCHEMA_VERSION = 3
         const val KIND_NORMAL = Alarm.KIND_NORMAL
         const val KIND_QUICK = Alarm.KIND_QUICK
+
+        /** The same rule for skipped and repeated hours as in the CE calculation. */
+        internal fun instantOf(local: LocalDateTime, zone: ZoneId): Long =
+            com.sysadmindoc.alarmclock.domain.projection.UpcomingScheduleProjector
+                .resolveZonedDateTime(local.toLocalDate(), local.toLocalTime(), zone).toInstant().toEpochMilli()
 
         val QUEUE_COMPARATOR = Comparator<DirectBootQueueItem> { a, b ->
             val timeCmp = a.triggerTime.compareTo(b.triggerTime)
@@ -185,7 +217,9 @@ data class DirectBootQueueItem(
                 timezonePolicy = timezonePolicy,
                 fixedTimezoneId = fixedTimezoneId,
                 restoreEpoch = json.optLong("restoreEpoch", 0L),
-                schemaVersion = json.optInt("schemaVersion", -1)
+                schemaVersion = json.optInt("schemaVersion", -1),
+                localTrigger = json.optString("localTrigger", ""),
+                projectedZone = json.optString("projectedZone", "")
             )
         }
 

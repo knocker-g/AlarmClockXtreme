@@ -33,7 +33,7 @@ import java.util.concurrent.atomic.AtomicInteger
  *   or as a pure compile-only error.
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [30])
+@Config(sdk = [30], application = android.app.Application::class)
 class DirectBootDurableOwnerStoreTest {
 
     private lateinit var context: Context

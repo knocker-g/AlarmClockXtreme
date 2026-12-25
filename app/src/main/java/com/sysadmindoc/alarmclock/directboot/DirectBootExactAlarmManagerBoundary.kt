@@ -34,6 +34,12 @@ interface DirectBootExactAlarmManagerBoundary {
     fun registerExactAlarm(identity: DirectBootV2NormalIntentIdentity): ExactRegistrationResult
 
     /**
+     * The same reservation, but the OS delivers it at [atEpochMs]. A later call to [registerExactAlarm] replaces it.
+     */
+    fun registerExactAlarmAt(identity: DirectBootV2NormalIntentIdentity, atEpochMs: Long): ExactRegistrationResult =
+        registerExactAlarm(identity)
+
+    /**
      * Requests cancellation of an existing exact alarm with OS AlarmManager.
      */
     fun cancelExactAlarm(identity: DirectBootV2NormalIntentIdentity): ExactCancellationResult
@@ -197,7 +203,10 @@ internal class AndroidDirectBootExactAlarmManager(
         }
     }
 
-    override fun registerExactAlarm(identity: DirectBootV2NormalIntentIdentity): ExactRegistrationResult {
+    override fun registerExactAlarm(identity: DirectBootV2NormalIntentIdentity): ExactRegistrationResult =
+        registerExactAlarmAt(identity, identity.triggerTime)
+
+    override fun registerExactAlarmAt(identity: DirectBootV2NormalIntentIdentity, atEpochMs: Long): ExactRegistrationResult {
         if (!canScheduleExactAlarms()) {
             val msg = "Exact alarm scheduling permission is not granted by the OS"
             return ExactRegistrationResult.PermissionUnavailable(msg)
@@ -206,7 +215,7 @@ internal class AndroidDirectBootExactAlarmManager(
         return try {
             val operation = identity.createPendingIntent(protectedContext)
             val showIntent = DirectBootV2ShowIntentFactory.createShowPendingIntent(protectedContext, identity)
-            val clockInfo = AlarmManager.AlarmClockInfo(identity.triggerTime, showIntent)
+            val clockInfo = AlarmManager.AlarmClockInfo(atEpochMs, showIntent)
 
             alarmManager.setAlarmClock(clockInfo, operation)
             ExactRegistrationResult.Accepted(identity)

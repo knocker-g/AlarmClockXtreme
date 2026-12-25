@@ -94,7 +94,8 @@ object DirectBootNormalCandidatePlanner {
         authorities: List<ScheduleAuthority>,
         meta: ScheduleAuthorityMeta?,
         coverageReport: CoverageValidationReport? = null,
-        now: Long
+        now: Long,
+        cancelledAlarmId: Long = 0L
     ): NormalCandidatePlanResult {
         // Step 1: Validate uniqueness and positivity of Alarm IDs
         val seenAlarmIds = HashSet<Long>()
@@ -160,8 +161,8 @@ object DirectBootNormalCandidatePlanner {
         // Step 4: Validate active Normal alarms and detect unresolved authorities
         val activeEligibleAlarms = ArrayList<Pair<Alarm, ScheduleAuthority>>()
         for (alarm in normalAlarms) {
-            // Legitimately excluded: disabled alarms
-            if (!alarm.isEnabled) {
+            // Legitimately excluded: disabled alarms, and the one whose accepted cancellation started this projection
+            if (!alarm.isEnabled || alarm.id == cancelledAlarmId) {
                 continue
             }
 
@@ -255,8 +256,12 @@ object DirectBootNormalCandidatePlanner {
         }
 
         // Step 5: Coverage Recomputation from snapshot entities
-        val alarmsDesc = normalAlarms.map { AlarmDescriptor(it.id, it.isEnabled) }
-        val ownersDesc = authorities.map {
+        // Only alarms that may ring. A deleted alarm leaves its row behind, and a switched-off one has the lifecycle
+        // DISABLED or, after an import, no settled state: neither can become a candidate, so neither may block the rest.
+        val coveredAlarms = normalAlarms.filter { it.isEnabled && it.id != cancelledAlarmId }
+        val coveredIds = coveredAlarms.mapTo(HashSet()) { it.id }
+        val alarmsDesc = coveredAlarms.map { AlarmDescriptor(it.id, it.isEnabled) }
+        val ownersDesc = authorities.filter { it.alarmId in coveredIds }.map {
             OwnerDescriptor(
                 alarmId = it.alarmId,
                 instanceToken = it.instanceToken,
@@ -345,7 +350,8 @@ object DirectBootNormalCandidatePlanner {
         authorities: List<ScheduleAuthority>,
         metaRows: List<ScheduleAuthorityMeta>,
         coverageReport: CoverageValidationReport? = null,
-        now: Long
+        now: Long,
+        cancelledAlarmId: Long = 0L
     ): NormalCandidatePlanResult {
         if (metaRows.size > 1) {
             return NormalCandidatePlanResult.InvalidCoverage(
@@ -359,7 +365,8 @@ object DirectBootNormalCandidatePlanner {
             authorities = authorities,
             meta = metaRows.singleOrNull(),
             coverageReport = coverageReport,
-            now = now
+            now = now,
+            cancelledAlarmId = cancelledAlarmId
         )
     }
 }

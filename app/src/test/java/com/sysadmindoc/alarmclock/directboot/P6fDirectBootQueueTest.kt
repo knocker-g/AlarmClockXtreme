@@ -44,6 +44,9 @@ class P6fDirectBootQueueTest {
     private var bootAt = now - 3_600_000L
     private var bootCount = 7
     private val os = linkedMapOf<String, DirectBootV2NormalIntentIdentity>()
+    /** Reservations that the OS delivers after the time of the alarm. */
+    private val later = mutableMapOf<String, Long>()
+    private fun osTime(identity: DirectBootV2NormalIntentIdentity) = later[identity.toUriString()] ?: identity.triggerTime
     private val rang = mutableListOf<Long>()
     private lateinit var service: ServiceController<DirectBootAlarmService>
     private lateinit var gate: SharedOutputAuthorityGate
@@ -52,8 +55,11 @@ class P6fDirectBootQueueTest {
         override fun canScheduleExactAlarms() = true
         override fun registerExactAlarm(identity: DirectBootV2NormalIntentIdentity): ExactRegistrationResult {
             os[identity.toUriString()] = identity
+            later.remove(identity.toUriString())
             return ExactRegistrationResult.Accepted(identity)
         }
+        override fun registerExactAlarmAt(identity: DirectBootV2NormalIntentIdentity, atEpochMs: Long): ExactRegistrationResult =
+            registerExactAlarm(identity).also { later[identity.toUriString()] = atEpochMs }
         override fun cancelExactAlarm(identity: DirectBootV2NormalIntentIdentity): ExactCancellationResult {
             os.remove(identity.toUriString())
             return ExactCancellationResult.Accepted(identity)
@@ -144,9 +150,9 @@ class P6fDirectBootQueueTest {
     /** AlarmManager delivers whatever is due, in order, until [until]. */
     private fun sleepUntil(until: Long, phone: Phone = Phone()) {
         while (true) {
-            val next = os.values.filter { it.triggerTime <= until }.minWithOrNull(compareBy({ it.triggerTime }, { it.alarmId })) ?: break
+            val next = os.values.filter { osTime(it) <= until }.minWithOrNull(compareBy({ osTime(it) }, { it.alarmId })) ?: break
             os.remove(next.toUriString())
-            now = maxOf(now, next.triggerTime) + 20L
+            now = maxOf(now, osTime(next)) + 20L
             deliver(next, phone)
         }
         now = maxOf(now, until)
@@ -193,6 +199,50 @@ class P6fDirectBootQueueTest {
         assertEquals(setOf(2L), reserved())
         sleepUntil(six + 7_200_000L)
         assertEquals(listOf(1L, 2L, 3L), rang)
+    }
+
+    private fun sameMinute_processEndsAfterTheFirstIsStored(vararg items: DirectBootQueueItem) {
+        queue(*items)
+        reboot(six - 60_000L)
+        DirectBootAlarmReceiver.reconcilerSeam = { reconciler().also { if (queued().firstOrNull() == 2L) throw IllegalStateException("process ends") } }
+        sleepUntil(six + 1_000L, Phone(processEnds = true))
+        DirectBootAlarmReceiver.reconcilerSeam = { reconciler() }
+        endProcess()
+    }
+
+    @Test
+    fun twoOfOneMinute_processEndsAfterTheFirstIsStored_theSecondRingsWithoutARestart() {
+        sameMinute_processEndsAfterTheFirstIsStored(a, item(2L, six))
+        assertEquals(emptyList<Long>(), rang)
+        sleepUntil(six + 60_000L)
+        assertEquals(listOf(2L), rang)
+        assertEquals(emptyList<Long>(), queued())
+    }
+
+    @Test
+    fun threeOfOneMinute_andALaterOne_processEndsAfterTheFirstIsStored() {
+        sameMinute_processEndsAfterTheFirstIsStored(a, item(2L, six), item(3L, six), item(4L, six + 600_000L))
+        sleepUntil(six + 7_200_000L)
+        assertEquals(listOf(2L, 3L, 4L), rang)
+    }
+
+    @Test
+    fun threeOfOneMinute_eachRingsOnce_atOnce() {
+        queue(a, item(2L, six), item(3L, six))
+        reboot(six - 60_000L)
+        sleepUntil(six + 5_000L)
+        assertEquals("The later reservations are replaced, not waited for", listOf(1L, 2L, 3L), rang)
+        sleepUntil(six + 7_200_000L)
+        assertEquals(listOf(1L, 2L, 3L), rang)
+    }
+
+    @Test
+    fun twoOfOneMinute_restartBeforeTheSecond_itRingsLateOrIsMissed_neverBoth() {
+        sameMinute_processEndsAfterTheFirstIsStored(a, item(2L, six))
+        reboot(six + 45_000L)
+        sleepUntil(six + 7_200_000L)
+        assertEquals(emptyList<Long>(), rang)
+        assertEquals("Due before this boot: KNO-75 records it as missed", listOf(2L), missed())
     }
 
     @Test
