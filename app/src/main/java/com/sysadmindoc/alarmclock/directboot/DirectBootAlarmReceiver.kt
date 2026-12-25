@@ -124,6 +124,13 @@ class DirectBootAlarmReceiver : BroadcastReceiver() {
             val ticketIdForAdapt: String
             val adapter: DirectBootServiceDeliveryAdapter
             if (!hasTicketExtra) {
+                if (UserManagerCompat.isUserUnlocked(context) &&
+                    com.sysadmindoc.alarmclock.domain.AlarmScheduler.hasOrdinaryReservation(context, v2AlarmId) &&
+                    reconcilerSeam(deContext).waitForOrdinaryAlarm(identity)
+                ) {
+                    Log.i(TAG, "V2 waits behind the ordinary alarm $v2AlarmId")
+                    return
+                }
                 // OS AlarmManager PendingIntent delivery (post-reboot durable path):
                 // preQualify -> Eligible -> issue single-use same-process ticket -> consume via shared authorizer.
                 val now = System.currentTimeMillis()

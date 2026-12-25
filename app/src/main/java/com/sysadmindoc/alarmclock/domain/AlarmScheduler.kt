@@ -467,6 +467,14 @@ class AlarmScheduler @Inject constructor(
     }
 
     companion object {
+        /** True once this app has reserved the ordinary alarm since the last boot. It stays true after the alarm fired. */
+        internal fun hasOrdinaryReservation(context: Context, alarmId: Long): Boolean = PendingIntent.getBroadcast(
+            context,
+            alarmId.toInt(),
+            Intent(context, AlarmReceiver::class.java).setAction("com.sysadmindoc.alarmclock.ALARM_FIRE"),
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+        ) != null
+
         const val EXTRA_ALARM_ID = "alarm_id"
         const val EXTRA_ALARM_FIRE_ID = "alarm_fire_id"
         const val EXTRA_SCHEDULED_AT = "scheduled_at"

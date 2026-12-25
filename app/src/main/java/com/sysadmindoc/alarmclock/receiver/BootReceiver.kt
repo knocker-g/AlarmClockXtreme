@@ -126,13 +126,15 @@ class BootReceiver : BroadcastReceiver() {
                     return@launch
                 }
 
-                // Before the first unlock the work below cannot run; only the V2 queue can follow the new zone.
-                if (action == Intent.ACTION_TIMEZONE_CHANGED && v2DeliveryCapableProvider() &&
-                    !androidx.core.os.UserManagerCompat.isUserUnlocked(appContext)
-                ) {
-                    lastReconcileResult = reconcilerProvider(context).reconcile(
-                        RegistrationRequest(requestId = "TIMEZONE_CHANGED", reason = "TIMEZONE_CHANGED")
-                    )
+                // Before the first unlock the work below cannot run: WorkManager would end the process on a thread of its
+                // own, and an alarm that rings in it. BOOT_COMPLETED does all of it after the unlock. Only the V2 queue
+                // can follow a new zone already now.
+                if (!androidx.core.os.UserManagerCompat.isUserUnlocked(appContext)) {
+                    if (action == Intent.ACTION_TIMEZONE_CHANGED && v2DeliveryCapableProvider()) {
+                        lastReconcileResult = reconcilerProvider(context).reconcile(
+                            RegistrationRequest(requestId = "TIMEZONE_CHANGED", reason = "TIMEZONE_CHANGED")
+                        )
+                    }
                     return@launch
                 }
 

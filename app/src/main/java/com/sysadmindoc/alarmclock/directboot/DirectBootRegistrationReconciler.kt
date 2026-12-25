@@ -322,6 +322,16 @@ class DirectBootRegistrationReconciler internal constructor(
     }
 
     /**
+     * After the unlock the ordinary alarm has the same time, and only it offers Snooze and the alarm's own sound. V2
+     * steps behind it once: it finds the claim of the ordinary one, or rings if that did not come. False means that V2
+     * has to ring now, because the time is over or the later reservation was refused.
+     */
+    fun waitForOrdinaryAlarm(identity: DirectBootV2NormalIntentIdentity): Boolean {
+        val at = identity.triggerTime + HANDOVER_WAIT_MS
+        return clock() < at && osBoundary.registerExactAlarmAt(identity, at) is ExactRegistrationResult.Accepted
+    }
+
+    /**
      * Takes back every V2 reservation and empties the queue, for the return to V1. The reservations go first: if this
      * is interrupted, the queue still names them and the next call finishes the work. Delivery records stay.
      */

@@ -1640,6 +1640,11 @@ class Kno165EntrypointConvergenceTest {
             )
         } finally {
             releaseLatch.countDown()
+            // The app of the next test starts before its set-up and would still use this executor.
+            WorkManagerTestInitHelper.initializeTestWorkManager(
+                context,
+                Configuration.Builder().setExecutor(SynchronousExecutor()).setTaskExecutor(SynchronousExecutor()).build()
+            )
             singleExecutor.shutdownNow()
         }
     }

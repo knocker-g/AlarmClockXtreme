@@ -428,4 +428,54 @@ class P6gDirectBootMigrationTest {
         assertNull(DirectBootAlarmCache.readArmedFallback(context))
         assertEquals(listOf(a), reservedV2())
     }
+
+    /** Due three seconds ago, with the V2 reservation that the phone delivers now. */
+    private fun dueNow(): Pair<Long, Intent> {
+        val id = create(5)
+        v2(true)
+        align()
+        val due = System.currentTimeMillis() - 3_000L
+        val item = DirectBootAlarmCache.readQueue(de).single().copy(triggerTime = due)
+        DirectBootAlarmCache.clearQueue(de)
+        val payload = org.json.JSONObject().put("schemaVersion", 3).put("items", org.json.JSONArray().put(item.toJson()))
+        de.getSharedPreferences("direct_boot_next_alarm", 0).edit().putString(DirectBootAlarmCache.KEY_QUEUE_PAYLOAD, payload.toString()).commit()
+        de.getSystemService(AlarmManager::class.java).let { am -> shadowOf(am).scheduledAlarms.toList().forEach { am.cancel(it.operation!!) } }
+        DirectBootAlarmReceiver.reconcilerSeam = { reconciler }
+        return id to DirectBootV2NormalIntentIdentity.fromQueueItem(item).createIntent(context)
+    }
+
+    private fun started() = shadowOf(context as Application).nextStartedService?.component?.className?.substringAfterLast('.')
+    private fun v2Times() = shadowOf(de.getSystemService(AlarmManager::class.java)).scheduledAlarms
+        .filter { shadowOf(it.operation!!).savedIntent.action == DirectBootV2NormalIntentIdentity.ACTION_FIRE_V2_NORMAL_ALARM }.map { it.triggerAtMs }
+
+    /** Found on API 37: both rang for the same time, and V2 has neither Snooze nor the alarm's own sound. */
+    @Test
+    fun unlocked_theOrdinaryAlarmGoesFirst_andV2WaitsBehindIt() {
+        val (_, fire) = dueNow()
+        val due = fire.getLongExtra(DirectBootV2NormalIntentIdentity.EXTRA_TRIGGER_TIME, 0L)
+        DirectBootAlarmReceiver().onReceive(context, fire)
+        assertNull(started())
+        assertEquals("V2 comes back in case the ordinary one does not ring", listOf(due + 15_000L), v2Times())
+        assertEquals("Still in the queue", 1, queued().size)
+    }
+
+    @Test
+    fun beforeTheUnlock_orWithoutAnOrdinaryReservation_v2RingsAtOnce() {
+        for (locked in listOf(true, false)) {
+            val (id, fire) = dueNow()
+            if (locked) shadowOf(context.getSystemService(android.os.UserManager::class.java)).setUserUnlocked(false)
+            else android.app.PendingIntent.getBroadcast(
+                context, id.toInt(),
+                Intent(context, com.sysadmindoc.alarmclock.receiver.AlarmReceiver::class.java).setAction("com.sysadmindoc.alarmclock.ALARM_FIRE"),
+                android.app.PendingIntent.FLAG_NO_CREATE or android.app.PendingIntent.FLAG_IMMUTABLE
+            ).cancel()
+            try {
+                DirectBootAlarmReceiver().onReceive(context, fire)
+                assertEquals("locked: $locked", "DirectBootAlarmService", started())
+            } finally {
+                shadowOf(context.getSystemService(android.os.UserManager::class.java)).setUserUnlocked(true)
+            }
+            v2(false); clear(); runBlocking { rig.db.alarmDao().getById(id)?.let { rig.db.alarmDao().delete(it) } }; setState("INITIALIZED")
+        }
+    }
 }
