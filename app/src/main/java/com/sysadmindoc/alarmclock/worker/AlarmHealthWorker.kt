@@ -66,6 +66,14 @@ class AlarmHealthWorker @AssistedInject constructor(
             return if (runAttemptCount < MAX_ATTEMPTS) Result.retry() else Result.failure()
         }
 
+        try {
+            alarmScheduler.alignDirectBootLane()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            android.util.Log.w("AlarmHealthWorker", "DirectBoot lane could not be checked; the next run repeats it", e)
+        }
+
         val wakeConfirmRecoveryResult = try {
             val incidentRepo = runCatching {
                 com.sysadmindoc.alarmclock.data.repository.AlarmIncidentRepository(

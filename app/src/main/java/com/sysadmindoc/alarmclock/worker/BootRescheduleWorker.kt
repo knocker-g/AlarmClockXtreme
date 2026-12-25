@@ -218,6 +218,13 @@ class BootRescheduleWorker @AssistedInject constructor(
         sourceAction: String
     ): AlarmScheduler.DirectBootProjectionHookOutcome {
         val reason = if (sourceAction.isBlank()) "BOOT_RESCHEDULE" else "BOOT_RESCHEDULE_$sourceAction"
+        try {
+            alarmScheduler.alignDirectBootLane()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "DirectBoot lane could not be checked; the next run repeats it", e)
+        }
         val outcome: AlarmScheduler.DirectBootProjectionHookOutcome = if (!routeAuthority.isOwnerRouteActive()) {
             lastDirectBootReconcileResult = null
             AlarmScheduler.DirectBootProjectionHookOutcome.SkippedLegacyOnly

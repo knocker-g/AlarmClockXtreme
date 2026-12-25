@@ -60,6 +60,10 @@ interface ScheduleAuthorityDao {
     @Query("SELECT * FROM schedule_authority_meta ORDER BY id")
     suspend fun getAllMeta(): List<ScheduleAuthorityMeta>
 
+    /** Moves the bootstrap state only from the value and within the restore epoch that the caller has checked. */
+    @Query("UPDATE schedule_authority_meta SET bootstrapState = :to WHERE id = 1 AND bootstrapState = :from AND restoreEpoch = :restoreEpoch")
+    suspend fun casBootstrapState(from: String, to: String, restoreEpoch: Long): Int
+
     /**
      * Atomically increments the singleton restoreEpoch in schedule_authority_meta (id = 1).
      * Fails closed (updates 0 rows) if Meta is missing, restoreEpoch <= 0, or restoreEpoch == Long.MAX_VALUE.

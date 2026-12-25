@@ -104,7 +104,7 @@ class DirectBootNormalProjectionCoordinator @Inject constructor(
      * into authoritative Normal Direct Boot candidates via [DirectBootNormalCandidatePlanner]
      * using the explicit evaluation timestamp [now].
      */
-    suspend fun coordinate(now: Long): DirectBootNormalCoordinationResult {
+    suspend fun coordinate(now: Long, cancelledAlarmId: Long = 0L): DirectBootNormalCoordinationResult {
         val readerResult = snapshotReader.readSnapshot()
 
         return when (readerResult) {
@@ -133,7 +133,8 @@ class DirectBootNormalProjectionCoordinator @Inject constructor(
                     authorities = readerResult.snapshot.authorities,
                     meta = meta,
                     coverageReport = null,
-                    now = now
+                    now = now,
+                    cancelledAlarmId = cancelledAlarmId
                 )) {
                     is NormalCandidatePlanResult.ValidWithCandidates -> {
                         DirectBootNormalCoordinationResult.ReadyWithCandidates(
