@@ -279,7 +279,8 @@ class AlarmFiringActivity : ComponentActivity() {
         // Always shown over the lock screen. This is deliberately not
         // configurable: an alarm the user cannot reach without entering a PIN
         // at 6am is a broken alarm. Label privacy is handled separately by
-        // "Hide alarm labels on public surfaces".
+        // "Hide alarm labels on public surfaces". Asking to dismiss the keyguard
+        // here would bring the PIN page up over the stop button.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)
             setTurnScreenOn(true)
@@ -290,8 +291,6 @@ class AlarmFiringActivity : ComponentActivity() {
                         WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
             )
         }
-        val km = getSystemService(KeyguardManager::class.java)
-        km?.requestDismissKeyguard(this, object : KeyguardManager.KeyguardDismissCallback() {})
 
         // Prevent accidental dismiss via back button
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -678,7 +677,17 @@ class AlarmFiringActivity : ComponentActivity() {
         disableNfcForegroundDispatch()
     }
 
+    /**
+     * The camera and the permission dialogs are not shown over the lock screen. Only a step that opens one of them
+     * asks for the unlock; stopping and snoozing never do.
+     */
+    private fun requestUnlockForOtherScreen() {
+        val keyguard = getSystemService(KeyguardManager::class.java) ?: return
+        if (keyguard.isKeyguardLocked) keyguard.requestDismissKeyguard(this, object : KeyguardManager.KeyguardDismissCallback() {})
+    }
+
     private fun launchPhotoCapture() {
+        requestUnlockForOtherScreen()
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
             PackageManager.PERMISSION_GRANTED
         ) {
@@ -823,6 +832,7 @@ class AlarmFiringActivity : ComponentActivity() {
         ) {
             if (!walkPermissionRequestInFlight) {
                 walkPermissionRequestInFlight = true
+                requestUnlockForOtherScreen()
                 activityRecognitionPermissionLauncher.launch(Manifest.permission.ACTIVITY_RECOGNITION)
             }
             return
@@ -894,6 +904,7 @@ class AlarmFiringActivity : ComponentActivity() {
         ) {
             if (!wifiPermissionRequestInFlight) {
                 wifiPermissionRequestInFlight = true
+                requestUnlockForOtherScreen()
                 wifiLocationPermissionLauncher.launch(requiredPermission)
             }
             return
@@ -951,6 +962,7 @@ class AlarmFiringActivity : ComponentActivity() {
         ) {
             if (!locationDismissPermissionRequestInFlight) {
                 locationDismissPermissionRequestInFlight = true
+                requestUnlockForOtherScreen()
                 locationDismissPermissionLauncher.launch(Manifest.permission.ACCESS_FINE_LOCATION)
             }
             return

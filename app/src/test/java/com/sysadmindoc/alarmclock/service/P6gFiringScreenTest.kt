@@ -1,6 +1,7 @@
 package com.sysadmindoc.alarmclock.service
 
 import android.app.Application
+import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
 import android.os.Looper
@@ -41,7 +42,9 @@ import org.robolectric.android.controller.ActivityController
 import org.robolectric.android.controller.ServiceController
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowAlarmManager
+import org.robolectric.shadows.ShadowKeyguardManager
 import org.robolectric.shadows.ShadowLooper
+import org.robolectric.util.ReflectionHelpers
 
 /** ACX Phase 4 P6-G: the real ringing screen while the real service ends its alarm by another way than the screen. */
 @RunWith(RobolectricTestRunner::class)
@@ -177,6 +180,45 @@ class P6gFiringScreenTest {
     @Test fun stopFromNotification_closesTheScreen_owner() = stopFromNotification(owner = true)
     @Test fun snoozeFromNotification_closesTheScreen_legacy() = snoozeFromNotification(owner = false)
     @Test fun snoozeFromNotification_closesTheScreen_owner() = snoozeFromNotification(owner = true)
+
+    /** G7 on the phone: the request brought the PIN page up over the ringing page, so nobody could stop the alarm there. */
+    @Test
+    fun ringingScreenOverTheLock_doesNotAskForThePin() = runBlocking<Unit> {
+        locked {
+            val alarm = ring()
+            val screen = open(alarm)
+            assertFalse("The PIN page would cover the stop button", unlockRequested())
+            screen.pause().resume()
+            settle()
+            assertFalse(unlockRequested())
+            assertTrue("Shown over the lock", shadowOf(screen.get()).showWhenLocked)
+        }
+    }
+
+    /** The permission page cannot be shown over the lock, so this alarm still needs the unlock first. */
+    @Test
+    fun missingPermissionOfAChallenge_asksForThePin() = runBlocking<Unit> {
+        locked {
+            open(ring { copy(challengeType = "WALK_STEPS") })
+            waitUntil("the unlock is requested") { unlockRequested() }
+        }
+    }
+
+    private suspend fun locked(block: suspend () -> Unit) {
+        val keyguard = shadowOf(app.getSystemService(KeyguardManager::class.java))
+        keyguard.setKeyguardLocked(true)
+        keyguard.setIsKeyguardSecure(true)
+        try {
+            block()
+        } finally {
+            keyguard.setKeyguardLocked(false)
+            keyguard.setIsKeyguardSecure(false)
+        }
+    }
+
+    /** The shadow keeps the callback of an open request until the keyguard goes away. */
+    private fun unlockRequested() =
+        ReflectionHelpers.getStaticField<Any?>(ShadowKeyguardManager::class.java, "callback") != null
 
     @Test
     fun automaticStop_closesTheScreen() = runBlocking<Unit> {
