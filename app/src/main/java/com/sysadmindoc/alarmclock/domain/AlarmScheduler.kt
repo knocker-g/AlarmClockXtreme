@@ -291,8 +291,118 @@ class AlarmScheduler @Inject constructor(
         }
     }
 
+    /** Which way rings alarms before the first unlock, and whether that agrees with what this build can do. */
+    enum class DirectBootLane { V1, V2, WAITING_FOR_V2, WAITING_FOR_V1 }
+
+    /** Every part of V2 must be able to work; a queue that nobody may deliver would only hide the V1 slot. */
+    private fun canUseDirectBootV2(): Boolean = routeAuthority.isOwnerRouteActive() && v2RegistrationCapableProvider() &&
+        directBootNormalProjectorProvider != null &&
+        com.sysadmindoc.alarmclock.directboot.DirectBootAlarmReceiver.v2DeliveryCapableProvider() &&
+        com.sysadmindoc.alarmclock.directboot.outputauthority.SharedOutputAuthorityGate.getInstance(context).isEnabled
+
+    private suspend fun isDirectBootV2InForce(): Boolean = canUseDirectBootV2() &&
+        repository.database.scheduleAuthorityDao().getMetaById(1)?.bootstrapState == BOOTSTRAP_V2
+
+    /**
+     * Moves the alarms before the first unlock from V1 to V2 or back, so that they follow the abilities of this build.
+     * The ledger state is the record of the move, and each step can be repeated:
+     * - to V2: every alarm is checked against the ledger in the transaction that sets the state. The V1 slot stays, and
+     *   a boot uses V2 only when its queue exists and its reservation was accepted. A move that fails is taken back.
+     * - to V1: the slot is filled first, then the V2 reservations and the queue go, and the state is reset last.
+     * With V2 disabled and never used, as in production, this is one read of the ledger state.
+     */
+    internal suspend fun alignDirectBootLane(): DirectBootLane {
+        val state = repository.database.scheduleAuthorityDao().getMetaById(1)?.bootstrapState
+        if (!canUseDirectBootV2()) return if (state == BOOTSTRAP_V2) returnToDirectBootV1() else DirectBootLane.V1
+        if (state == BOOTSTRAP_V2) return when (DirectBootAlarmCache.inspectQueueStorageState(context)) {
+            is com.sysadmindoc.alarmclock.directboot.QueueStorageState.ValidWithItems,
+            is com.sysadmindoc.alarmclock.directboot.QueueStorageState.ValidEmpty -> DirectBootLane.V2
+            // The process ended between the state and the queue: write the queue now.
+            is com.sysadmindoc.alarmclock.directboot.QueueStorageState.Absent -> {
+                runDirectBootProjectionHook("CONTINUE_MOVE_TO_V2")
+                DirectBootLane.V2
+            }
+            // An unreadable queue is never overwritten in place. V1 takes over, and the next run moves again.
+            else -> returnToDirectBootV1()
+        }
+        return withSchedulerRecoveryGate(onBlocked = { DirectBootLane.WAITING_FOR_V2 }) {
+            val dao = repository.database.scheduleAuthorityDao()
+            val admitted = repository.database.withTransaction {
+                val meta = dao.getAllMeta()
+                val plan = com.sysadmindoc.alarmclock.directboot.DirectBootNormalCandidatePlanner.planCandidates(
+                    alarms = repository.database.alarmDao().getAll(),
+                    authorities = dao.getAllAuthorities(),
+                    metaRows = meta.map { if (it.bootstrapState == BOOTSTRAP_V1) it.copy(bootstrapState = BOOTSTRAP_V2) else it },
+                    now = System.currentTimeMillis()
+                )
+                val complete = plan is com.sysadmindoc.alarmclock.directboot.NormalCandidatePlanResult.ValidWithCandidates ||
+                    plan is com.sysadmindoc.alarmclock.directboot.NormalCandidatePlanResult.ValidEmpty
+                if (!complete) Log.w("AlarmScheduler", "DirectBoot stays on V1: ${plan::class.simpleName}")
+                complete && dao.casBootstrapState(BOOTSTRAP_V1, BOOTSTRAP_V2, meta.single().restoreEpoch) == 1
+            }
+            if (!admitted) return@withSchedulerRecoveryGate DirectBootLane.WAITING_FOR_V2
+            val projected = runDirectBootProjectionHook("MOVE_TO_V2")
+            val queue = DirectBootAlarmCache.inspectQueueStorageState(context)
+            val reserved = when (val result = lastDirectBootReconcileResult) {
+                is com.sysadmindoc.alarmclock.directboot.ReconcilerResult.StableSuccess ->
+                    result.registrationResult?.isAccepted ?: (queue !is com.sysadmindoc.alarmclock.directboot.QueueStorageState.ValidWithItems)
+                is com.sysadmindoc.alarmclock.directboot.ReconcilerResult.PlanningHalted ->
+                    queue is com.sysadmindoc.alarmclock.directboot.QueueStorageState.ValidEmpty
+                is com.sysadmindoc.alarmclock.directboot.ReconcilerResult.RecoveryRequired ->
+                    result.plan is com.sysadmindoc.alarmclock.directboot.DirectBootRegistrationPlan.AlreadyArmed
+                else -> false
+            }
+            if (projected !is DirectBootProjectionHookOutcome.Succeeded || !reserved) {
+                Log.w("AlarmScheduler", "Move to DirectBoot V2 taken back: $projected / $lastDirectBootReconcileResult")
+                return@withSchedulerRecoveryGate if (returnToDirectBootV1() == DirectBootLane.V1) DirectBootLane.WAITING_FOR_V2
+                else DirectBootLane.WAITING_FOR_V1
+            }
+            // A V1 reservation made at the last boot must not be left for an alarm that V2 has now.
+            (queue as? com.sysadmindoc.alarmclock.directboot.QueueStorageState.ValidWithItems)?.items
+                ?.forEach { DirectBootAlarmCache.cancelArmedFallback(context, it.alarmId, it.generation) }
+            Log.i("AlarmScheduler", "Alarms before the first unlock moved to DirectBoot V2")
+            DirectBootLane.V2
+        }
+    }
+
+    private suspend fun returnToDirectBootV1(): DirectBootLane = withSchedulerRecoveryGate(onBlocked = { DirectBootLane.WAITING_FOR_V1 }) {
+        val dao = repository.database.scheduleAuthorityDao()
+        replenishDirectBootV1Snapshot(replaceLater = true, leavingV2 = true)
+        val epoch = dao.getMetaById(1)?.restoreEpoch ?: return@withSchedulerRecoveryGate DirectBootLane.WAITING_FOR_V1
+        val retired = try {
+            (testDirectBootReconciler ?: com.sysadmindoc.alarmclock.directboot.DirectBootRegistrationReconciler.getInstance(context)).retireAll()
+        } catch (e: Exception) {
+            Log.w("AlarmScheduler", "V2 reservations could not be taken back", e)
+            false
+        }
+        if (!retired || dao.casBootstrapState(BOOTSTRAP_V2, BOOTSTRAP_V1, epoch) != 1) return@withSchedulerRecoveryGate DirectBootLane.WAITING_FOR_V1
+        Log.i("AlarmScheduler", "Alarms before the first unlock returned to DirectBoot V1")
+        DirectBootLane.V1
+    }
+
+    @androidx.annotation.VisibleForTesting
+    internal var testDirectBootReconciler: com.sysadmindoc.alarmclock.directboot.DirectBootRegistrationReconciler? = null
+
+    /**
+     * The V1 slot holds one alarm. While V2 has the ordinary alarms, a snoozed Quick alarm has only this slot, so an
+     * ordinary alarm does not push it out. Without V2 the earliest alarm takes the slot, as before.
+     */
+    private suspend fun saveDirectBootV1(alarm: Alarm, triggerTime: Long) {
+        if (isDirectBootV2InForce()) {
+            val quickHeld = isDirectBootV1HeldByQuick()
+            if (!alarm.isQuickAlarm && quickHeld) return
+            if (alarm.isQuickAlarm && !quickHeld) DirectBootAlarmCache.read(context)?.let { DirectBootAlarmCache.removeIfMatches(context, it.alarmId) }
+        }
+        DirectBootAlarmCache.saveIfEarlier(context, alarm, triggerTime)
+    }
+
+    private suspend fun isDirectBootV1HeldByQuick(): Boolean =
+        DirectBootAlarmCache.read(context)?.takeIf { it.isSchedulable(System.currentTimeMillis()) }
+            ?.let { repository.getById(it.alarmId)?.isQuickAlarm } == true
+
     internal suspend fun runDirectBootProjectionHook(
-        reason: String = "CE_MUTATION"
+        reason: String = "CE_MUTATION",
+        cancelledAlarmId: Long = 0L
     ): DirectBootProjectionHookOutcome {
         val outcome: DirectBootProjectionHookOutcome = if (!routeAuthority.isOwnerRouteActive()) {
             lastDirectBootReconcileResult = null
@@ -305,9 +415,12 @@ class AlarmScheduler @Inject constructor(
                 DirectBootProjectionHookOutcome.ProjectorUnavailable
             } else {
                 try {
-                    when (val result = projector.project()) {
+                    when (val result = projector.project(cancelledAlarmId = cancelledAlarmId)) {
                         is com.sysadmindoc.alarmclock.directboot.DirectBootNormalProjectionResult.Success -> {
                             if (v2RegistrationCapableProvider()) {
+                                if (result.beyondCapacity.isNotEmpty()) {
+                                    Log.w("AlarmScheduler", "${result.beyondCapacity.size} alarms cannot ring before the first unlock: the queue is full")
+                                }
                                 val recResult = testDirectBootReconcilerHook?.invoke(context)
                                     ?: com.sysadmindoc.alarmclock.directboot.DirectBootRegistrationReconciler
                                         .getInstance(context)
@@ -363,6 +476,9 @@ class AlarmScheduler @Inject constructor(
         const val EXTRA_QUICK_ALARM = "EXTRA_QUICK_ALARM"
 
         private const val REQUEST_CODE_ISSUED_OCCURRENCE = 80001
+        /** Ledger state: the V1 slot, or the V2 queue, rings alarms before the first unlock. */
+        private const val BOOTSTRAP_V1 = "INITIALIZED"
+        private const val BOOTSTRAP_V2 = "ENFORCED"
         const val LEGACY_V1_CANCEL_TOKEN_PREFIX = "legacy-v1-cancel:"
 
         private const val ZONE_PREFS = "app_prefs"
@@ -1403,6 +1519,7 @@ class AlarmScheduler @Inject constructor(
         }
         val rung = buildSet {
             if (firedScheduledAt > 0L) add(firedScheduledAt)
+            setOfNotNull(recorded?.plannedAt, alarm.nextTriggerTime).forEach { if (it > 0L && rungByDirectBootV2(alarm, it, now)) add(it) }
             // Whatever is still ahead has not rung, unless the caller has just said so.
             listOfNotNull(recorded?.plannedAt, alarm.nextTriggerTime, active).filter { it in 1..now }.forEach { if (rang(it)) add(it) }
             addAll(history)
@@ -2003,7 +2120,7 @@ class AlarmScheduler @Inject constructor(
             if (cancelled) {
                 AlarmRuntimeState.clear(context, alarmId)
                 WidgetUpdater.requestUpdate(context)
-                runDirectBootProjectionHook("CANCEL_SUSPENDING")
+                runDirectBootProjectionHook("CANCEL_SUSPENDING", cancelledAlarmId = alarmId)
                 updateReservationAlerts { ReservationAlerts.remove(context, alarmId) }
             }
             cancelled
@@ -2026,7 +2143,7 @@ class AlarmScheduler @Inject constructor(
             if (cancelled) {
                 AlarmRuntimeState.clear(context, alarmId)
                 WidgetUpdater.requestUpdate(context)
-                runDirectBootProjectionHook("CANCEL")
+                runDirectBootProjectionHook("CANCEL", cancelledAlarmId = alarmId)
                 updateReservationAlerts { ReservationAlerts.remove(context, alarmId) }
             }
         }
@@ -2262,7 +2379,9 @@ class AlarmScheduler @Inject constructor(
                 }
             }
 
-            if (routeAuthority.isOwnerRouteActive()) {
+            // A Quick alarm has no ledger row on any route; its snooze is written and registered as on the legacy route.
+            val ledgerOwned = routeAuthority.isOwnerRouteActive() && !sanitizedAlarm.isQuickAlarm
+            if (ledgerOwned) {
                 val hasFullFingerprint = expectedRevision != null &&
                     expectedInstanceToken != null &&
                     expectedRestoreEpoch != null &&
@@ -2373,7 +2492,7 @@ class AlarmScheduler @Inject constructor(
                     } else {
                         Log.i("AlarmScheduler", "Atomic CAS rollback rejected expected rev $expectedRevision for alarm ${sanitizedAlarm.id}: strict authority fingerprint mismatch or successor B intervened")
                     }
-                } else if (!routeAuthority.isOwnerRouteActive()) {
+                } else if (!ledgerOwned) {
                     val rowsUpdated = repository.casUpdateNextTrigger(
                         id = sanitizedAlarm.id,
                         expectedTrigger = triggerTime,
@@ -2409,7 +2528,7 @@ class AlarmScheduler @Inject constructor(
                     postOsAlarm.generation == sanitizedAlarm.generation &&
                     postOsAlarm.revision == sanitizedAlarm.revision)
             if (stillValidForSupportingEffects) {
-                DirectBootAlarmCache.saveIfEarlier(context, sanitizedAlarm, triggerTime)
+                saveDirectBootV1(sanitizedAlarm, triggerTime)
                 try {
                     val watchdog = if (routeAuthority.isOwnerRouteActive()) {
                         val current = repository.getAuthorityByAlarmId(sanitizedAlarm.id)
@@ -2583,24 +2702,39 @@ class AlarmScheduler @Inject constructor(
     }
 
     /**
+     * True when DirectBoot V2 rang the occurrence planned for [plannedAt]. Before the unlock V2 may have moved it to a
+     * new device zone, so an ordinary time also counts when it rang at the same local date and time of another offset.
+     */
+    private suspend fun rungByDirectBootV2(alarm: Alarm, plannedAt: Long, now: Long): Boolean {
+        if (!v2RegistrationCapableProvider()) return false
+        val rung = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            repository.database.directBootOccurrenceReceiptDao().findByAlarmId(alarm.id)
+        }.filter { it.generation == alarm.generation && it.consumerOutcome == "CONSUMED_DELIVERED" }.map { it.triggerTime } +
+            (com.sysadmindoc.alarmclock.directboot.DirectBootDeliveryLedger.readUnacknowledgedRecords(context) as?
+                com.sysadmindoc.alarmclock.directboot.LedgerStorageState.ValidWithRecords)?.records.orEmpty().filter {
+                it.alarmId == alarm.id && it.generation == alarm.generation && it.kind == Alarm.KIND_NORMAL &&
+                    it.provenance != com.sysadmindoc.alarmclock.directboot.DirectBootDeliveryRecord.PROVENANCE_LEGACY_DELIVERY
+            }.map { it.triggerTime }
+        if (plannedAt <= now && plannedAt in rung) return true
+        if (alarm.usesFixedTimezone || alarm.solarOffsetMinutes != 0) return false
+        val zone = storedZone(context, KEY_ZONE_APPLIED) ?: return false
+        val local = Instant.ofEpochMilli(plannedAt).atZone(zone).toLocalDate().atTime(alarm.time)
+        if (instantOf(local.toLocalDate(), alarm.time, zone) != plannedAt) return false
+        return rung.any { at ->
+            val offset = local.toInstant(java.time.ZoneOffset.UTC).toEpochMilli() - at
+            at <= now && offset % (15 * 60_000L) == 0L && offset in -12 * 3_600_000L..14 * 3_600_000L
+        }
+    }
+
+    /**
      * A one-time alarm that DirectBoot V2 rang before the unlock is over; otherwise its next time would be tomorrow.
      * The evidence is the handed-over receipt or, until then, the delivery record. Does nothing while V2 is disabled.
      */
     private suspend fun settleOneTimeRungByDirectBootV2(alarm: Alarm, now: Long): ScheduleOutcome? {
         if (!v2RegistrationCapableProvider()) return null
         val rangAt = alarm.nextTriggerTime
-        if (alarm.isRecurringSchedule || alarm.isQuickAlarm || rangAt <= 0L || rangAt > now) return null
-        val receipts = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            repository.database.directBootOccurrenceReceiptDao().findByAlarmId(alarm.id)
-        }
-        val rang = receipts.any {
-            it.triggerTime == rangAt && it.generation == alarm.generation && it.consumerOutcome == "CONSUMED_DELIVERED"
-        } || (com.sysadmindoc.alarmclock.directboot.DirectBootDeliveryLedger.readUnacknowledgedRecords(context) as?
-            com.sysadmindoc.alarmclock.directboot.LedgerStorageState.ValidWithRecords)?.records.orEmpty().any {
-            it.alarmId == alarm.id && it.triggerTime == rangAt && it.generation == alarm.generation && it.kind == Alarm.KIND_NORMAL &&
-                it.provenance != com.sysadmindoc.alarmclock.directboot.DirectBootDeliveryRecord.PROVENANCE_LEGACY_DELIVERY
-        }
-        if (!rang) return null
+        if (alarm.isRecurringSchedule || alarm.isQuickAlarm || rangAt <= 0L) return null
+        if (!rungByDirectBootV2(alarm, rangAt, now)) return null
         repository.setEnabled(alarm.id, enabled = false, nextTrigger = 0)
         val cancelled = cancelScheduledEntriesAssumingRecoveryLock(
             alarmId = alarm.id,
@@ -4109,8 +4243,9 @@ class AlarmScheduler @Inject constructor(
             status = AlarmIncidentEvent.STATUS_REQUESTED,
             reasonCode = if (showAlarmClockIcon) "SET_ALARM_CLOCK" else "SET_EXACT_ALLOW_WHILE_IDLE"
         )
-        val owner = if (routeAuthority.isOwnerRouteActive()) scheduleAuthorityOwnerProvider?.get() else null
-        if (routeAuthority.isOwnerRouteActive() && owner == null) return false
+        val ledgerOwned = routeAuthority.isOwnerRouteActive() && currentAlarm?.isQuickAlarm != true
+        val owner = if (ledgerOwned) scheduleAuthorityOwnerProvider?.get() else null
+        if (ledgerOwned && owner == null) return false
         var freshOsRegistration = false
         val success = if (owner != null) {
             val actionKey = "act-sched-$alarmId-$triggerTime"
@@ -4195,7 +4330,7 @@ class AlarmScheduler @Inject constructor(
     ) {
         scheduleSmartAlarmStart(alarm, triggerTime, restoreEpoch = restoreEpoch, expectedRevision = expectedRevision)
         scheduleHueSunrise(alarm, triggerTime, restoreEpoch = restoreEpoch)
-        if (!routeAuthority.isOwnerRouteActive() || watchdog != null) {
+        if (!routeAuthority.isOwnerRouteActive() || watchdog != null || alarm.isQuickAlarm) {
             scheduleFireWatchdog(alarm, triggerTime, restoreEpoch, watchdog)
         }
     }
@@ -4459,6 +4594,7 @@ class AlarmScheduler @Inject constructor(
                 }
             }
             val currentAlarm = if (!isStaleRejected) repository.getById(alarmId) else null
+            val ledgerOwned = routeAuthority.isOwnerRouteActive() && currentAlarm?.isQuickAlarm != true
             if (!isStaleRejected &&
                 expectedMaxNextTrigger != null &&
                 currentAlarm != null &&
@@ -4502,7 +4638,7 @@ class AlarmScheduler @Inject constructor(
                 }
             }
             if (!isStaleRejected) {
-                val owner = if (routeAuthority.isOwnerRouteActive()) scheduleAuthorityOwnerProvider?.get() else null
+                val owner = if (ledgerOwned) scheduleAuthorityOwnerProvider?.get() else null
                 if (owner != null) {
                     val actionKey = "act-cancel-$alarmId-${System.currentTimeMillis()}"
                     val cancelResult = owner.executeOperation(
@@ -4514,7 +4650,7 @@ class AlarmScheduler @Inject constructor(
                     )
                     isCancelAccepted = cancelResult is OwnerResult.OsAccepted || cancelResult is OwnerResult.DuplicateIgnored
                 } else {
-                    if (routeAuthority.isOwnerRouteActive()) {
+                    if (ledgerOwned) {
                         Log.w("AlarmScheduler", "Owner route active but scheduleAuthorityOwnerProvider is null for alarm $alarmId; aborting cancel")
                         isCancelAccepted = false
                     } else {
@@ -4551,7 +4687,7 @@ class AlarmScheduler @Inject constructor(
             val hueCancelStatus = cancelHueSunrise(alarmId)
 
             val workManager = WorkManager.getInstance(context)
-            if (!routeAuthority.isOwnerRouteActive()) {
+            if (!ledgerOwned) {
                 workManager.cancelUniqueWork(FireWatchdogWorker.uniqueName(alarmId))
             } else if (ownerBeforeCancel != null) {
                 workManager.cancelUniqueWork(
@@ -4559,7 +4695,7 @@ class AlarmScheduler @Inject constructor(
                 )
             }
             if (includeFollowUpWorkers) {
-                if (!routeAuthority.isOwnerRouteActive()) {
+                if (!ledgerOwned) {
                     if (alarmId > 0L) {
                         workManager.cancelUniqueWork(
                             OwnerWorkIdentity.legacyUniqueName(alarmId, SupportingWorkType.GUARDIAN)
@@ -4631,10 +4767,12 @@ class AlarmScheduler @Inject constructor(
     private suspend fun replenishDirectBootV1Snapshot(
         excludedAlarmId: Long = 0L,
         replaceLater: Boolean = false,
-        skipBusy: Boolean = false
+        skipBusy: Boolean = false,
+        leavingV2: Boolean = false
     ) {
         if (coroutineContext[ScheduleAuthorityOwner.ActiveMainSlotLockContext] != null) return
         if (!canScheduleExactAlarms()) return
+        if (!leavingV2 && isDirectBootV2InForce() && isDirectBootV1HeldByQuick()) return
         fun slotCovers(triggerTime: Long): Boolean = DirectBootAlarmCache.read(context)
             ?.let { !replaceLater || (it.isSchedulable(System.currentTimeMillis()) && it.triggerTime <= triggerTime) } == true
 

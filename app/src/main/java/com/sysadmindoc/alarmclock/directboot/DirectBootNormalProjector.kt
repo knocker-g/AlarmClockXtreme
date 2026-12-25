@@ -94,7 +94,9 @@ sealed interface DirectBootNormalProjectionResult {
     data class Success(
         val enqueuedNormalCandidates: List<DirectBootQueueItem>,
         val completeQueue: List<DirectBootQueueItem>,
-        val fingerprint: CeSnapshotFingerprint
+        val fingerprint: CeSnapshotFingerprint,
+        /** Alarms behind the capacity of the queue: they cannot ring before the first unlock. */
+        val beyondCapacity: Set<Long> = emptySet()
     ) : DirectBootNormalProjectionResult {
         override val deWriteAttempted: Boolean get() = true
         override val isGuaranteedNoWrite: Boolean get() = false
@@ -201,6 +203,26 @@ class DirectBootNormalProjector(
             receipt.consumerOutcome in CONSUMED_RECEIPT_OUTCOMES
     }
 
+    /**
+     * Only here, with the whole definition at hand, can it be decided whether an alarm may follow the device zone before
+     * the unlock: it must stand for its ordinary time. A snooze, a changed time, a solar or weather time and an alarm
+     * with a fixed zone keep their instant.
+     */
+    private fun withLocalTime(
+        item: DirectBootQueueItem,
+        alarm: com.sysadmindoc.alarmclock.data.model.Alarm,
+        exceptions: List<com.sysadmindoc.alarmclock.data.local.entity.ScheduleException>,
+        zone: java.time.ZoneId
+    ): DirectBootQueueItem {
+        if (alarm.usesFixedTimezone || alarm.solarOffsetMinutes != 0) return item
+        val local = java.time.LocalDateTime.of(java.time.Instant.ofEpochMilli(item.triggerTime).atZone(zone).toLocalDate(), alarm.time)
+        val touched = exceptions.any {
+            it.alarmId == alarm.id && (it.baseTriggerTime == item.triggerTime || it.overrideTriggerTime == item.triggerTime)
+        }
+        if (touched || DirectBootQueueItem.instantOf(local, zone) != item.triggerTime) return item
+        return item.copy(localTrigger = local.toString(), projectedZone = zone.id)
+    }
+
     private fun isCandidateExcludedByOwner(
         candidate: DirectBootQueueItem,
         owner: DirectBootDurableOwner?
@@ -229,12 +251,16 @@ class DirectBootNormalProjector(
 
     /**
      * Evaluates Coordinator at wall-clock time [now] and projects results to DE queue.
+     *
+     * @param cancelledAlarmId the alarm whose accepted cancellation asks for this. Its row may still be switched on,
+     *   because the caller switches it off or deletes it afterwards; the others must not wait for that.
      */
     suspend fun project(
-        now: Long = System.currentTimeMillis()
+        now: Long = System.currentTimeMillis(),
+        cancelledAlarmId: Long = 0L
     ): DirectBootNormalProjectionResult {
-        val coordinationResult = coordinator.coordinate(now)
-        return project(coordinationResult = coordinationResult, now = now)
+        val coordinationResult = coordinator.coordinate(now, cancelledAlarmId)
+        return project(coordinationResult = coordinationResult, now = now, cancelledAlarmId = cancelledAlarmId)
     }
 
     /**
@@ -242,7 +268,8 @@ class DirectBootNormalProjector(
      */
     suspend fun project(
         coordinationResult: DirectBootNormalCoordinationResult,
-        now: Long = System.currentTimeMillis()
+        now: Long = System.currentTimeMillis(),
+        cancelledAlarmId: Long = 0L
     ): DirectBootNormalProjectionResult {
         val (expectedFingerprint, plannedCandidates) = when (coordinationResult) {
             is DirectBootNormalCoordinationResult.ReadyWithCandidates -> {
@@ -284,7 +311,8 @@ class DirectBootNormalProjector(
                     alarms = alarms,
                     authorities = authorities,
                     metaRows = metaRows,
-                    now = now
+                    now = now,
+                    cancelledAlarmId = cancelledAlarmId
                 )
                 val canonicalCandidates: List<DirectBootQueueItem> = when (canonicalPlan) {
                     is NormalCandidatePlanResult.ValidWithCandidates -> canonicalPlan.candidates
@@ -346,6 +374,10 @@ class DirectBootNormalProjector(
                         receiptExcludedCandidates.add(candidate)
                     }
                 }
+
+                val zone = java.time.ZoneId.systemDefault()
+                val exceptions = database.scheduleExceptionDao().getAll()
+                val alarmsById = alarms.associateBy { it.id }
 
                 // -------------------------------------------------------------
                 // P1-B DE Ledger / Missed / DurableOwner Exclusion & Queue Write
@@ -470,7 +502,7 @@ class DirectBootNormalProjector(
                         if (inMissedStore) return@filter false
 
                         !isCandidateExcludedByOwner(candidate, durableOwner)
-                    }
+                    }.map { withLocalTime(it, alarmsById.getValue(it.alarmId), exceptions, zone) }
 
                     // Mark writer invoked immediately before calling queueUpdater
                     stage = ExecutionStage.WRITER_INVOKED
@@ -484,7 +516,13 @@ class DirectBootNormalProjector(
                         DirectBootNormalProjectionResult.Success(
                             enqueuedNormalCandidates = updateResult.retainedNormalCandidates,
                             completeQueue = updateResult.completeQueue,
-                            fingerprint = currentFingerprint
+                            fingerprint = currentFingerprint,
+                            beyondCapacity = if (canonicalCandidates.size < DirectBootNormalCandidatePlanner.MAX_CANDIDATE_CAPACITY) emptySet()
+                            else {
+                                val planned = authorities.filter { it.desiredOperation == "SET" }.mapTo(HashSet()) { it.alarmId }
+                                alarms.filter { it.isNormalAlarm && it.isEnabled && it.nextTriggerTime > now && it.id in planned }
+                                    .map { it.id }.toSet() - canonicalCandidates.map { it.alarmId }.toSet()
+                            }
                         )
                     }
                     is NormalQueueUpdateResult.StorageCorrupt -> {
