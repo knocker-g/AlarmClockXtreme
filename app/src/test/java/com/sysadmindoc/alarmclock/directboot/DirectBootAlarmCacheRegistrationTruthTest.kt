@@ -33,7 +33,7 @@ import org.robolectric.annotation.Config
  * simulation, and Flag OFF compatibility.
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34])
+@Config(sdk = [34], application = android.app.Application::class)
 class DirectBootAlarmCacheRegistrationTruthTest {
 
     private lateinit var appContext: Context
