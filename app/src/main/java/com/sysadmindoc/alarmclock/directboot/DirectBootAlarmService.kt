@@ -871,7 +871,14 @@ class DirectBootAlarmService : Service() {
         }
     }
 
+    private fun publishRinging(timeLabel: String) {
+        ringingOccurrence.value = RingingOccurrence(
+            currentAlarmId, currentTriggerTime, currentGeneration, currentInstanceToken, currentRestoreEpoch, timeLabel
+        )
+    }
+
     private fun clearActiveFields() {
+        ringingOccurrence.value = null
         activeV1OutputSnapshotRef.set(null)
         currentAlarmId = -1L
         currentTriggerTime = 0L
@@ -1191,6 +1198,7 @@ class DirectBootAlarmService : Service() {
     private fun dispatchUiAndDiagnose(timeLabel: String): UiDispatchResult {
         val readiness = assessDirectBootUiReadiness()
         lastUiReadinessReason = readiness
+        publishRinging(timeLabel)
         val pm = getSystemService(PowerManager::class.java)
         val km = getSystemService(KeyguardManager::class.java)
         Log.i(
@@ -1559,6 +1567,18 @@ class DirectBootAlarmService : Service() {
         private const val CHANNEL_ID = "direct_boot_alarm_channel"
         private const val NOTIFICATION_ID = 1011
         private const val AUTO_STOP_MS = 10 * 60 * 1000L
+
+        /** The occurrence this service rings for, so that its screen can follow it. */
+        internal data class RingingOccurrence(
+            val alarmId: Long,
+            val triggerTime: Long,
+            val generation: Int,
+            val instanceToken: String,
+            val restoreEpoch: Long,
+            val timeLabel: String
+        )
+
+        internal val ringingOccurrence = kotlinx.coroutines.flow.MutableStateFlow<RingingOccurrence?>(null)
 
         internal data class ActiveV1OutputSnapshot(
             val alarmId: Long,
