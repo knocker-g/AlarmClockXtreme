@@ -23,7 +23,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * Deterministic unit tests for Direct Boot V2 Registration Marker (KNO-75 Phase D3-B2-P1B).
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [30])
+@Config(sdk = [30], application = android.app.Application::class)
 class DirectBootRegistrationMarkerTest {
 
     private lateinit var context: Context

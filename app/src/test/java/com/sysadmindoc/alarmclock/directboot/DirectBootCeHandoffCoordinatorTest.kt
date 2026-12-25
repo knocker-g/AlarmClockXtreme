@@ -32,7 +32,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * and [DirectBootCeTakeoverStore] (KNO-75 Phase D3-C2-P3D-P1 & P3D-P2B: C01-C26, A01-A30, X01-X10).
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [30])
+@Config(sdk = [30], application = android.app.Application::class)
 class DirectBootCeHandoffCoordinatorTest {
 
     private lateinit var ceContext: Context

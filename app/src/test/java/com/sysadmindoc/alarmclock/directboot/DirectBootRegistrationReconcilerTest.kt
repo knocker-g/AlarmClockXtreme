@@ -39,7 +39,7 @@ import java.util.concurrent.atomic.AtomicReference
  * - 34 to 43: Entry gate guards, reboot detection, uncertainty settling, retry bounds, zero legacy V1 effects
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [30])
+@Config(sdk = [30], application = android.app.Application::class)
 class DirectBootRegistrationReconcilerTest {
 
     private lateinit var context: Context
