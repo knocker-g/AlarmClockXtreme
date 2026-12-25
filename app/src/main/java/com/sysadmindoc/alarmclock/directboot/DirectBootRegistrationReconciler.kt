@@ -302,6 +302,8 @@ class DirectBootRegistrationReconciler internal constructor(
     /**
      * Reserves the alarm behind [firing] before the delivery is stored. If the process ends between that and the next
      * pass, the reservation is already there; the pass afterwards sets the same PendingIntent again.
+     * An alarm that is due as well, because both have the same time, gets a reservation after the time that the start
+     * of the first may take. Normally the pass afterwards replaces it and the second rings at once.
      */
     fun armSuccessorAhead(firing: DirectBootV2NormalIntentIdentity) {
         val items = synchronized(DirectBootStorageLock.lock) {
@@ -309,14 +311,48 @@ class DirectBootRegistrationReconciler internal constructor(
         } ?: return
         if (items.size < 2 || !matchesIdentity(items[0], firing)) return
         val next = items[1]
-        if (next.kind != DirectBootQueueItem.KIND_NORMAL || next.triggerTime <= clock() ||
+        if (next.kind != DirectBootQueueItem.KIND_NORMAL ||
             next.evaluateEligibility(now = 0L, allowLegacyV1 = false) != QueueCandidateStatus.ELIGIBLE
         ) return
-        val result = osBoundary.registerExactAlarm(DirectBootV2NormalIntentIdentity.fromQueueItem(next))
+        val identity = DirectBootV2NormalIntentIdentity.fromQueueItem(next)
+        val now = clock()
+        val result = if (next.triggerTime > now) osBoundary.registerExactAlarm(identity)
+        else osBoundary.registerExactAlarmAt(identity, now + HANDOVER_WAIT_MS)
         if (result !is ExactRegistrationResult.Accepted) Log.w(TAG, "Next alarm ${next.alarmId} not reserved ahead: $result")
     }
 
+    /**
+     * After the unlock the ordinary alarm has the same time, and only it offers Snooze and the alarm's own sound. V2
+     * steps behind it once: it finds the claim of the ordinary one, or rings if that did not come. False means that V2
+     * has to ring now, because the time is over or the later reservation was refused.
+     */
+    fun waitForOrdinaryAlarm(identity: DirectBootV2NormalIntentIdentity): Boolean {
+        val at = identity.triggerTime + HANDOVER_WAIT_MS
+        return clock() < at && osBoundary.registerExactAlarmAt(identity, at) is ExactRegistrationResult.Accepted
+    }
+
+    /**
+     * Takes back every V2 reservation and empties the queue, for the return to V1. The reservations go first: if this
+     * is interrupted, the queue still names them and the next call finishes the work. Delivery records stay.
+     */
+    fun retireAll(): Boolean {
+        val identities = synchronized(DirectBootStorageLock.lock) {
+            val queued = (DirectBootAlarmCache.inspectQueueStorageState(context) as? QueueStorageState.ValidWithItems)?.items.orEmpty()
+                .filter { it.kind == DirectBootQueueItem.KIND_NORMAL && it.restoreEpoch > 0L }
+                .map { DirectBootV2NormalIntentIdentity.fromQueueItem(it) }
+            val marker = (DirectBootRegistrationMarker.read(context) as? MarkerReadResult.Success)?.marker
+            (queued + listOfNotNull(marker?.activeIdentity, marker?.cancellingTarget, marker?.registeringTarget)).distinct()
+        }
+        val cancelled = identities.map { osBoundary.cancelExactAlarm(it).isSuccessfulOrAbsent }.all { it }
+        if (!cancelled || !DirectBootAlarmCache.clearQueue(context)) return false
+        reconcile(RegistrationRequest(requestId = "RETIRE_ALL", reason = "RETIRE_ALL", timestampEpochMs = clock()))
+        return true
+    }
+
     private fun executeReconciliationPass(passContext: EffectPassContext): ReconcilerResult {
+        if (!androidx.core.os.UserManagerCompat.isUserUnlocked(context) &&
+            DirectBootAlarmCache.moveQueueToZone(context, java.time.ZoneId.systemDefault())
+        ) Log.i(TAG, "Alarms moved to the new device zone before the unlock")
         val now = clock()
         val currentBoot = currentBootProvenance()
         recoveryQualified = settleDueHeads(now, currentBoot)

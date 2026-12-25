@@ -1394,6 +1394,34 @@ object DirectBootAlarmCache {
         }
 
     /**
+     * Before the first unlock nobody else can move the alarms to a new device zone. One write replaces the whole queue,
+     * so an interruption leaves either the old or the new times. A failed write keeps the old instants.
+     * The V1 slot moves first when it holds the same occurrence: otherwise a later boot could ring it at the old instant
+     * after V2 has rung it at the new one.
+     */
+    internal fun moveQueueToZone(context: Context, zone: java.time.ZoneId): Boolean = synchronized(queueLock) {
+        val items = (inspectQueueStorageState(context) as? QueueStorageState.ValidWithItems)?.items ?: return false
+        val moved = items.map { it.inZone(zone) }
+        if (moved == items) return false
+        val slot = readLocked(protectedContext(context))
+        items.indices.firstOrNull { i ->
+            slot != null && items[i].alarmId == slot.alarmId && items[i].generation == slot.generation && items[i].triggerTime == slot.triggerTime
+        }?.let { writeLocked(protectedContext(context), slot!!.copy(triggerTime = moved[it].triggerTime)) }
+        writeQueueInternal(context, moved.sortedWith(DirectBootQueueItem.QUEUE_COMPARATOR))
+    }
+
+    /** The V1 slot holds an alarm that V2 does not have, such as a snoozed Quick alarm. V2 cannot ring that one. */
+    internal fun slotIsOutsideQueue(context: Context, now: Long = System.currentTimeMillis()): Boolean =
+        synchronized(DirectBootStorageLock.lock) {
+            val slot = readLocked(protectedContext(context))?.takeIf { it.isSchedulable(now) } ?: return false
+            when (val queue = inspectQueueStorageState(context)) {
+                is QueueStorageState.ValidWithItems -> queue.items.none { it.alarmId == slot.alarmId }
+                is QueueStorageState.Absent, is QueueStorageState.ValidEmpty -> true
+                else -> false
+            }
+        }
+
+    /**
      * Clears only the V2 queue payload from device-protected storage.
      */
     fun clearQueue(context: Context): Boolean {
