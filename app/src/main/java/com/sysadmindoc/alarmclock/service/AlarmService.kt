@@ -87,6 +87,7 @@ import com.sysadmindoc.alarmclock.worker.WakeConfirmWorker
 import dagger.hilt.android.AndroidEntryPoint
 import dagger.hilt.android.EntryPointAccessors
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.Locale
@@ -300,9 +301,38 @@ class AlarmService : Service() {
         private val uiSuppressedGenerations = ConcurrentHashMap<AlarmGeneration, String>()
         private val activeFallbackGenerations = ConcurrentHashMap.newKeySet<AlarmGeneration>()
 
+        /** Ticks when [firingUiStatus] may have changed; it carries no state of its own. */
+        internal val firingUiChanges = kotlinx.coroutines.flow.MutableStateFlow(0L)
+
+        private fun firingUiChanged() = firingUiChanges.update { it + 1L }
+
+        internal sealed interface FiringUiStatus {
+            /** The occurrence rings, or nothing is known yet: right after the process started, for example. */
+            data object Open : FiringUiStatus
+            data object Ended : FiringUiStatus
+            /** Nothing is registered as ringing. It ended if it was registered before. */
+            data object Unregistered : FiringUiStatus
+            data class ReplacedBy(val ringing: ActiveAlarmSnapshot) : FiringUiStatus
+        }
+
+        /**
+         * What the service has settled for one occurrence. A stop or snooze that is still being carried out
+         * ("CLOSING_") may yet be refused, and the alarm then keeps ringing, so it does not count as an end.
+         */
+        internal fun firingUiStatus(gen: AlarmGeneration): FiringUiStatus {
+            if (uiSuppressedGenerations[gen]?.startsWith("CLOSING_") == false) return FiringUiStatus.Ended
+            val active = activeAlarm.get() ?: return FiringUiStatus.Unregistered
+            return when {
+                active.state != "FIRING" -> FiringUiStatus.Ended
+                active.matches(gen) -> FiringUiStatus.Open
+                else -> FiringUiStatus.ReplacedBy(active)
+            }
+        }
+
         internal fun markActionUiClosing(gen: AlarmGeneration?, reason: String) {
             if (gen == null || !gen.isValid) return
             uiSuppressedGenerations[gen] = reason
+            firingUiChanged()
         }
 
         internal fun clearUiSuppressionForNewStart(gen: AlarmGeneration?) {
@@ -3855,6 +3885,7 @@ class AlarmService : Service() {
         } else if (snapshot.state == "FIRING") {
             activeAlarm.set(snapshot)
         }
+        firingUiChanged()
         val enqueued = preferencesManager.enqueueActiveAlarmUpdate(snapshot, targetGen, ack)
         if (!enqueued) {
             Log.w(TAG, "Failed to enqueue active alarm update to PreferencesManager")

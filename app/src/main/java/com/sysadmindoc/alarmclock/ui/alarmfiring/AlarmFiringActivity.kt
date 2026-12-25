@@ -22,7 +22,9 @@ import androidx.activity.viewModels
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import com.sysadmindoc.alarmclock.R
 import com.sysadmindoc.alarmclock.data.local.entity.AlarmIncidentEvent
 import com.sysadmindoc.alarmclock.data.repository.AlarmIncidentRepository
@@ -482,6 +484,8 @@ class AlarmFiringActivity : ComponentActivity() {
             }
         }
 
+        if (!isBridgeActive) followRingingOccurrence()
+
         lifecycleScope.launch {
             combine(viewModel.uiState, viewModel.challengeAudioDucking) { state, preference ->
                 ChallengeAudioDuckingCommand(
@@ -615,6 +619,47 @@ class AlarmFiringActivity : ComponentActivity() {
                     onTakePhoto = { launchPhotoCapture() },
                     viewModel = viewModel
                 )
+            }
+        }
+    }
+
+    /**
+     * The alarm can end without this screen: from the notification, by the automatic stop, or because another alarm
+     * takes over. The service decides; this screen only follows what it has settled for exactly this occurrence.
+     */
+    private fun followRingingOccurrence() {
+        val shown = AlarmGeneration(alarmId, scheduledAt, fireId)
+        if (!shown.isValid) return
+        lifecycleScope.launch {
+            var wasRegistered = false
+            AlarmService.firingUiChanges.collect {
+                val ended = when (AlarmService.firingUiStatus(shown)) {
+                    AlarmService.Companion.FiringUiStatus.Open -> false.also { wasRegistered = true }
+                    AlarmService.Companion.FiringUiStatus.Ended -> true
+                    AlarmService.Companion.FiringUiStatus.Unregistered -> wasRegistered
+                    is AlarmService.Companion.FiringUiStatus.ReplacedBy -> false
+                }
+                if (ended && !isFinishing) finish()
+            }
+        }
+        lifecycleScope.launch {
+            // In the background the new alarm brings its own screen up, and onNewIntent replaces this one.
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                AlarmService.firingUiChanges.collect {
+                    val status = AlarmService.firingUiStatus(shown)
+                    if (status is AlarmService.Companion.FiringUiStatus.ReplacedBy && !isFinishing) {
+                        finish()
+                        startActivity(
+                            AlarmFireDismissContract.firingActivityIntent(
+                                context = this@AlarmFiringActivity,
+                                alarmId = status.ringing.alarmId,
+                                scheduledAt = status.ringing.scheduledAt,
+                                fireId = status.ringing.fireId,
+                                firedAt = status.ringing.firedAt
+                            )
+                        )
+                    }
+                }
             }
         }
     }
