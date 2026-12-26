@@ -63,6 +63,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.sysadmindoc.alarmclock.ui.components.AppEmptyState
 import com.sysadmindoc.alarmclock.ui.components.AppInlineNotice
 import com.sysadmindoc.alarmclock.ui.components.AppSectionTitle
@@ -71,6 +74,7 @@ import com.sysadmindoc.alarmclock.ui.components.AppSurfaceCard
 import com.sysadmindoc.alarmclock.ui.components.AppInputShape
 import com.sysadmindoc.alarmclock.ui.components.appOutlinedTextFieldColors
 import com.sysadmindoc.alarmclock.service.AlarmAudioRouting
+import com.sysadmindoc.alarmclock.service.AlarmPreviewVolume
 import com.sysadmindoc.alarmclock.ui.theme.AccentBlue
 import com.sysadmindoc.alarmclock.ui.theme.AccentRed
 import com.sysadmindoc.alarmclock.ui.theme.DismissGreen
@@ -105,6 +109,7 @@ data class RingtoneLoadResult(
 fun RingtonePickerSheet(
     currentUri: String,
     previewVolume: Int = 100,
+    overrideSystemVolume: Boolean = true,
     onSelect: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -209,16 +214,24 @@ fun RingtonePickerSheet(
         )
     }
 
-    DisposableEffect(Unit) {
-        onDispose {
-            mediaPlayer?.release()
-        }
-    }
-
     fun stopPreview() {
         mediaPlayer?.release()
         mediaPlayer = null
         playingUri = null
+        AlarmPreviewVolume.end(context)
+    }
+
+    // Also when the app goes to the background, so the changed alarm volume does not stay behind.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) stopPreview()
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            stopPreview()
+        }
     }
 
     fun preview(uri: String) {
@@ -249,7 +262,10 @@ fun RingtonePickerSheet(
             player.setDataSource(context, Uri.parse(uri))
             player.setVolume(gain, gain)
             player.isLooping = false
-            player.setOnPreparedListener { it.start() }
+            player.setOnPreparedListener {
+                if (overrideSystemVolume) AlarmPreviewVolume.begin(context, previewVolume)
+                it.start()
+            }
             player.setOnErrorListener { _, _, _ ->
                 stopPreview()
                 previewError =

@@ -406,6 +406,7 @@ internal fun AlarmEditScreen(
         RingtonePickerSheet(
             currentUri = state.ringtoneUri,
             previewVolume = state.volume,
+            overrideSystemVolume = state.overrideSystemVolume,
             onSelect = viewModel::updateRingtoneUri,
             onDismiss = { showRingtonePicker = false }
         )
