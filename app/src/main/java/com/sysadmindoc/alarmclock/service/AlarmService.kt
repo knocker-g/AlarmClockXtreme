@@ -3508,7 +3508,7 @@ class AlarmService : Service() {
                 val audioManager = getSystemService(AUDIO_SERVICE) as? AudioManager ?: return@launch
                 val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_ALARM)
                 if (backupSoundOriginalAlarmVolume == null || backupSoundOriginalGeneration?.matches(startGen) != true) {
-                    backupSoundOriginalAlarmVolume = audioManager.getStreamVolume(AudioManager.STREAM_ALARM)
+                    backupSoundOriginalAlarmVolume = AlarmPreviewVolume.takeOver(audioManager)
                     backupSoundOriginalGeneration = startGen
                 }
                 backupSoundEscalated = true
@@ -4569,12 +4569,12 @@ class AlarmService : Service() {
         val audioManager = getSystemService(AUDIO_SERVICE) as? AudioManager ?: return
         runCatching {
             if (backupSoundOriginalAlarmVolume == null || backupSoundOriginalGeneration?.matches(targetGen) != true) {
-                backupSoundOriginalAlarmVolume = audioManager.getStreamVolume(AudioManager.STREAM_ALARM)
+                backupSoundOriginalAlarmVolume = AlarmPreviewVolume.takeOver(audioManager)
                 backupSoundOriginalGeneration = targetGen
             }
             val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_ALARM)
             val targetVol = if (backupSoundEscalated) maxVol
-                else (maxVol * alarm.volume / 100f).toInt().coerceIn(1, maxVol)
+                else alarmStreamStep(maxVol, alarm.volume)
             audioManager.setStreamVolume(AudioManager.STREAM_ALARM, targetVol, 0)
         }.onFailure { error ->
             recordIncidentAsync(
