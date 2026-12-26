@@ -175,7 +175,13 @@ class P6fZoneCheckTimeoutTest {
             holder!!.join()
             // The main thread's clock stands still: the check itself has to end within the rest of the limit.
             withTimeout(60_000L) { while (rig.os()[id] == listOf(due) || rig.alarm(id).nextTriggerTime == due) delay(5L) }
-            waitUntil("placeholder removed") { AlarmService.activeAlarm.get() == null }
+            // So does the answer: moving the clock here would let the limit pass first on a slow machine.
+            withTimeout(60_000L) {
+                while (AlarmService.activeAlarm.get() != null) {
+                    shadowOf(Looper.getMainLooper()).idle()
+                    delay(5L)
+                }
+            }
             repeat(300) { tick() }
             assertFalse("The time of the left zone must not ring", rings(id))
             assertEquals(listOf(rig.alarm(id).nextTriggerTime), rig.os()[id])
