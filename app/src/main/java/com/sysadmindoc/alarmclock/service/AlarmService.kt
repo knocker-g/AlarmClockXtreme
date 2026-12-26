@@ -21,7 +21,6 @@ import android.net.Uri
 import android.os.*
 import android.speech.tts.TextToSpeech
 import android.telephony.PhoneStateListener
-import android.telephony.TelephonyCallback
 import android.telephony.TelephonyManager
 import android.util.Log
 import androidx.annotation.OptIn as AndroidXOptIn
@@ -856,7 +855,7 @@ class AlarmService : Service() {
     /** The backup sound has started for this ringing: full volume, whatever the alarm volume or a running fade-in says. */
     @Volatile
     private var backupSoundEscalated: Boolean = false
-    private var telephonyCallback: TelephonyCallback? = null
+    private var callModeListener: AudioManager.OnModeChangedListener? = null
     @Suppress("DEPRECATION")
     private var legacyPhoneStateListener: PhoneStateListener? = null
 
@@ -10550,28 +10549,31 @@ class AlarmService : Service() {
      * observer so a ringing or in-progress phone call mutes the alarm audio
      * without tearing down the rest of the alarm session.
      *
-     * Permission note: `TelephonyCallback.CallStateListener` (API 31+) and
-     * `PhoneStateListener.onCallStateChanged` (pre-31) both report the bare
-     * state value with no permission needed. Only the optional incoming
-     * number argument requires `READ_PHONE_STATE`, which we never read.
+     * Permission note: from Android 12 on, the telephony call state needs
+     * `READ_PHONE_STATE`, which the app does not have. The audio mode tells
+     * the same without a permission, except for an incoming call that makes
+     * no ringing sound: that one mutes the alarm when it is answered.
      *
      * Failure modes (no TelephonyManager on tablets without telephony,
-     * `SecurityException` from stripped OEM builds, work-profile constraints)
+     * exceptions from stripped OEM builds, work-profile constraints)
      * are swallowed — the listener is best-effort and the alarm still rings.
      */
     private fun registerCallObserver() {
-        val telephony = getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager ?: return
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                if (telephonyCallback != null) return
-                val callback = object : TelephonyCallback(), TelephonyCallback.CallStateListener {
-                    override fun onCallStateChanged(state: Int) {
-                        applyCallStateMute(state)
+                if (callModeListener != null) return
+                val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                val listener = object : AudioManager.OnModeChangedListener {
+                    override fun onModeChanged(mode: Int) {
+                        // A late change must not reach the next alarm, which reads the mode itself.
+                        if (callModeListener === this) applyCallStateMute(callStateOfAudioMode(mode))
                     }
                 }
-                telephonyCallback = callback
-                telephony.registerTelephonyCallback(mainExecutor, callback)
+                callModeListener = listener
+                audioManager.addOnModeChangedListener(mainExecutor, listener)
+                applyCallStateMute(callStateOfAudioMode(audioManager.mode))
             } else {
+                val telephony = getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager ?: return
                 @Suppress("DEPRECATION")
                 if (legacyPhoneStateListener != null) return
                 @Suppress("DEPRECATION")
@@ -10588,19 +10590,21 @@ class AlarmService : Service() {
             }
         } catch (e: Exception) {
             Log.w(TAG, "Call-state observer registration failed; alarm will not auto-mute on calls", e)
-            telephonyCallback = null
+            callModeListener = null
             legacyPhoneStateListener = null
         }
     }
 
     private fun unregisterCallObserver() {
-        val telephony = getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            telephonyCallback?.let { cb ->
-                try { telephony?.unregisterTelephonyCallback(cb) } catch (_: Exception) {}
+            callModeListener?.let { listener ->
+                try {
+                    (getSystemService(Context.AUDIO_SERVICE) as AudioManager).removeOnModeChangedListener(listener)
+                } catch (_: Exception) {}
             }
-            telephonyCallback = null
+            callModeListener = null
         } else {
+            val telephony = getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
             @Suppress("DEPRECATION")
             legacyPhoneStateListener?.let { listener ->
                 try {
@@ -10614,14 +10618,26 @@ class AlarmService : Service() {
     }
 
     /**
+     * Phone calls only. `MODE_IN_COMMUNICATION` (app calls) is left out on purpose: an app that forgets to leave
+     * that mode must not silence the alarm.
+     */
+    private fun callStateOfAudioMode(mode: Int): Int = when (mode) {
+        AudioManager.MODE_RINGTONE -> TelephonyManager.CALL_STATE_RINGING
+        AudioManager.MODE_IN_CALL -> TelephonyManager.CALL_STATE_OFFHOOK
+        else -> TelephonyManager.CALL_STATE_IDLE
+    }
+
+    /**
      * Volume side-effect for a call-state change. Uses player-local volume
      * (per-player attenuation, 0..1) rather than touching the system
      * STREAM_ALARM volume so we don't fight the gradual-volume coroutine or
      * surprise the user post-call. Vibration is intentionally left alone —
      * tactile wake cues don't interrupt the call audio.
+     * The state also counts while no player exists yet: every player start
+     * reads it.
      */
     private fun applyCallStateMute(state: Int) {
-        if (!isPlaybackOwnerStillCurrent() || alarmPlayback == null) return
+        if (!isPlaybackOwnerStillCurrent()) return
         val onCall = state == TelephonyManager.CALL_STATE_OFFHOOK ||
             state == TelephonyManager.CALL_STATE_RINGING
         if (onCall && !callMutedAudio) {
