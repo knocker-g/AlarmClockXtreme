@@ -61,6 +61,8 @@ class QuickLastUsedDefaultsTest {
         db = Room.inMemoryDatabaseBuilder(context, AlarmDatabase::class.java)
             .allowMainThreadQueries()
             .build()
+        // Open it now. Otherwise the view model opens it in the background, and closing it at that moment deadlocks in Room.
+        db.openHelper.writableDatabase
         alarmDao = db.alarmDao()
         alarmRepo = AlarmRepository(db, alarmDao, db.alarmGroupDao())
         eventRepo = AlarmEventRepository(db.alarmEventDao())
