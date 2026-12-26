@@ -104,9 +104,11 @@ class AlarmReviewScreenTest {
     @Test
     fun openingAndClosing_changesNothing() {
         val id = rig.createBeforeLedger()
-        val before = rig.alarm(id) to rig.os()
+        // The app adds its own sample alarm (id 1) in the background, at any moment. The alarms of the test start at 90001.
+        fun reservations() = rig.os().filterKeys { it > 90_000L }
+        val before = rig.alarm(id) to reservations()
         repeat(3) { refresh() }
-        assertEquals(before, rig.alarm(id) to rig.os())
+        assertEquals(before, rig.alarm(id) to reservations())
         assertNull(rig.row(id))
     }
 
