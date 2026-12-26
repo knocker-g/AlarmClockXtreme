@@ -1,9 +1,14 @@
 package com.sysadmindoc.alarmclock.data.preferences
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Color
 import android.util.Log
 import androidx.annotation.VisibleForTesting
+import androidx.core.content.ContextCompat
+import androidx.core.os.UserManagerCompat
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
@@ -40,6 +45,8 @@ import java.io.IOException
 import java.util.Locale
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "alarm_settings")
 
@@ -432,7 +439,7 @@ class PreferencesManager @Inject constructor(
     @VisibleForTesting
     internal var testReadFaultInjector: (() -> Unit)? = null
 
-    val settings: Flow<AppSettings> = context.dataStore.data
+    private val storedSettings: Flow<AppSettings> = context.dataStore.data
         .onEach {
             lastReadFailed = false
             testReadFaultInjector?.invoke()
@@ -462,6 +469,42 @@ class PreferencesManager @Inject constructor(
                 hasLoadedSettings = true
             }
         }
+
+    /**
+     * The process can start before the first unlock after a reboot. The settings file cannot be seen then, and DataStore
+     * would take it for a new install and keep the defaults after the unlock too. So the store is not touched until the
+     * unlock; until then there are only defaults, which do not count as loaded.
+     */
+    val settings: Flow<AppSettings> = flow {
+        if (!UserManagerCompat.isUserUnlocked(context)) {
+            emit(emptyPreferences().toSettings().sanitized())
+            awaitUserUnlocked()
+        }
+        emitAll(storedSettings)
+    }
+
+    private suspend fun awaitUserUnlocked() {
+        val unlocked = CompletableDeferred<Unit>()
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                unlocked.complete(Unit)
+            }
+        }
+        ContextCompat.registerReceiver(
+            context, receiver, IntentFilter(Intent.ACTION_USER_UNLOCKED), ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+        try {
+            // The unlock may have come before the receiver.
+            if (!UserManagerCompat.isUserUnlocked(context)) unlocked.await()
+        } finally {
+            context.unregisterReceiver(receiver)
+        }
+    }
+
+    private suspend fun editStore(transform: suspend (MutablePreferences) -> Unit) {
+        if (!UserManagerCompat.isUserUnlocked(context)) throw IOException("Settings are locked until the first unlock")
+        context.dataStore.edit(transform)
+    }
 
     suspend fun getCurrentSettings(): AppSettings = settings.first()
 
@@ -623,7 +666,7 @@ class PreferencesManager @Inject constructor(
     private suspend fun updateActiveAlarmInternal(request: ActiveAlarmUpdateRequest) {
         try {
             var updateResult = ActiveAlarmUpdateResult.COMMITTED
-            context.dataStore.edit { prefs ->
+            editStore { prefs ->
                 testFaultInjector?.invoke()
                 val old = prefs.toSettings().sanitized()
 
@@ -640,11 +683,11 @@ class PreferencesManager @Inject constructor(
                 when (policyDecision) {
                     WriterPolicyDecision.REJECT_STALE -> {
                         updateResult = ActiveAlarmUpdateResult.REJECTED_STALE
-                        return@edit
+                        return@editStore
                     }
                     WriterPolicyDecision.IDEMPOTENT_NOOP -> {
                         updateResult = ActiveAlarmUpdateResult.IDEMPOTENT_NOOP
-                        return@edit
+                        return@editStore
                     }
                     WriterPolicyDecision.ALLOW_UPDATE -> {
                         // Proceed with edit
@@ -682,7 +725,7 @@ class PreferencesManager @Inject constructor(
     }
 
     suspend fun update(transform: (AppSettings) -> AppSettings) {
-        context.dataStore.edit { prefs ->
+        editStore { prefs ->
             val old = prefs.toSettings().sanitized()
             val new = transform(old).sanitized()
             prefs.applySettings(new)
@@ -795,7 +838,7 @@ class PreferencesManager @Inject constructor(
         volume: Int
     ) {
         try {
-            context.dataStore.edit { prefs ->
+            editStore { prefs ->
                 prefs[Keys.QUICK_DEFAULT_RINGTONE_URI] = ringtoneUri.trim()
                 prefs[Keys.QUICK_DEFAULT_VIBRATION_ENABLED] = vibrationEnabled
                 prefs[Keys.QUICK_DEFAULT_VOLUME] = volume.coerceIn(0, 100)
