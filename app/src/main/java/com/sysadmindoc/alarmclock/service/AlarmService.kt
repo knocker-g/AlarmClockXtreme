@@ -852,6 +852,10 @@ class AlarmService : Service() {
     private var challengeAudioDuckPercent: Int = 35
     @Volatile
     private var playbackRampGain: Float = 1f
+
+    /** The backup sound has started for this ringing: full volume, whatever the alarm volume or a running fade-in says. */
+    @Volatile
+    private var backupSoundEscalated: Boolean = false
     private var telephonyCallback: TelephonyCallback? = null
     @Suppress("DEPRECATION")
     private var legacyPhoneStateListener: PhoneStateListener? = null
@@ -2947,6 +2951,7 @@ class AlarmService : Service() {
         )
 
         currentAlarmVolume = alarm.volume
+        backupSoundEscalated = false
         val settings = preferencesManager.getCurrentSettings()
         if (currentGeneration()?.matches(startGen) != true) {
             Log.i(TAG, "Aborting startAlarm after settings fetch for $startGen: generation no longer current")
@@ -3507,6 +3512,7 @@ class AlarmService : Service() {
                     backupSoundOriginalAlarmVolume = audioManager.getStreamVolume(AudioManager.STREAM_ALARM)
                     backupSoundOriginalGeneration = startGen
                 }
+                backupSoundEscalated = true
                 audioManager.setStreamVolume(AudioManager.STREAM_ALARM, maxVol, 0)
                 recordIncidentAsync(
                     type = AlarmIncidentEvent.TYPE_AUDIO,
@@ -3517,7 +3523,6 @@ class AlarmService : Service() {
                     fireId = startGen.fireId,
                     scheduledAt = startGen.scheduledAt
                 )
-                playbackRampGain = 1f
                 applyPlaybackGain()
             }
         }
@@ -4103,13 +4108,7 @@ class AlarmService : Service() {
                 mediaItem = MediaItem.fromUri(radioUrl),
                 audioAttributes = AlarmAudioRouting.media3AlarmMusicAttributes(),
                 repeatMode = Player.REPEAT_MODE_OFF,
-                initialVolume = alarmPlaybackGain(
-                    callMuted = callMutedAudio,
-                    challengeDuckingActive = challengeAudioDuckingActive,
-                    challengeDuckPercent = challengeAudioDuckPercent,
-                    rampGain = 1f,
-                    alarmVolume = alarm.volume
-                ),
+                initialVolume = currentPlaybackGain(1f, alarm.volume),
                 onReady = {
                     if (playbackAuthority.shouldProcessCallback(currentGeneration(), attemptToken, alarmPlayback, playbackRef)) {
                         playbackStarted.set(true)
@@ -4189,17 +4188,8 @@ class AlarmService : Service() {
         val attemptToken = nextPlaybackToken(startGen)
         try {
             val fadeInMs = alarm.gradualVolumeSeconds * 1000L
-            val initialVolume = when {
-                fadeInMs > 0 -> 0f
-                else -> alarmPlaybackGain(
-                    callMuted = callMutedAudio,
-                    challengeDuckingActive = challengeAudioDuckingActive,
-                    challengeDuckPercent = challengeAudioDuckPercent,
-                    rampGain = 1f,
-                    alarmVolume = alarm.volume
-                )
-            }
             playbackRampGain = if (fadeInMs > 0) 0f else 1f
+            val initialVolume = currentPlaybackGain(playbackRampGain, alarm.volume)
             val playbackStarted = AtomicBoolean(false)
             val playback = createMedia3Playback(
                 mediaItem = MediaItem.fromUri(uri),
@@ -4584,7 +4574,8 @@ class AlarmService : Service() {
                 backupSoundOriginalGeneration = targetGen
             }
             val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_ALARM)
-            val targetVol = (maxVol * alarm.volume / 100f).toInt().coerceIn(1, maxVol)
+            val targetVol = if (backupSoundEscalated) maxVol
+                else (maxVol * alarm.volume / 100f).toInt().coerceIn(1, maxVol)
             audioManager.setStreamVolume(AudioManager.STREAM_ALARM, targetVol, 0)
         }.onFailure { error ->
             recordIncidentAsync(
@@ -4761,13 +4752,7 @@ class AlarmService : Service() {
                                 setConfiguredAlarmStreamVolume(alarm, attemptToken)
                             }
                             playbackRampGain = if (fadeInMs > 0) 0f else 1f
-                            val initialGain = alarmPlaybackGain(
-                                callMuted = callMutedAudio,
-                                challengeDuckingActive = challengeAudioDuckingActive,
-                                challengeDuckPercent = challengeAudioDuckPercent,
-                                rampGain = playbackRampGain,
-                                alarmVolume = alarm.volume
-                            )
+                            val initialGain = currentPlaybackGain(playbackRampGain, alarm.volume)
                             mp.setVolume(initialGain, initialGain)
                             mp.start()
                             updateAlarmMediaSessionState(PlaybackState.STATE_PLAYING)
@@ -4883,13 +4868,7 @@ class AlarmService : Service() {
                                     setConfiguredAlarmStreamVolume(alarm, fallbackToken)
                                 }
                                 playbackRampGain = 1f
-                                val gain = alarmPlaybackGain(
-                                    callMuted = callMutedAudio,
-                                    challengeDuckingActive = challengeAudioDuckingActive,
-                                    challengeDuckPercent = challengeAudioDuckPercent,
-                                    rampGain = playbackRampGain,
-                                    alarmVolume = alarm.volume
-                                )
+                                val gain = currentPlaybackGain(playbackRampGain, alarm.volume)
                                 mp.setVolume(gain, gain)
                                 mp.start()
                                 updateAlarmMediaSessionState(PlaybackState.STATE_PLAYING)
@@ -7382,6 +7361,7 @@ class AlarmService : Service() {
         currentClaimNonce = incomingClaimNonce
         currentUnlockedClaimNonce = incomingUnlockedClaimNonce
         currentAlarmVolume = alarm.volume
+        backupSoundEscalated = false
         clearUiSuppressionForNewStart(startGen)
         recordIncidentAsync(
             type = AlarmIncidentEvent.TYPE_FOREGROUND_SERVICE,
@@ -7763,6 +7743,7 @@ class AlarmService : Service() {
         currentClaimNonce = null
         currentUnlockedClaimNonce = null
         currentAlarmVolume = alarm.volume
+        backupSoundEscalated = false
         clearUiSuppressionForNewStart(promotedGen)
 
         activateAlarmMediaSession("LIFO_PROMOTE")
@@ -10561,6 +10542,7 @@ class AlarmService : Service() {
         challengeAudioDuckingActive = false
         challengeAudioDuckPercent = 35
         playbackRampGain = 1f
+        backupSoundEscalated = false
     }
 
     /**
@@ -10651,14 +10633,17 @@ class AlarmService : Service() {
         }
     }
 
+    /** Muting during a call and ducking for a challenge also apply to the backup sound. */
+    private fun currentPlaybackGain(rampGain: Float, alarmVolume: Int): Float = alarmPlaybackGain(
+        callMuted = callMutedAudio,
+        challengeDuckingActive = challengeAudioDuckingActive,
+        challengeDuckPercent = challengeAudioDuckPercent,
+        rampGain = if (backupSoundEscalated) 1f else rampGain,
+        alarmVolume = if (backupSoundEscalated) 100 else alarmVolume
+    )
+
     private fun applyPlaybackGain() {
-        val gain = alarmPlaybackGain(
-            callMuted = callMutedAudio,
-            challengeDuckingActive = challengeAudioDuckingActive,
-            challengeDuckPercent = challengeAudioDuckPercent,
-            rampGain = playbackRampGain,
-            alarmVolume = currentAlarmVolume
-        )
+        val gain = currentPlaybackGain(playbackRampGain, currentAlarmVolume)
         try { alarmPlayback?.setVolume(gain, gain) } catch (_: Exception) {}
     }
 
