@@ -80,6 +80,7 @@ class AlarmPreviewVolumeTest {
 
     @After
     fun tearDown() {
+        AlarmPreviewVolume.end(context)
         controller.destroy()
         db.close()
         reset()
@@ -132,22 +133,48 @@ class AlarmPreviewVolumeTest {
             .invoke(service, AlarmGeneration(id, at, AlarmFireDismissContract.fireId(id, at)))
     }
 
-    @Test
-    fun preview_usesTheStepOfTheAlarm_andPutsTheOldOneBack() {
-        var id = 10L
-        for (volume in listOf(5, 50, 100)) for (before in listOf(1, maxStep)) {
-            id++
-            audio.setStreamVolume(AudioManager.STREAM_ALARM, before, 0)
-            ring(alarm(id).copy(volume = volume), id * 1_000_000L)
-            val ofTheAlarm = step()
+    /** The step the phone uses for the alarm itself. */
+    private fun stepOfAlarm(id: Long, volume: Int): Int {
+        ring(alarm(id).copy(volume = volume), id * 1_000_000L)
+        return step().also {
             stop(id, id * 1_000_000L)
             reset()
-            assertEquals(before, step())
+        }
+    }
 
-            AlarmPreviewVolume.begin(context, volume)
-            assertEquals("$volume % from step $before", ofTheAlarm, step())
+    /** 10 dB for each step. */
+    private val tenDb: (AudioManager, Int) -> Float = { _, step -> 10f * (step - maxStep) }
+
+    @Test
+    fun phoneLouderThanTheAlarm_isNeverTurnedDown_thePlayerIs() {
+        audio.setStreamVolume(AudioManager.STREAM_ALARM, maxStep, 0)
+        for ((id, volume) in listOf(11L to 5, 12L to 50, 13L to 100)) {
+            val down = maxStep - stepOfAlarm(id, volume)
+            val gain = AlarmPreviewVolume.begin(context, volume, tenDb)
+            // A process that ends here leaves the phone as it was.
+            assertEquals("$volume %", maxStep, step())
+            assertEquals("$volume %", Math.pow(10.0, -down / 2.0).toFloat(), gain, 0.0001f)
             AlarmPreviewVolume.end(context)
-            assertEquals(before, step())
+            assertEquals(maxStep, step())
+        }
+    }
+
+    @Test
+    fun phoneQuieterThanTheAlarm_isTurnedUpForThePreviewOnly() {
+        audio.setStreamVolume(AudioManager.STREAM_ALARM, 1, 0)
+        val ofTheAlarm = stepOfAlarm(14L, 100)
+        assertEquals(1f, AlarmPreviewVolume.begin(context, 100, tenDb), 0f)
+        assertEquals(ofTheAlarm, step())
+        AlarmPreviewVolume.end(context)
+        assertEquals(1, step())
+    }
+
+    @Test
+    fun unknownLoudness_leavesThePhoneAlone() {
+        audio.setStreamVolume(AudioManager.STREAM_ALARM, maxStep, 0)
+        for (db in listOf(Float.NaN, Float.NEGATIVE_INFINITY)) {
+            assertEquals(1f, AlarmPreviewVolume.begin(context, 5, { _, _ -> db }), 0f)
+            assertEquals(maxStep, step())
         }
     }
 

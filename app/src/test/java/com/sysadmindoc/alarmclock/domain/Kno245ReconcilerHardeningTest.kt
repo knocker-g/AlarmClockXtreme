@@ -878,9 +878,10 @@ class Kno245ReconcilerHardeningTest {
         val rig = LostReservationRig(daily = true)
         sql("UPDATE schedule_authority SET desiredTriggerMillis = 0, actionKey = NULL WHERE alarmId = 201")
         val edited = rig.target + 60_000L
+        val editedAt = java.time.Instant.ofEpochMilli(edited).atZone(java.time.ZoneId.systemDefault())
         rig.scheduler.testOnPreOsRegistrationBarrier = { _, _ ->
             rig.scheduler.testOnPreOsRegistrationBarrier = null
-            runBlocking { alarmRepository.update(alarm201().copy(minute = (alarm201().minute + 1) % 60, nextTriggerTime = edited)) }
+            runBlocking { alarmRepository.update(alarm201().copy(hour = editedAt.hour, minute = editedAt.minute, nextTriggerTime = edited)) }
         }
         rig.boot()
         assertEquals(edited, alarm201().nextTriggerTime)
