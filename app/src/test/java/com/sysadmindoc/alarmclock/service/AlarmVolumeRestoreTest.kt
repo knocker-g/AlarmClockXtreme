@@ -1,8 +1,10 @@
 package com.sysadmindoc.alarmclock.service
 
 import android.Manifest
+import android.app.Activity
 import android.app.Application
 import android.content.Context
+import android.content.ContextWrapper
 import android.media.AudioManager
 import android.os.Looper
 import android.os.UserManager
@@ -94,6 +96,7 @@ class AlarmVolumeRestoreTest {
         AlarmService.clearUiGuardsForTesting()
         AlarmServiceCallbackPolicy.resetState()
         AlarmFullScreenFallback.clearForTesting()
+        newProcess()
     }
 
     private fun field(name: String) = AlarmService::class.java.getDeclaredField(name).apply { isAccessible = true }
@@ -113,7 +116,7 @@ class AlarmVolumeRestoreTest {
         ringtoneUri = "silent", vibrationEnabled = false // the test puts its own player in place of the sound
     )
 
-    private fun ring(alarm: Alarm, at: Long): RecordingPlayer = runBlocking {
+    private fun ring(alarm: Alarm, at: Long, ownStep: Boolean = true): RecordingPlayer = runBlocking {
         service.repository.save(alarm)
         val started = CompletableDeferred<Unit>()
         service.testStartAlarmCompletionLatch = started
@@ -125,7 +128,7 @@ class AlarmVolumeRestoreTest {
                 yield()
             }
         }
-        RecordingPlayer().also { field("alarmPlayback").set(service, it); setStep(alarm); applyGain() }
+        RecordingPlayer().also { field("alarmPlayback").set(service, it); if (ownStep) setStep(alarm); applyGain() }
     }
 
     private fun step() = audio.getStreamVolume(AudioManager.STREAM_ALARM)
@@ -136,8 +139,23 @@ class AlarmVolumeRestoreTest {
             .invoke(service, AlarmGeneration(id, at, AlarmFireDismissContract.fireId(id, at)))
     }
 
-    /** Nothing the ended process had in memory takes part. */
-    private fun startProcess() = AlarmVolumeRestore.onProcessStart(context)
+    /** A new process: nothing the ended one had in memory is left. */
+    private fun startProcess(from: Context = context) {
+        newProcess()
+        AlarmVolumeRestore.putBack(from)
+    }
+
+    private fun newProcess() = AlarmVolumeRestore::class.java.getDeclaredField("inUse")
+        .apply { isAccessible = true }.setBoolean(null, false)
+
+    /** Android 17 ignores a volume change from the background. */
+    private val background = object : ContextWrapper(context) {
+        override fun getSystemService(name: String): Any? =
+            if (name != AUDIO_SERVICE) super.getSystemService(name) else mockk<AudioManager>(relaxed = true) {
+                every { getStreamVolume(AudioManager.STREAM_ALARM) } answers { step() }
+                every { getStreamMaxVolume(AudioManager.STREAM_ALARM) } returns maxStep
+            }
+    }
 
     private fun userSets(step: Int) = audio.setStreamVolume(AudioManager.STREAM_ALARM, step, 0)
 
@@ -168,6 +186,38 @@ class AlarmVolumeRestoreTest {
     }
 
     @Test
+    fun changeIgnoredInTheBackground_isMadeWhenAScreenOpens() {
+        userSets(6)
+        ring(alarm(5L), 1_000_000L)
+        startProcess(from = background)
+        assertEquals(1, step())
+
+        Robolectric.buildActivity(Activity::class.java).setup().use { assertEquals(6, step()) }
+    }
+
+    @Test
+    fun changeIgnoredInTheBackground_isMadeBeforeTheNextAlarmRings() {
+        userSets(6)
+        ring(alarm(6L), 1_000_000L)
+        startProcess(from = background)
+        assertEquals(1, step())
+        reset()
+
+        // This alarm follows the volume of the phone.
+        ring(alarm(7L).copy(overrideSystemVolume = false), 2_000_000L, ownStep = false)
+
+        assertEquals(6, step())
+    }
+
+    @Test
+    fun screenOpenedWhileTheAlarmRings_leavesItsVolumeAlone() {
+        userSets(6)
+        ring(alarm(8L), 1_000_000L)
+        AlarmVolumeRestore.putBack(context)
+        assertEquals(1, step())
+    }
+
+    @Test
     fun volumeChangedByTheUserSinceThen_stays() {
         userSets(6)
         ring(alarm(3L), 1_000_000L)
@@ -195,6 +245,7 @@ class AlarmVolumeRestoreTest {
     fun theAppPutsTheVolumeBack_evenBeforeTheFirstUnlock() {
         userSets(1)
         AlarmVolumeRestore.remember(context, original = 6, set = 1)
+        newProcess()
         val users = shadowOf(context.getSystemService(UserManager::class.java))
         users.setUserUnlocked(false)
         try {

@@ -3923,7 +3923,7 @@ class AlarmService : Service() {
                 originalVolume.coerceIn(0, maxVol),
                 0
             )
-            AlarmVolumeRestore.forget(this)
+            AlarmVolumeRestore.finished(this)
             recordIncidentAsync(
                 type = AlarmIncidentEvent.TYPE_AUDIO,
                 status = AlarmIncidentEvent.STATUS_SUCCEEDED,
@@ -3943,6 +3943,7 @@ class AlarmService : Service() {
     private fun startAudio(alarm: Alarm, startGen: AlarmGeneration) {
         recordPlaybackState(PlaybackLifecycleState.PLAYBACK_ACTIVE)
         testAudioStarted.set(true)
+        AlarmVolumeRestore.putBack(this)
         // Silent mode - skip audio entirely
         if (alarm.ringtoneUri == "silent" || AlarmHapticController.usesMutedAlarmAudio(alarm)) {
             recordIncidentAsync(
