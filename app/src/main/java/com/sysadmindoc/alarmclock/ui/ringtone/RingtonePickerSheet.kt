@@ -263,7 +263,10 @@ fun RingtonePickerSheet(
             player.setVolume(gain, gain)
             player.isLooping = false
             player.setOnPreparedListener {
-                if (overrideSystemVolume) AlarmPreviewVolume.begin(context, previewVolume)
+                if (overrideSystemVolume) {
+                    val asLoudAsTheAlarm = gain * AlarmPreviewVolume.begin(context, previewVolume)
+                    it.setVolume(asLoudAsTheAlarm, asLoudAsTheAlarm)
+                }
                 it.start()
             }
             player.setOnErrorListener { _, _, _ ->
