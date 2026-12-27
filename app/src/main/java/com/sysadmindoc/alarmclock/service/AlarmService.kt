@@ -3512,6 +3512,7 @@ class AlarmService : Service() {
                     backupSoundOriginalGeneration = startGen
                 }
                 backupSoundEscalated = true
+                backupSoundOriginalAlarmVolume?.let { AlarmVolumeRestore.remember(this@AlarmService, it, maxVol) }
                 audioManager.setStreamVolume(AudioManager.STREAM_ALARM, maxVol, 0)
                 recordIncidentAsync(
                     type = AlarmIncidentEvent.TYPE_AUDIO,
@@ -3922,6 +3923,7 @@ class AlarmService : Service() {
                 originalVolume.coerceIn(0, maxVol),
                 0
             )
+            AlarmVolumeRestore.finished(this)
             recordIncidentAsync(
                 type = AlarmIncidentEvent.TYPE_AUDIO,
                 status = AlarmIncidentEvent.STATUS_SUCCEEDED,
@@ -3941,6 +3943,7 @@ class AlarmService : Service() {
     private fun startAudio(alarm: Alarm, startGen: AlarmGeneration) {
         recordPlaybackState(PlaybackLifecycleState.PLAYBACK_ACTIVE)
         testAudioStarted.set(true)
+        AlarmVolumeRestore.putBack(this)
         // Silent mode - skip audio entirely
         if (alarm.ringtoneUri == "silent" || AlarmHapticController.usesMutedAlarmAudio(alarm)) {
             recordIncidentAsync(
@@ -4575,6 +4578,7 @@ class AlarmService : Service() {
             val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_ALARM)
             val targetVol = if (backupSoundEscalated) maxVol
                 else alarmStreamStep(maxVol, alarm.volume)
+            backupSoundOriginalAlarmVolume?.let { AlarmVolumeRestore.remember(this, it, targetVol) }
             audioManager.setStreamVolume(AudioManager.STREAM_ALARM, targetVol, 0)
         }.onFailure { error ->
             recordIncidentAsync(
