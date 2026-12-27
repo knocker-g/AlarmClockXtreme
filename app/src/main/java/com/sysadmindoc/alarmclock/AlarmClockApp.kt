@@ -19,6 +19,7 @@ import com.sysadmindoc.alarmclock.data.local.DatabaseCompatibilityStatus
 import com.sysadmindoc.alarmclock.data.preferences.PreferencesManager
 import com.sysadmindoc.alarmclock.receiver.MissedAlarmUnlockReceiver
 import com.sysadmindoc.alarmclock.service.AlarmService
+import com.sysadmindoc.alarmclock.service.AlarmVolumeRestore
 import com.sysadmindoc.alarmclock.service.NextAlarmNotifier
 import com.sysadmindoc.alarmclock.service.YouTubeDownloadInitializer
 import com.sysadmindoc.alarmclock.util.ReliabilityDoctor
@@ -83,6 +84,7 @@ class AlarmClockApp : Application(), Configuration.Provider {
 
     override fun onCreate() {
         super.onCreate()
+        AlarmVolumeRestore.onProcessStart(this)
 
         if (!isUserUnlocked()) {
             registerPostUnlockInitializer()
