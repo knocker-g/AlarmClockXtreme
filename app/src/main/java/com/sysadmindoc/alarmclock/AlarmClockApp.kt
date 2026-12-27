@@ -1,10 +1,12 @@
 package com.sysadmindoc.alarmclock
 
+import android.app.Activity
 import android.app.Application
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.os.Bundle
 import android.os.UserManager
 import android.util.Log
 import androidx.core.content.ContextCompat
@@ -19,6 +21,7 @@ import com.sysadmindoc.alarmclock.data.local.DatabaseCompatibilityStatus
 import com.sysadmindoc.alarmclock.data.preferences.PreferencesManager
 import com.sysadmindoc.alarmclock.receiver.MissedAlarmUnlockReceiver
 import com.sysadmindoc.alarmclock.service.AlarmService
+import com.sysadmindoc.alarmclock.service.AlarmVolumeRestore
 import com.sysadmindoc.alarmclock.service.NextAlarmNotifier
 import com.sysadmindoc.alarmclock.service.YouTubeDownloadInitializer
 import com.sysadmindoc.alarmclock.util.ReliabilityDoctor
@@ -83,6 +86,16 @@ class AlarmClockApp : Application(), Configuration.Provider {
 
     override fun onCreate() {
         super.onCreate()
+        AlarmVolumeRestore.putBack(this)
+        registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
+            override fun onActivityResumed(activity: Activity) = AlarmVolumeRestore.putBack(activity)
+            override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
+            override fun onActivityStarted(activity: Activity) = Unit
+            override fun onActivityPaused(activity: Activity) = Unit
+            override fun onActivityStopped(activity: Activity) = Unit
+            override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+            override fun onActivityDestroyed(activity: Activity) = Unit
+        })
 
         if (!isUserUnlocked()) {
             registerPostUnlockInitializer()
