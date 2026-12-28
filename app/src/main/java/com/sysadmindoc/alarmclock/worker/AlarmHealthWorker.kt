@@ -40,11 +40,15 @@ class AlarmHealthWorker @AssistedInject constructor(
     private val alarmRepository: AlarmRepository,
     private val alarmScheduler: AlarmScheduler,
     private val scheduleAuthorityReconciler: ScheduleAuthorityReconciler,
-    private val routeAuthority: com.sysadmindoc.alarmclock.domain.ProductionSchedulingRouteAuthority = com.sysadmindoc.alarmclock.domain.ProductionSchedulingRouteAuthority()
+    private val routeAuthority: com.sysadmindoc.alarmclock.domain.ProductionSchedulingRouteAuthority = com.sysadmindoc.alarmclock.domain.ProductionSchedulingRouteAuthority(),
+    private val cutoverAssessor: com.sysadmindoc.alarmclock.domain.ScheduleAuthorityPreflightAssessor? = null
 ) : CoroutineWorker(context, workerParams) {
 
     override suspend fun doWork(): Result =
-        checkHealth().also { if (it == Result.failure()) ReservationAlertNotifier.announce(applicationContext) }
+        checkHealth().also {
+            if (it == Result.failure()) ReservationAlertNotifier.announce(applicationContext)
+            com.sysadmindoc.alarmclock.domain.OwnerRouteAdmission.review(applicationContext, routeAuthority, cutoverAssessor)
+        }
 
     private suspend fun checkHealth(): Result {
         val skipReschedule = inputData.getBoolean(KEY_SKIP_RESCHEDULE, false)

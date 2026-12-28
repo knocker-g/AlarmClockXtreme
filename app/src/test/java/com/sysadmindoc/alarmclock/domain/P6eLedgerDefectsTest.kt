@@ -40,7 +40,7 @@ class P6eLedgerDefectsTest {
             assertEquals("$what: ledger target", rig.alarm(id).nextTriggerTime, rig.row(id)!!.desiredTriggerMillis)
             assertEquals("$what: one OS reservation", listOf(rig.alarm(id).nextTriggerTime), rig.os()[id])
         }
-        assertEquals("The fixed production answer", false, report.cutoverReady)
+        assertEquals("$what: nothing else is open", emptyList<String>(), report.blockerReasons)
     }
 
     @Test

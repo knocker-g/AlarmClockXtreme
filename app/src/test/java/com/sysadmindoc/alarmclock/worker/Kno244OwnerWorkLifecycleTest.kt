@@ -465,6 +465,11 @@ class Kno244OwnerWorkLifecycleTest {
             .build()
         wm.enqueueUniqueWork(expectedName, ExistingWorkPolicy.REPLACE, preExisting).result.get()
 
+        // The settled SET left its reservation with the OS; without one a duplicate is a failed registration.
+        android.app.PendingIntent.getBroadcast(
+            context, 42, android.content.Intent(context, com.sysadmindoc.alarmclock.receiver.AlarmReceiver::class.java)
+                .setAction("com.sysadmindoc.alarmclock.ALARM_FIRE"), android.app.PendingIntent.FLAG_IMMUTABLE
+        )
         // Same desiredTriggerMillis on already-SETTLED authority triggers OwnerResult.DuplicateIgnored
         val outcome = scheduler.schedule(alarm)
         assertTrue("Expected Armed outcome on DuplicateIgnored, got $outcome", outcome is ScheduleOutcome.Armed)

@@ -111,7 +111,8 @@ class BootRescheduleWorker @AssistedInject constructor(
     private val alarmSessionRuntimeBridge: AlarmSessionRuntimeBridge? = null,
     private val scheduleAuthorityOwnerProvider: javax.inject.Provider<ScheduleAuthorityOwner>? = null,
     private val restoreJournalCoordinator: RestoreJournalCoordinator? = null,
-    private val preferencesManager: PreferencesManager? = null
+    private val preferencesManager: PreferencesManager? = null,
+    private val cutoverAssessor: com.sysadmindoc.alarmclock.domain.ScheduleAuthorityPreflightAssessor? = null
 ) : CoroutineWorker(context, workerParams) {
 
     internal enum class CanonicalRecoveryStep {
@@ -440,7 +441,7 @@ class BootRescheduleWorker @AssistedInject constructor(
             } else {
                 upcomingCoordinator?.reconcileAll()
                 Result.success()
-            }
+            }.also { com.sysadmindoc.alarmclock.domain.OwnerRouteAdmission.review(applicationContext, routeAuthority, cutoverAssessor) }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
