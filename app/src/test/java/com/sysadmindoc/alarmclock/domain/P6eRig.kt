@@ -34,7 +34,7 @@ import org.robolectric.Shadows.shadowOf
  * The real repository, scheduler, Owner, reconciler and assessor over one in-memory database, with a route that can
  * be switched. No local incarnation marker exists, as on every installation.
  */
-internal class P6eRig(val context: Context, @Volatile var ownerActive: Boolean = false, onDisk: String? = null, private val projects: Boolean = false) {
+internal class P6eRig(val context: Context, @Volatile var ownerActive: Boolean = false, onDisk: String? = null, private val projects: Boolean = false, realRoute: ProductionSchedulingRouteAuthority? = null) {
     val db = (if (onDisk == null) Room.inMemoryDatabaseBuilder(context, AlarmDatabase::class.java) else
         Room.databaseBuilder(context, AlarmDatabase::class.java, onDisk).setJournalMode(androidx.room.RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING))
         .allowMainThreadQueries().build()
@@ -46,13 +46,13 @@ internal class P6eRig(val context: Context, @Volatile var ownerActive: Boolean =
         coEvery { it.getCurrentSettings() } answers { settings }
         every { it.getCachedSettings() } answers { settings }
     }
-    private val route = mockk<ProductionSchedulingRouteAuthority>(relaxed = true).also {
+    private val route = realRoute ?: mockk<ProductionSchedulingRouteAuthority>(relaxed = true).also {
         every { it.isOwnerRouteActive() } answers { ownerActive }
         every { it.currentRoute } answers {
             if (ownerActive) ProductionSchedulingRoute.OWNER_EXCLUSIVE else ProductionSchedulingRoute.LEGACY_ONLY
         }
     }
-    private val holidays = mockk<HolidayRepository>(relaxed = true).also {
+    val holidays = mockk<HolidayRepository>(relaxed = true).also {
         coEvery { it.isHoliday(any()) } returns false
     }
     private val projector = if (projects) Provider {
@@ -79,7 +79,7 @@ internal class P6eRig(val context: Context, @Volatile var ownerActive: Boolean =
         coEvery { it.readLocalEvidence() } returns LocalEvidenceReadResult.Success(MarkerState.ABSENT, null, CompletionState.UNKNOWN)
     }
     val assessor = ScheduleAuthorityPreflightAssessor(
-        repository, db.scheduleAuthorityDao(), db.durableOperationIntentDao(), noMarker, prefs, db.scheduleExceptionDao(), null
+        repository, db.scheduleAuthorityDao(), db.durableOperationIntentDao(), noMarker, prefs, db.scheduleExceptionDao(), Provider { owner }, context, db, holidays
     )
 
     init {

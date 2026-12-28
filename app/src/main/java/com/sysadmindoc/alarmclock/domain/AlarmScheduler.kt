@@ -510,6 +510,12 @@ class AlarmScheduler @Inject constructor(
         private fun storedZone(context: Context, key: String): ZoneId? =
             zonePrefs(context).getString(key, null)?.let { runCatching { ZoneId.of(it) }.getOrNull() }
 
+        internal fun isZoneChangePending(context: Context): Boolean = synchronized(zoneLock) {
+            val prefs = zonePrefs(context)
+            prefs.getInt(KEY_ZONE_CHANGES_SEEN, 0) != prefs.getInt(KEY_ZONE_CHANGES_DONE, 0) ||
+                storedZone(context, KEY_ZONE_APPLIED) != ZoneId.systemDefault()
+        }
+
         private fun instantOf(date: LocalDate, time: java.time.LocalTime, zone: ZoneId): Long =
             com.sysadmindoc.alarmclock.domain.projection.UpcomingScheduleProjector
                 .resolveZonedDateTime(date, time, zone).toInstant().toEpochMilli()
@@ -1183,7 +1189,11 @@ class AlarmScheduler @Inject constructor(
     ): T = ScheduleAuthorityOwner.withAuthenticatedRecoveryGate(
         context = context,
         onBlocked = onBlocked,
-        block = block
+        block = {
+            // A change after the check makes its result one of the past.
+            OwnerRouteAdmission.withdraw(context)
+            block()
+        }
     )
 
     private fun mainSlotMutex(alarmId: Long): Mutex {
@@ -1688,11 +1698,7 @@ class AlarmScheduler @Inject constructor(
             .filter { Instant.ofEpochMilli(at).atOffset(it).toLocalTime() == time }.singleOrNull()
 
     /** True while stored times may still belong to a zone that the device has left; read-only form of [beginZonePass]. */
-    private fun zoneChangePending(): Boolean = synchronized(zoneLock) {
-        val prefs = zonePrefs(context)
-        prefs.getInt(KEY_ZONE_CHANGES_SEEN, 0) != prefs.getInt(KEY_ZONE_CHANGES_DONE, 0) ||
-            storedZone(context, KEY_ZONE_APPLIED) != ZoneId.systemDefault()
-    }
+    private fun zoneChangePending(): Boolean = isZoneChangePending(context)
 
     /**
      * Until the recovery work has run after a zone change or an app update, AlarmManager may still deliver a time of
@@ -4273,8 +4279,12 @@ class AlarmScheduler @Inject constructor(
                 onAccepted(ownerRes.revision)
                 freshOsRegistration = true
                 true
+            } else if (!reasserting && ownerRes is OwnerResult.DuplicateIgnored) {
+                // A duplicate only says that this SET was accepted once. Without the PendingIntent the OS cannot hold it
+                // any more, so this is a failed registration: it is reported, and a recovery run applies the SET again.
+                hasOrdinaryReservation(context, alarmId)
             } else {
-                !reasserting && ownerRes is OwnerResult.DuplicateIgnored
+                false
             }
         } else {
             val restoreEpoch = expectedRestoreEpoch ?: (currentRestoreEpochOrNull() ?: 0L)

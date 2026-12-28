@@ -83,6 +83,7 @@ class ScheduleAuthorityPreflightAssessorTest {
         AlarmService.activeAlarm.set(null)
 
         coEvery { preferencesManager.getCurrentSettings() } returns AppSettings()
+        coEvery { preferencesManager.hasSettingsReadError } returns false
         coEvery { localReader.readLocalEvidence() } returns LocalEvidenceReadResult.Success(
             localState = MarkerState.PRESENT_VALID,
             localId = "token-verified-42",
@@ -96,7 +97,10 @@ class ScheduleAuthorityPreflightAssessorTest {
             localReader = localReader,
             preferencesManager = preferencesManager,
             exceptionDao = database.scheduleExceptionDao(),
-            scheduleAuthorityOwnerProvider = null // Nullable provider represents legacy bypasses reachable
+            scheduleAuthorityOwnerProvider = null, // Nullable provider represents legacy bypasses reachable
+            context = context,
+            database = database,
+            holidayRepository = mockk(relaxed = true)
         )
     }
 

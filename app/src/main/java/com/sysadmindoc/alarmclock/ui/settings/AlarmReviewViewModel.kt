@@ -117,7 +117,9 @@ class AlarmReviewViewModel @Inject constructor(
 
     private suspend fun load() {
         try {
-            val reviews = assessor.assessCutoverReadiness().reviews
+            val report = assessor.assessCutoverReadiness()
+            check(report.evidenceReadable) { "The alarms could not be read" }
+            val reviews = report.reviews
             val is24Hour = preferencesManager.getCurrentSettings().is24HourFormat
             _state.update { state ->
                 state.copy(
