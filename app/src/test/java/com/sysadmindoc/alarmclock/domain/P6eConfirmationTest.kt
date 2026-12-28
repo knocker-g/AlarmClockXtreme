@@ -90,7 +90,8 @@ class P6eConfirmationTest {
         assertEquals(ConfirmAlarmResult.CONFIRMED, confirm(shown(id)))
         assertEquals("Id, generation, definition and next time stay", before, rig.alarm(id))
         assertInOrder(id)
-        assertFalse("Checked alarms never open the route by themselves", rig.report().cutoverReady)
+        assertTrue("Every alarm is checked", rig.report().cutoverReady)
+        assertFalse("That never opens the route by itself", ProductionSchedulingRouteAuthority().isOwnerRouteActive())
 
         rig.ownerActive = true
         rig.loseOsReservations()
