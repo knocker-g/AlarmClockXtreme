@@ -26,6 +26,7 @@ import com.sysadmindoc.alarmclock.directboot.DirectBootUnlockReceiver
 import com.sysadmindoc.alarmclock.directboot.QueueStorageState
 import com.sysadmindoc.alarmclock.domain.evaluator.HolidayPolicy
 import com.sysadmindoc.alarmclock.domain.evaluator.MAX_HOLIDAY_EVALUATION_WINDOW_DAYS
+import com.sysadmindoc.alarmclock.domain.evaluator.OccurrenceDecision
 import com.sysadmindoc.alarmclock.domain.evaluator.ScheduleOccurrenceEvaluator
 import com.sysadmindoc.alarmclock.domain.evaluator.asLocalHolidayClassifier
 import com.sysadmindoc.alarmclock.service.AlarmService
@@ -520,10 +521,11 @@ class ScheduleAuthorityPreflightAssessor @Inject constructor(
             if (sanitized.canonicalHolidayPolicy() != HolidayPolicy.FOLLOW_BASE || exceptions.isNotEmpty()) {
                 val today = Instant.ofEpochMilli(now).atZone(zone).toLocalDate()
                 val window = holidayRepository.captureAuthorityWindow(today, today.plusDays(MAX_HOLIDAY_EVALUATION_WINDOW_DAYS - 1L))
-                return ScheduleOccurrenceEvaluator(calculator).evaluateWithHolidayClassifier(
+                val next = ScheduleOccurrenceEvaluator(calculator).evaluateWithHolidayClassifier(
                     alarm = sanitized, fromEpochMs = now, holidayClassifier = window.asLocalHolidayClassifier(), exceptions = exceptions,
                     evaluationZoneId = zone, allowHidePersonalRuntimeFeatures = true
-                ) != null
+                )
+                return next?.decision == OccurrenceDecision.NORMAL_TRIGGER || next?.decision == OccurrenceDecision.TIME_OVERRIDDEN
             }
             return calculator.calculate(sanitized) > now
         }
