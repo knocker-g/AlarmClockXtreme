@@ -142,6 +142,13 @@ class AlarmPreviewVolumeTest {
         }
     }
 
+    /** A new process: nothing the ended one had in memory is left. */
+    private fun startProcess() {
+        AlarmPreviewVolume::class.java.getDeclaredField("original").apply { isAccessible = true }.set(null, null)
+        AlarmVolumeRestore::class.java.getDeclaredField("inUse").apply { isAccessible = true }.setBoolean(null, false)
+        AlarmVolumeRestore.putBack(context)
+    }
+
     /** 10 dB for each step. */
     private val tenDb: (AudioManager, Int) -> Float = { _, step -> 10f * (step - maxStep) }
 
@@ -207,5 +214,52 @@ class AlarmPreviewVolumeTest {
         audio.setStreamVolume(AudioManager.STREAM_ALARM, 4, 0)
         AlarmPreviewVolume.end(context)
         assertEquals(4, step())
+    }
+
+    @Test
+    fun processEndsWhileThePreviewIsTurnedUp_theNextStartPutsTheVolumeBack() {
+        audio.setStreamVolume(AudioManager.STREAM_ALARM, 1, 0)
+        AlarmPreviewVolume.begin(context, 100)
+        assertEquals(maxStep, step())
+
+        startProcess()
+
+        assertEquals(1, step())
+        audio.setStreamVolume(AudioManager.STREAM_ALARM, maxStep, 0)
+        startProcess()
+        assertEquals("Only once", maxStep, step())
+    }
+
+    @Test
+    fun screenResumedDuringThePreview_leavesItsVolumeAlone() {
+        audio.setStreamVolume(AudioManager.STREAM_ALARM, 1, 0)
+        AlarmPreviewVolume.begin(context, 100)
+        AlarmVolumeRestore.putBack(context)
+        assertEquals(maxStep, step())
+    }
+
+    @Test
+    fun previewThatEndedNormally_leavesNothingToPutBack() {
+        audio.setStreamVolume(AudioManager.STREAM_ALARM, 1, 0)
+        AlarmPreviewVolume.begin(context, 100)
+        AlarmPreviewVolume.end(context)
+        audio.setStreamVolume(AudioManager.STREAM_ALARM, maxStep, 0)
+
+        startProcess()
+
+        assertEquals(maxStep, step())
+    }
+
+    @Test
+    fun processEndsInAnAlarmThatStartedDuringAPreview_theStepOfTheUserComesBack() {
+        audio.setStreamVolume(AudioManager.STREAM_ALARM, 3, 0)
+        AlarmPreviewVolume.begin(context, 100)
+        ring(alarm(4L), 1_000_000L)
+        AlarmPreviewVolume.end(context)
+        assertEquals(1, step())
+
+        startProcess()
+
+        assertEquals(3, step())
     }
 }

@@ -14,7 +14,8 @@ internal fun alarmStreamStep(maxStep: Int, alarmVolume: Int): Int =
 /**
  * A tone preview is as loud as the alarm. It never turns the phone down: if the process ended meanwhile, every later
  * alarm would stay quiet. The player makes up for a phone that is louder. Only a phone that is quieter than the alarm is
- * turned up for the preview and back afterwards; an alarm that starts meanwhile takes that step over and puts it back itself.
+ * turned up for the preview and back afterwards, by [AlarmVolumeRestore] if the process ended meanwhile; an alarm that
+ * starts meanwhile takes that step over and puts it back itself.
  */
 internal object AlarmPreviewVolume {
     private var original: Int? = null
@@ -37,9 +38,10 @@ internal object AlarmPreviewVolume {
                 return if (gain > 0f && gain <= 1f) gain else 1f
             }
             if (before < step) {
-                audio.setStreamVolume(AudioManager.STREAM_ALARM, step, 0)
                 original = before
                 set = step
+                AlarmVolumeRestore.remember(context, before, step)
+                audio.setStreamVolume(AudioManager.STREAM_ALARM, step, 0)
             }
         } catch (e: Exception) {
             Log.w("AlarmPreviewVolume", "Preview keeps the current alarm volume", e)
@@ -68,6 +70,7 @@ internal object AlarmPreviewVolume {
         } catch (e: Exception) {
             Log.w("AlarmPreviewVolume", "The alarm volume could not be put back", e)
         }
+        AlarmVolumeRestore.finished(context)
     }
 
     /** For an alarm that starts now: the step to put back after it. */
