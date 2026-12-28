@@ -6,14 +6,14 @@ import android.media.AudioManager
 import android.util.Log
 
 /**
- * The alarm volume the user had before a ringing alarm changed it. It is kept on disk, because the volume of the phone
- * outlives the process: without it, a process that ends while an alarm rings leaves later alarms at the step of that one.
+ * The alarm volume the user had before a ringing alarm or a tone preview changed it. It is kept on disk, because the
+ * volume of the phone outlives the process: without it, a process that ends meanwhile leaves later alarms at that step.
  */
 internal object AlarmVolumeRestore {
     private const val ORIGINAL = "original"
     private const val SET = "set"
 
-    /** An alarm of this process has changed the volume and will put it back itself. */
+    /** An alarm or preview of this process has changed the volume and will put it back itself. */
     @Volatile
     private var inUse = false
 
@@ -32,7 +32,7 @@ internal object AlarmVolumeRestore {
         }
     }
 
-    /** Call after the alarm put the volume back. */
+    /** Call after the alarm or preview put the volume back. */
     fun finished(context: Context) {
         inUse = false
         putBack(context)
