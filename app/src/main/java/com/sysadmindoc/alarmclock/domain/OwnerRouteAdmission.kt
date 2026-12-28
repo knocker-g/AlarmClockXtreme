@@ -59,7 +59,7 @@ internal object OwnerRouteAdmission {
                 }
             }
             isWaiting = !isAdmitted
-            Log.i(TAG, "Owner build: ${if (isAdmitted) "Owner route" else "Legacy route until the alarms are ready"}")
+            Log.i(TAG, "OWNER_ROUTE admitted=$isAdmitted")
         } catch (e: Exception) {
             isAdmitted = false
             isWaiting = configured == ProductionSchedulingRoute.OWNER_EXCLUSIVE
@@ -92,6 +92,6 @@ internal object OwnerRouteAdmission {
     private fun record(context: Context, readyAt: Long?) {
         val prefs = context.createDeviceProtectedStorageContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val saved = prefs.edit().apply { if (readyAt == null) remove(KEY_READY_AT) else putLong(KEY_READY_AT, readyAt) }.commit()
-        Log.i(TAG, if (readyAt != null && saved) "Ready: the Owner route starts with the next process" else "Not ready: the Legacy route stays")
+        Log.i(TAG, "OWNER_ROUTE ready=${readyAt != null && saved}")
     }
 }
