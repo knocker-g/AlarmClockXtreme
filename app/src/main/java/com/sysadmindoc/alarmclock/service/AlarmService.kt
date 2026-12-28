@@ -234,6 +234,7 @@ class AlarmService : Service() {
         const val CHANNEL_TIMER = "timer_finished_channel"
         const val NOTIFICATION_ID = 1001
         const val MISSED_NOTIFICATION_ID = 1003
+        const val COMMAND_NOTIFICATION_ID = 1005
         const val DEFAULT_AUTO_SILENCE_MINUTES = 10L
         // Grace period for a Media3 player to actually start before we assume it
         // stalled and fall back to the default tone.
@@ -1284,6 +1285,7 @@ class AlarmService : Service() {
                     }
                     return START_NOT_STICKY
                 }
+                answerForegroundStart()
                 val currentGen = currentGeneration()
                 val active = getPersistedActiveAlarmSnapshot()
                 val isRestart = (currentAlarmId == -1L)
@@ -1868,6 +1870,7 @@ class AlarmService : Service() {
                     }
                     return START_NOT_STICKY
                 }
+                answerForegroundStart()
                 val currentGen = currentGeneration()
                 val active = getPersistedActiveAlarmSnapshot()
                 val isRestart = (currentAlarmId == -1L)
@@ -3720,6 +3723,30 @@ class AlarmService : Service() {
                 reasonCode = "PLACEHOLDER_FOREGROUND_FAILED_${e.javaClass.simpleName}",
                 source = "AlarmService"
             )
+        }
+    }
+
+    /**
+     * Stop and snooze come through startForegroundService. When nothing rings here any more, because the process ended
+     * during the alarm, Android ends the process again unless startForeground follows. The command needs no lasting
+     * foreground, so it is given up at once; no way out of the command can then leave a notification behind. The
+     * notification has its own id, so that one of an alarm is never removed.
+     */
+    private fun answerForegroundStart() {
+        if (isForeground.get()) return
+        try {
+            startForeground(
+                COMMAND_NOTIFICATION_ID,
+                NotificationCompat.Builder(this, CHANNEL_ALARM)
+                    .setSmallIcon(R.drawable.ic_alarm)
+                    .setContentTitle(getString(R.string.notif_alarm_title))
+                    .setPriority(NotificationCompat.PRIORITY_LOW)
+                    .setSilent(true)
+                    .build()
+            )
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } catch (e: Exception) {
+            Log.w(TAG, "The foreground start of a stop or snooze could not be answered", e)
         }
     }
 
