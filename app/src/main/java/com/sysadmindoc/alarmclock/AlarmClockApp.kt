@@ -86,6 +86,7 @@ class AlarmClockApp : Application(), Configuration.Provider {
 
     override fun onCreate() {
         super.onCreate()
+        com.sysadmindoc.alarmclock.domain.OwnerRouteAdmission.onProcessStart(this)
         AlarmVolumeRestore.putBack(this)
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
             override fun onActivityResumed(activity: Activity) = AlarmVolumeRestore.putBack(activity)
