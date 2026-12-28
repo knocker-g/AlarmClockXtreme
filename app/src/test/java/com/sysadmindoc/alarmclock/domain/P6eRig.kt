@@ -52,7 +52,7 @@ internal class P6eRig(val context: Context, @Volatile var ownerActive: Boolean =
             if (ownerActive) ProductionSchedulingRoute.OWNER_EXCLUSIVE else ProductionSchedulingRoute.LEGACY_ONLY
         }
     }
-    private val holidays = mockk<HolidayRepository>(relaxed = true).also {
+    val holidays = mockk<HolidayRepository>(relaxed = true).also {
         coEvery { it.isHoliday(any()) } returns false
     }
     private val projector = if (projects) Provider {

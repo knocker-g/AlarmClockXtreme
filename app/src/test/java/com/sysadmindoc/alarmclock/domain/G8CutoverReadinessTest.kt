@@ -15,9 +15,12 @@ import com.sysadmindoc.alarmclock.data.model.Alarm
 import com.sysadmindoc.alarmclock.data.preferences.AppSettings
 import com.sysadmindoc.alarmclock.directboot.DirectBootAlarmCache
 import com.sysadmindoc.alarmclock.receiver.AlarmReceiver
+import com.sysadmindoc.alarmclock.data.repository.CapturedHolidayAuthorityWindow
+import com.sysadmindoc.alarmclock.data.repository.ManualHolidayOverride
 import io.mockk.coEvery
 import io.mockk.every
 import java.io.File
+import java.time.LocalDate
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -255,6 +258,24 @@ class G8CutoverReadinessTest {
         exception(moved, ScheduleException.TYPE_TIME_OVERRIDE, to)
         assertEquals(to, rig.alarm(moved).nextTriggerTime)
         assertReady("exceptions", skipped to CutoverAlarmState.RESERVED, moved to CutoverAlarmState.RESERVED)
+    }
+
+    @Test
+    fun c14_holidays_moveOrEndTheReservation() {
+        fun holidays(days: Long) = coEvery { rig.holidays.captureAuthorityWindow(any(), any()) } answers {
+            val from = firstArg<LocalDate>()
+            CapturedHolidayAuthorityWindow(from, secondArg(), null, null, (0L until days).associate { from.plusDays(it) to ManualHolidayOverride.FORCE_HOLIDAY }, System.currentTimeMillis())
+        }
+        holidays(2)
+        val id = rig.create(rig.definition().copy(holidayPolicy = "EXCLUDE", skipOnHolidays = true))
+        assertTrue("The holidays are left out", rig.alarm(id).nextTriggerTime > System.currentTimeMillis() + 86_400_000L)
+        assertReady("holiday", id to CutoverAlarmState.RESERVED)
+        holidays(1_000)
+        runBlocking { rig.scheduler.schedule(rig.alarm(id)) }
+        assertEquals(0L, rig.alarm(id).nextTriggerTime)
+        assertReady("only holidays", id to CutoverAlarmState.NO_RESERVATION_NEEDED)
+        holidays(0)
+        assertBlocked("a workday again", ScheduleAuthorityPreflightAssessor.BLOCKER_OS_REGISTRATION_UNPROVEN, id to CutoverAlarmState.REGISTRATION_FAILED)
     }
 
     @Test
