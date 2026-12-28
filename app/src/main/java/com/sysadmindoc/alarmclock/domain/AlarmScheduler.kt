@@ -1191,7 +1191,7 @@ class AlarmScheduler @Inject constructor(
         onBlocked = onBlocked,
         block = {
             // A change after the check makes its result one of the past.
-            OwnerRouteAdmission.withdraw(context)
+            OwnerRouteAdmission.withdraw()
             block()
         }
     )
