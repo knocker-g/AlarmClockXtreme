@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
+import com.sysadmindoc.alarmclock.domain.OwnerRouteAdmission
 import com.sysadmindoc.alarmclock.domain.projection.InvalidationReason
 import com.sysadmindoc.alarmclock.domain.projection.UpcomingScheduleReconcileCoordinator
 import com.sysadmindoc.alarmclock.domain.session.SessionRuntimeBridgeAuthority
@@ -34,6 +35,16 @@ class AlarmRepository @Inject constructor(
     private val coordinator: UpcomingScheduleReconcileCoordinator? = null,
     private val sessionBridgeAuthority: SessionRuntimeBridgeAuthority? = null
 ) {
+    /** Saved alarms change here, before anything is scheduled for them. A check for the Owner route does not outlive that. */
+    private suspend fun <R> change(block: suspend () -> R): R {
+        OwnerRouteAdmission.withdraw()
+        return try {
+            database.withTransaction(block)
+        } finally {
+            OwnerRouteAdmission.withdraw()
+        }
+    }
+
     private suspend fun ensureNoActiveCanonicalSessionInTx(alarmId: Long, operation: String) {
         if (sessionBridgeAuthority?.isBridgeActive() == true && alarmId > 0L) {
             val active = database.alarmSessionDao().getActiveSessionsForAlarm(alarmId)
@@ -78,7 +89,7 @@ class AlarmRepository @Inject constructor(
 
     suspend fun deleteQuickIfIdentityMatches(id: Long, expectedTriggerEpochMs: Long): Int {
         if (id <= 0L || expectedTriggerEpochMs <= 0L) return 0
-        val deletedRows = database.withTransaction {
+        val deletedRows = change {
             val rows = dao.deleteQuickIfIdentityMatches(id, expectedTriggerEpochMs)
             if (rows > 0) {
                 database.scheduleExceptionDao().deleteForAlarm(id)
@@ -96,7 +107,7 @@ class AlarmRepository @Inject constructor(
 
     suspend fun save(alarm: Alarm): Long {
         alarm.requireValidHolidayPolicy()
-        val savedId = database.withTransaction {
+        val savedId = change {
             val isTrueNewAlarm = (alarm.id == 0L)
             if (!isTrueNewAlarm && alarm.id > 0L) {
                 ensureNoActiveCanonicalSessionInTx(alarm.id, "save")
@@ -189,7 +200,7 @@ class AlarmRepository @Inject constructor(
 
     suspend fun update(alarm: Alarm) {
         alarm.requireValidHolidayPolicy()
-        database.withTransaction {
+        change {
             ensureNoActiveCanonicalSessionInTx(alarm.id, "update")
             val existing = if (alarm.id != 0L) dao.getById(alarm.id) else null
             val versioned = prepareVersionedAlarmForUpdate(alarm, existing)
@@ -203,7 +214,7 @@ class AlarmRepository @Inject constructor(
         alarm: Alarm
     ): LegacyV1CancelWitnessPersistResult {
         alarm.requireValidHolidayPolicy()
-        val result = database.withTransaction {
+        val result = change {
             ensureNoActiveCanonicalSessionInTx(alarm.id, "disable")
             val existing = if (alarm.id != 0L) dao.getById(alarm.id) else null
             val versioned = prepareVersionedAlarmForUpdate(alarm, existing)
@@ -224,7 +235,7 @@ class AlarmRepository @Inject constructor(
                     )
                 }
             if (nonLegacyUnresolved.isNotEmpty()) {
-                return@withTransaction LegacyV1CancelWitnessPersistResult.RejectedByExistingNonLegacyIntent(
+                return@change LegacyV1CancelWitnessPersistResult.RejectedByExistingNonLegacyIntent(
                     nonLegacyUnresolved.map { it.operationToken }
                 )
             }
@@ -253,9 +264,9 @@ class AlarmRepository @Inject constructor(
         if (id <= 0L || expectedTrigger <= 0L) {
             return LegacyV1CancelWitnessPersistResult.CasRejected
         }
-        val result = database.withTransaction {
+        val result = change {
             val existing = dao.getById(id)
-                ?: return@withTransaction LegacyV1CancelWitnessPersistResult.CasRejected
+                ?: return@change LegacyV1CancelWitnessPersistResult.CasRejected
             if (existing.isQuickAlarm || existing.generation <= 0) {
                 throw IllegalStateException(
                     "Cannot persist Legacy V1 cancel witness for invalid/quick alarm $id"
@@ -269,13 +280,13 @@ class AlarmRepository @Inject constructor(
                     )
                 }
             if (nonLegacyUnresolved.isNotEmpty()) {
-                return@withTransaction LegacyV1CancelWitnessPersistResult.RejectedByExistingNonLegacyIntent(
+                return@change LegacyV1CancelWitnessPersistResult.RejectedByExistingNonLegacyIntent(
                     nonLegacyUnresolved.map { it.operationToken }
                 )
             }
             val rowsUpdated = dao.casDisableOneShot(id, expectedTrigger = expectedTrigger)
             if (rowsUpdated <= 0) {
-                return@withTransaction LegacyV1CancelWitnessPersistResult.CasRejected
+                return@change LegacyV1CancelWitnessPersistResult.CasRejected
             }
             val updatedAlarm = dao.getById(id)
                 ?: throw IllegalStateException("Alarm $id missing after casDisableOneShot")
@@ -502,7 +513,7 @@ class AlarmRepository @Inject constructor(
         shown: Alarm,
         shownExceptions: List<ScheduleException>,
         shownRestoreEpoch: Long
-    ): ConfirmedAlarmAdmission = database.withTransaction {
+    ): ConfirmedAlarmAdmission = change {
         val authorityDao = database.scheduleAuthorityDao()
         val issuedDao = database.issuedOccurrenceDao()
         val current = dao.getById(shown.id)
@@ -564,7 +575,7 @@ class AlarmRepository @Inject constructor(
         dao.countAlarmsByGroup(groupName, excludedId)
 
     suspend fun deleteGroupWithAlarms(groupName: String) {
-        database.withTransaction {
+        change {
             dao.getAlarmsByGroup(groupName).forEach { alarm ->
                 ensureNoActiveCanonicalSessionInTx(alarm.id, "delete group")
             }
@@ -576,7 +587,7 @@ class AlarmRepository @Inject constructor(
 
     suspend fun importDisabledAtomically(alarms: List<Alarm>): List<Long> {
         alarms.forEach { it.requireValidHolidayPolicy() }
-        val ids = database.withTransaction {
+        val ids = change {
             val authorityDao = database.scheduleAuthorityDao()
             val issuedDao = database.issuedOccurrenceDao()
 
@@ -621,7 +632,7 @@ class AlarmRepository @Inject constructor(
         return ids
     }
     suspend fun delete(alarm: Alarm) {
-        database.withTransaction {
+        change {
             ensureNoActiveCanonicalSessionInTx(alarm.id, "delete")
             database.scheduleExceptionDao().deleteForAlarm(alarm.id)
             dao.delete(alarm)
@@ -630,7 +641,7 @@ class AlarmRepository @Inject constructor(
     }
 
     suspend fun deleteById(id: Long) {
-        database.withTransaction {
+        change {
             ensureNoActiveCanonicalSessionInTx(id, "delete")
             database.scheduleExceptionDao().deleteForAlarm(id)
             dao.deleteById(id)
@@ -639,7 +650,7 @@ class AlarmRepository @Inject constructor(
     }
 
     suspend fun deleteWithCleanup(alarm: Alarm) {
-        database.withTransaction {
+        change {
             ensureNoActiveCanonicalSessionInTx(alarm.id, "delete")
             database.scheduleExceptionDao().deleteForAlarm(alarm.id)
             dao.delete(alarm)
@@ -652,7 +663,7 @@ class AlarmRepository @Inject constructor(
     }
 
     suspend fun setEnabled(id: Long, enabled: Boolean, nextTrigger: Long) {
-        database.withTransaction {
+        change {
             ensureNoActiveCanonicalSessionInTx(id, if (enabled) "enable" else "disable")
             dao.setEnabled(id, enabled, nextTrigger)
 
@@ -680,7 +691,7 @@ class AlarmRepository @Inject constructor(
     }
 
     suspend fun updateAlarmsEnabledTransaction(alarmIds: List<Long>, enabled: Boolean, triggerTimeCalculator: (Alarm) -> Long) {
-        database.withTransaction {
+        change {
             val authorityDao = database.scheduleAuthorityDao()
             val alarms = alarmIds.mapNotNull { dao.getById(it) }
             for (alarm in alarms) {
@@ -798,7 +809,7 @@ class AlarmRepository @Inject constructor(
         dao.getAlarmsByGroup(groupName)
 
     suspend fun updateAlarmsEnabledTransaction(alarms: List<Alarm>) {
-        database.withTransaction {
+        change {
             alarms.forEach { alarm ->
                 ensureNoActiveCanonicalSessionInTx(alarm.id, if (alarm.isEnabled) "enable" else "disable")
             }
@@ -814,7 +825,7 @@ class AlarmRepository @Inject constructor(
         isReplace: Boolean
     ): List<Long> {
         alarms.forEach { it.requireValidHolidayPolicy() }
-        return database.withTransaction {
+        return change {
             val authorityDao = database.scheduleAuthorityDao()
             val issuedDao = database.issuedOccurrenceDao()
 
