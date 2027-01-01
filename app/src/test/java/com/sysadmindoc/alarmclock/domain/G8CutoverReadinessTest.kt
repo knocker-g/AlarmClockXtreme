@@ -254,7 +254,10 @@ class G8CutoverReadinessTest {
         val day = exception(skipped, ScheduleException.TYPE_SKIP)
         assertTrue(rig.alarm(skipped).nextTriggerTime > day)
         val moved = rig.create(rig.definition(8))
-        val to = rig.alarm(moved).nextTriggerTime + 3_600_000L
+        // A day is only moved within its date, so near midnight it is moved the other way.
+        val base = rig.alarm(moved).nextTriggerTime
+        fun dateOf(at: Long) = java.time.Instant.ofEpochMilli(at).atZone(java.time.ZoneId.systemDefault()).toLocalDate()
+        val to = listOf(base + 3_600_000L, base - 3_600_000L).first { dateOf(it) == dateOf(base) }
         exception(moved, ScheduleException.TYPE_TIME_OVERRIDE, to)
         assertEquals(to, rig.alarm(moved).nextTriggerTime)
         assertReady("exceptions", skipped to CutoverAlarmState.RESERVED, moved to CutoverAlarmState.RESERVED)
