@@ -32,4 +32,31 @@ interface NewsSourceDao {
 
     @Query("SELECT COUNT(*) FROM news_sources")
     suspend fun count(): Int
+
+    /** Adds [source] as the last one. */
+    @Transaction
+    suspend fun append(source: NewsSource): Long = insert(source.copy(id = 0, sortOrder = (getMaxSortOrder() ?: 0) + 1))
+
+    /**
+     * Adds those of [sources] whose address is not there yet, in their order, behind everything else. What is already there
+     * is not touched. All of them or none. Returns how many were added.
+     */
+    @Transaction
+    suspend fun appendMissing(sources: List<NewsSource>): Int {
+        val known = getAll().mapTo(mutableSetOf()) { it.feedKey }
+        val last = getMaxSortOrder() ?: 0
+        val missing = sources.filter { known.add(it.feedKey) }.mapIndexed { i, source -> source.copy(id = 0, sortOrder = last + 1 + i) }
+        insertAll(missing)
+        return missing.size
+    }
+
+    /** The first sources of a new installation. [custom] is the address of an older version and stands in front. Safe to repeat. */
+    @Transaction
+    suspend fun seed(defaults: List<NewsSource>, custom: NewsSource?) {
+        appendMissing(defaults)
+        val all = getAll()
+        if (custom != null && all.none { it.feedKey == custom.feedKey }) {
+            insert(custom.copy(id = 0, sortOrder = (all.minOfOrNull { it.sortOrder } ?: 1) - 1))
+        }
+    }
 }
