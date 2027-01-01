@@ -1,5 +1,8 @@
 package com.sysadmindoc.alarmclock.ui
 
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.job
 import android.app.AlarmManager
 import android.content.Context
 import androidx.room.Room
@@ -97,8 +100,12 @@ class ProducerOutcomeAdoptionTest {
         )
     }
 
+    private val models = mutableListOf<androidx.lifecycle.ViewModel>()
+
     @After
     fun tearDown() {
+        // A screen still listening to the database uses the main dispatcher from another thread, also while it is taken away.
+        runBlocking { withTimeout(5_000L) { models.forEach { it.viewModelScope.coroutineContext.job.cancelAndJoin() } } }
         Dispatchers.resetMain()
         db.close()
     }
@@ -134,7 +141,7 @@ class ProducerOutcomeAdoptionTest {
             calculator = calculator,
             preferencesManager = preferencesManager,
             eventRepository = eventRepo
-        )
+        ).also { models += it }
 
         viewModel.toggleAlarm(alarm)
         withTimeout(2000L) {
@@ -166,7 +173,7 @@ class ProducerOutcomeAdoptionTest {
             calculator = calculator,
             preferencesManager = preferencesManager,
             eventRepository = eventRepo
-        )
+        ).also { models += it }
 
         viewModel.toggleAlarm(alarm)
         withTimeout(2000L) {
@@ -197,7 +204,7 @@ class ProducerOutcomeAdoptionTest {
             calculator = calculator,
             preferencesManager = preferencesManager,
             eventRepository = eventRepo
-        )
+        ).also { models += it }
 
         viewModel.duplicateAlarm(originalAlarm)
         withTimeout(2000L) {
@@ -230,7 +237,7 @@ class ProducerOutcomeAdoptionTest {
             calculator = calculator,
             preferencesManager = preferencesManager,
             eventRepository = eventRepo
-        )
+        ).also { models += it }
 
         viewModel.selectMany(setOf(id1, id2))
         viewModel.enableSelected()
@@ -267,7 +274,7 @@ class ProducerOutcomeAdoptionTest {
             calculator = calculator,
             preferencesManager = preferencesManager,
             eventRepository = eventRepo
-        )
+        ).also { models += it }
 
         try {
             // Delete alarm first
@@ -307,7 +314,7 @@ class ProducerOutcomeAdoptionTest {
             calculator = calculator,
             preferencesManager = preferencesManager,
             eventRepository = eventRepo
-        )
+        ).also { models += it }
 
         try {
             viewModel.deleteAlarm(alarm)
