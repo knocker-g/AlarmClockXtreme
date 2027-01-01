@@ -13,4 +13,7 @@ data class NewsSource(
     val name: String,
     val feedUrl: String,
     val sortOrder: Int
-)
+) {
+    /** Two sources are the same when this is equal. Nothing else about an address is guessed. */
+    val feedKey: String get() = feedUrl.trim()
+}
