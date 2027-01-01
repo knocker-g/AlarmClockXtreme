@@ -115,6 +115,8 @@ class OneTimeOverrideUiTest {
             .addCallback(AlarmDatabase.DATABASE_CALLBACK)
             .allowMainThreadQueries()
             .build()
+        // Opened here and not by the first flow: closing it in the middle of that waits for ever.
+        db.openHelper.writableDatabase
 
         alarmDao = db.alarmDao()
         exceptionDao = db.scheduleExceptionDao()
