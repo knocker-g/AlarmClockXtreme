@@ -974,6 +974,8 @@ class Kno42P1A1ContractClosureTest {
 
         // 3. AlarmEditViewModel.deleteGroup surfaces active_session_mutation_blocked
         val mockPrefs = createMockPreferences(AppSettings())
+        // The screen takes a moment to open.
+        coEvery { mockPrefs.getCurrentSettings() } coAnswers { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { delay(300L) }; AppSettings() }
         val editVm = AlarmEditViewModel(
             savedStateHandle = SavedStateHandle(mapOf("alarmId" to idleAlarm.id)),
             context = context,
@@ -983,6 +985,13 @@ class Kno42P1A1ContractClosureTest {
             preferencesManager = mockPrefs,
             sessionBridgeAuthority = activeAuthority
         )
+        // Nobody can delete the group before the screen shows the alarm; loading it would also replace the message.
+        withTimeout(5_000L) {
+            while (!editVm.uiState.value.isLoaded) {
+                ShadowLooper.idleMainLooper()
+                delay(10L)
+            }
+        }
         editVm.deleteGroup(groupName)
         withTimeout(5_000L) {
             while (editVm.uiState.value.saveError == null) {
