@@ -333,10 +333,7 @@ class SettingsViewModel @Inject constructor(
         viewModelScope.launch {
             val id = newsSourceRepository.insert(NewsSource(name = name, feedUrl = url, sortOrder = 0))
             // If it's the very first source, make it active
-            val settings = preferencesManager.getCurrentSettings()
-            if (settings.newsActiveSourceId == null) {
-                preferencesManager.update { it.copy(newsActiveSourceId = id) }
-            }
+            preferencesManager.update { if (it.newsActiveSourceId == null) it.copy(newsActiveSourceId = id) else it }
         }
     }
 
