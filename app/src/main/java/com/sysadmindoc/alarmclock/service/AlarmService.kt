@@ -913,6 +913,50 @@ class AlarmService : Service() {
         }
     }
 
+    /** The start that was delivered last. Android keeps the service if a newer one is already on its way. */
+    private var lastStartId = 0
+
+    /** Starts that are still being looked up while another alarm rings. They need the service, whatever happens to that alarm. */
+    private var startsBeingLookedUp = 0
+    private var endWasPutOff = false
+
+    /** Ends the service after an alarm has ended, unless another one rings or is about to. Main thread only. */
+    private fun endServiceUnlessNeeded() {
+        if (currentGeneration() != null) return
+        if (startsBeingLookedUp > 0) {
+            endWasPutOff = true
+            return
+        }
+        endWasPutOff = false
+        if (isForeground.compareAndSet(true, false)) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        }
+        testOnStopSelfCalled?.invoke()
+        stopSelfResult(lastStartId)
+    }
+
+    /** False once another alarm has taken the place of [ended]; what the service holds then belongs to that one. */
+    private fun isNotReplaced(ended: AlarmGeneration): Boolean = currentGeneration()?.matches(ended) != false
+
+    private fun forgetClaimsUnlessReplaced(ended: AlarmGeneration) {
+        if (!isNotReplaced(ended)) return
+        currentActiveNonce = null
+        currentClaimNonce = null
+        currentUnlockedClaimNonce = null
+    }
+
+    private fun forgetUnlessReplaced(ended: AlarmGeneration, snoozes: Int = 0) {
+        if (!isNotReplaced(ended)) return
+        currentWakeConfirmRefireCount = 0
+        currentSnoozeCount = snoozes
+        currentAlarmId = -1
+        currentScheduledAt = 0L
+        currentFireId = ""
+        currentAlarmDbGeneration = 0
+        isCurrentStartSnoozeRefire = false
+        lastForegroundFsiGen = null
+    }
+
     private fun stopSelfIfIdle(startId: Int) {
         if (!isForeground.get() && currentGeneration() == null) {
             testOnStopSelfCalled?.invoke()
@@ -947,6 +991,7 @@ class AlarmService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStartId = startId
         try {
         val bridgeResolution = resolveBridgeResolution()
         if (bridgeResolution is com.sysadmindoc.alarmclock.domain.session.CanonicalBridgeResolution.DependencyFailure) {
@@ -1146,6 +1191,7 @@ class AlarmService : Service() {
                         } else {
                             // Another alarm is currently active: validate DB/generation/restoreEpoch
                             // BEFORE preempting currentGen, audio, FGS, or activeAlarm snapshot.
+                            startsBeingLookedUp++
                             serviceScope.launch(Dispatchers.Main.immediate) {
                                 try {
                                     when (val validation = validateIncomingStartCandidate(
@@ -1213,6 +1259,8 @@ class AlarmService : Service() {
                                         }
                                     }
                                 } finally {
+                                    startsBeingLookedUp--
+                                    if (endWasPutOff) endServiceUnlessNeeded()
                                     testStartAlarmCompletionLatch?.complete(Unit)
                                 }
                             }
@@ -2771,14 +2819,7 @@ class AlarmService : Service() {
             updateActiveAlarm(null, targetGen = startGen)
             releaseAlarmMediaSession()
             stopAlarmPlayback(startGen)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-            } else {
-                @Suppress("DEPRECATION")
-                stopForeground(true)
-            }
-            testOnStopSelfCalled?.invoke()
-            stopSelf()
+            endServiceUnlessNeeded()
         }
     }
 
@@ -2833,14 +2874,7 @@ class AlarmService : Service() {
             updateActiveAlarm(null, targetGen = startGen)
             releaseAlarmMediaSession()
             stopAlarmPlayback(startGen)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-            } else {
-                @Suppress("DEPRECATION")
-                stopForeground(true)
-            }
-            testOnStopSelfCalled?.invoke()
-            stopSelf()
+            endServiceUnlessNeeded()
         }
     }
 
@@ -2932,7 +2966,7 @@ class AlarmService : Service() {
                             currentUnlockedClaimNonce = null
                             updateActiveAlarm(null, targetGen = startGen)
                             releaseAlarmMediaSession()
-                            stopSelf()
+                            endServiceUnlessNeeded()
                         }
                     }
                     return
@@ -3489,13 +3523,7 @@ class AlarmService : Service() {
                         // The playback may only be ended on the main thread; anywhere else it ends the process.
                         withContext(Dispatchers.Main.immediate) {
                             stopAlarmPlayback(startGen)
-                            // Another alarm may have started meanwhile and needs the service.
-                            if (currentAlarmId <= 0L) {
-                                if (isForeground.compareAndSet(true, false)) {
-                                    stopForeground(STOP_FOREGROUND_REMOVE)
-                                }
-                                stopSelf()
-                            }
+                            endServiceUnlessNeeded()
                         }
                     }
                 }
@@ -5270,6 +5298,8 @@ class AlarmService : Service() {
                 val webhookScheduledAt = acceptedGen.scheduledAt
                 val webhookFireId = acceptedGen.fireId
                 val refireAtDismiss = currentWakeConfirmRefireCount
+                val activeNonce = currentActiveNonce
+                val unlockedNonce = currentUnlockedClaimNonce
                 currentSnoozeCount = alarm.maxSnoozeCount
                 val dismissEvent = AlarmFireDismissContract.alarmEvent(
                     alarm = alarm,
@@ -5325,8 +5355,6 @@ class AlarmService : Service() {
                         )
                     }
                 }
-                val activeNonce = currentActiveNonce
-                val unlockedNonce = currentUnlockedClaimNonce
                 val wcLineage = if (getGate().isEnabled && activeNonce != null) {
                     withContext(Dispatchers.IO) {
                         WakeConfirmOccurrenceStore.findRecord(
@@ -5355,21 +5383,12 @@ class AlarmService : Service() {
                     unlockedNonce = unlockedNonce,
                     wakeConfirm = wcLineage
                 )
-                currentActiveNonce = null
-                currentClaimNonce = null
-                currentUnlockedClaimNonce = null
+                forgetClaimsUnlessReplaced(acceptedGen)
                 cancelGuardianWork(acceptedGen.alarmId, acceptedGen.scheduledAt)
                 markActionUiClosing(acceptedGen, "DISMISSED")
                 clearFallbackPosted(acceptedGen)
                 clearAlarmRuntimeState(alarmId)
-                currentWakeConfirmRefireCount = 0
-                currentSnoozeCount = 0
-                currentAlarmId = -1
-                currentScheduledAt = 0L
-                currentFireId = ""
-                currentAlarmDbGeneration = 0
-        isCurrentStartSnoozeRefire = false
-                lastForegroundFsiGen = null
+                forgetUnlessReplaced(acceptedGen)
 
                 val dismissAck = CompletableDeferred<com.sysadmindoc.alarmclock.data.preferences.PreferencesManager.ActiveAlarmUpdateResult>()
                 val enqueued = updateActiveAlarm(null, targetGen = acceptedGen, ack = dismissAck)
@@ -5429,11 +5448,7 @@ class AlarmService : Service() {
                     displayTime = wireAlarmTime(alarm), fireId = webhookFireId
                 )
                 wearNextAlarmBridge.publishAlarmIdle(alarm.id)
-                if (isForeground.compareAndSet(true, false)) {
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                }
-                testOnStopSelfCalled?.invoke()
-                stopSelf()
+                endServiceUnlessNeeded()
             }
             return
         }
@@ -5528,6 +5543,9 @@ class AlarmService : Service() {
 
                     cancelGuardianWork(acceptedGen.alarmId, acceptedGen.scheduledAt)
                     val refireAtSnooze = currentWakeConfirmRefireCount
+                    val activeNonce = currentActiveNonce
+                    val unlockedNonce = currentUnlockedClaimNonce
+                    val firedAtOfThis = alarmFiredAt
                     currentWakeConfirmRefireCount = 0
                     if (acceptedGen.alarmId > 0L && acceptedGen.scheduledAt > 0L) {
                         if (resolveRouteAuthority().isOwnerRouteActive()) {
@@ -5569,8 +5587,6 @@ class AlarmService : Service() {
                             fireId = acceptedGen.fireId
                         )
                     }
-                    val activeNonce = currentActiveNonce
-                    val unlockedNonce = currentUnlockedClaimNonce
                     retireTerminalClaimOnAction(
                         key = OutputOccurrenceKey(alarm.id, acceptedGen.scheduledAt, refireAtSnooze),
                         outcome = LegacyTerminalOutcome.CONSUMED_SNOOZED,
@@ -5578,11 +5594,9 @@ class AlarmService : Service() {
                         unlockedNonce = unlockedNonce,
                         wakeConfirm = null
                     )
-                    currentActiveNonce = null
-                    currentClaimNonce = null
-                    currentUnlockedClaimNonce = null
-                    currentSnoozeCount = nextSnoozeCount
-                    persistSnoozeCount(alarmId, currentSnoozeCount)
+                    forgetClaimsUnlessReplaced(acceptedGen)
+                    if (isNotReplaced(acceptedGen)) currentSnoozeCount = nextSnoozeCount
+                    persistSnoozeCount(alarmId, nextSnoozeCount)
 
                     SnoozeCountdownReceiver.schedule(
                         context = this@AlarmService,
@@ -5594,9 +5608,9 @@ class AlarmService : Service() {
                     recordEventAsync(
                         alarm = alarm,
                         scheduledAt = acceptedGen.scheduledAt,
-                        firedAt = alarmFiredAt,
+                        firedAt = firedAtOfThis,
                         action = AlarmEvent.ACTION_SNOOZED,
-                        snoozeCount = currentSnoozeCount
+                        snoozeCount = nextSnoozeCount
                     )
                     recordIncidentAsync(
                         type = AlarmIncidentEvent.TYPE_USER_ACTION,
@@ -5622,17 +5636,8 @@ class AlarmService : Service() {
                         displayTime = wireAlarmTime(alarm), fireId = acceptedGen.fireId
                     )
                     wearNextAlarmBridge.publishAlarmIdle(alarm.id)
-                    currentAlarmId = -1
-                    currentScheduledAt = 0L
-                    currentFireId = ""
-                    currentAlarmDbGeneration = 0
-        isCurrentStartSnoozeRefire = false
-                    lastForegroundFsiGen = null
-                    if (isForeground.compareAndSet(true, false)) {
-                        stopForeground(STOP_FOREGROUND_REMOVE)
-                    }
-                    testOnStopSelfCalled?.invoke()
-                    stopSelf()
+                    forgetUnlessReplaced(acceptedGen, snoozes = nextSnoozeCount)
+                    endServiceUnlessNeeded()
                 }
             }
             com.sysadmindoc.alarmclock.data.preferences.PreferencesManager.ActiveAlarmUpdateResult.IDEMPOTENT_NOOP -> {
@@ -5720,14 +5725,7 @@ class AlarmService : Service() {
                 markActionUiClosing(acceptedGen, "DISMISSED")
                 clearFallbackPosted(acceptedGen)
                 clearAlarmRuntimeState(alarmId)
-                currentWakeConfirmRefireCount = 0
-                currentSnoozeCount = 0
-                currentAlarmId = -1
-                currentScheduledAt = 0L
-                currentFireId = ""
-                currentAlarmDbGeneration = 0
-        isCurrentStartSnoozeRefire = false
-                lastForegroundFsiGen = null
+                forgetUnlessReplaced(acceptedGen)
 
                 val clearAck = CompletableDeferred<com.sysadmindoc.alarmclock.data.preferences.PreferencesManager.ActiveAlarmUpdateResult>()
                 val enqueued = updateActiveAlarm(null, targetGen = acceptedGen, ack = clearAck)
@@ -5859,9 +5857,7 @@ class AlarmService : Service() {
                     unlockedNonce = unlockedNonceAtDismiss,
                     wakeConfirm = wcLineage
                 )
-                currentActiveNonce = null
-                currentClaimNonce = null
-                currentUnlockedClaimNonce = null
+                forgetClaimsUnlessReplaced(acceptedGen)
 
             } else {
                 recordIncident(
@@ -5875,14 +5871,7 @@ class AlarmService : Service() {
                 markActionUiClosing(acceptedGen, "DISMISSED")
                 clearFallbackPosted(acceptedGen)
                 clearAlarmRuntimeState(alarmId)
-                currentWakeConfirmRefireCount = 0
-                currentSnoozeCount = 0
-                currentAlarmId = -1
-                currentScheduledAt = 0L
-                currentFireId = ""
-                currentAlarmDbGeneration = 0
-        isCurrentStartSnoozeRefire = false
-                lastForegroundFsiGen = null
+                forgetUnlessReplaced(acceptedGen)
                 retireTerminalClaimOnAction(
                     key = OutputOccurrenceKey(acceptedGen.alarmId, acceptedGen.scheduledAt, refireAtDismissCaptured),
                     outcome = LegacyTerminalOutcome.CONSUMED_DISMISSED,
@@ -5890,18 +5879,12 @@ class AlarmService : Service() {
                     unlockedNonce = unlockedNonceAtDismiss,
                     wakeConfirm = null
                 )
-                currentActiveNonce = null
-                currentClaimNonce = null
-                currentUnlockedClaimNonce = null
+                forgetClaimsUnlessReplaced(acceptedGen)
                 updateActiveAlarm(null, targetGen = acceptedGen)
             }
             completeFiredOccurrence(alarmId, acceptedGen)
             wearNextAlarmBridge.publishAlarmIdle(alarmId)
-            if (isForeground.compareAndSet(true, false)) {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-            }
-            testOnStopSelfCalled?.invoke()
-            stopSelf()
+            endServiceUnlessNeeded()
         }
     }
 
