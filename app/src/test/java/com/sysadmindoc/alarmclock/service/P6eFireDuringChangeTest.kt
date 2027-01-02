@@ -103,6 +103,9 @@ class P6eFireDuringChangeTest {
         throw AssertionError("Timed out: $what", e)
     }
 
+    /** The start is announced before the alarm is looked up; until that is done, a changed definition rightly refuses it. */
+    private suspend fun rings(id: Long) = AlarmService.activeAlarm.get()?.let { it.alarmId == id && rig.incidents.occurrenceDeliveryCount(id, it.scheduledAt) > 0 } == true
+
     private fun startIntent(alarm: Alarm, at: Long) = AlarmFireDismissContract.startServiceIntent(
         context, alarm.id, at, AlarmFireDismissContract.fireId(alarm.id, at), expectedGeneration = alarm.generation
     )
@@ -121,7 +124,7 @@ class P6eFireDuringChangeTest {
         val service = controller.get()
         try {
             service.onStartCommand(startIntent(rung, rung.nextTriggerTime), 0, 1)
-            waitUntil("ringing") { AlarmService.activeAlarm.get()?.alarmId == id }
+            waitUntil("ringing") { rings(id) }
 
             val tomorrow = now.plusDays(1).plusMinutes(20)
             assertTrue(rig.scheduler.cancelSuspending(id))
@@ -154,7 +157,7 @@ class P6eFireDuringChangeTest {
         val controller = service()
         try {
             controller.get().onStartCommand(startIntent(rig.alarm(id), at), 0, 1)
-            waitUntil("ringing") { AlarmService.activeAlarm.get()?.alarmId == id }
+            waitUntil("ringing") { rings(id) }
             controller.get().onStartCommand(AlarmFireDismissContract.dismissServiceIntent(context, id, at, AlarmFireDismissContract.fireId(id, at)), 0, 2)
             waitUntil("switched off") { !rig.alarm(id).isEnabled }
             assertNull(rig.os()[id])
@@ -221,7 +224,7 @@ class P6eFireDuringChangeTest {
             val service = controller.get()
             try {
                 service.onStartCommand(startIntent(rig.alarm(id), due), 0, 1)
-                waitUntil("ringing") { AlarmService.activeAlarm.get()?.alarmId == id }
+                waitUntil("ringing") { rings(id) }
                 val later = at.plusHours(2)
                 val expected = later.toInstant().toEpochMilli()
                 rig.repository.update(rig.alarm(id).copy(hour = later.hour, minute = later.minute))
