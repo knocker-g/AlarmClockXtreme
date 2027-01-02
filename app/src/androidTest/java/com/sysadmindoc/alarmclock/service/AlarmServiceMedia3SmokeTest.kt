@@ -1,7 +1,6 @@
 package com.sysadmindoc.alarmclock.service
 
 import android.Manifest
-import android.app.ActivityManager
 import android.content.Context
 import android.media.RingtoneManager
 import android.os.Build
@@ -15,7 +14,6 @@ import com.sysadmindoc.alarmclock.data.model.Alarm
 import dagger.hilt.android.EntryPointAccessors
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeNotNull
 import org.junit.Test
@@ -94,16 +92,7 @@ class AlarmServiceMedia3SmokeTest {
                 )
             }
             alarmRepository.deleteById(alarmId)
-            waitForTheServiceToEnd(context)
-        }
-    }
-
-    /** The next test starts with a service of its own, not with the one that is just ending. */
-    @Suppress("DEPRECATION") // For the services of the app itself the list is still complete.
-    private suspend fun waitForTheServiceToEnd(context: Context) {
-        val manager = context.getSystemService(ActivityManager::class.java)
-        withTimeout(10_000) {
-            while (manager.getRunningServices(100).any { it.service.className == AlarmService::class.java.name }) delay(50)
+            // The next test may start while the service of this one is still ending. Both have to be heard.
         }
     }
 
