@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.drawable.Icon
 import android.os.Build
+import android.util.Log
 import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import com.sysadmindoc.alarmclock.MainActivity
@@ -21,6 +22,7 @@ import com.sysadmindoc.alarmclock.receiver.SkipNextReceiver
 import com.sysadmindoc.alarmclock.util.AlarmPublicText
 import com.sysadmindoc.alarmclock.util.AlarmTimeFormatter
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -55,11 +57,15 @@ class NextAlarmNotifier @Inject constructor(
         const val CHANNEL_PERSISTENT = "persistent_alarm_channel"
         const val NOTIFICATION_ID_PERSISTENT = 2004
         private const val ANDROID_16_API = 36
+        private const val TAG = "NextAlarmNotifier"
     }
 
     private val notificationManager = context.getSystemService(NotificationManager::class.java)
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private var observeJob: kotlinx.coroutines.Job? = null
+
+    @androidx.annotation.VisibleForTesting
+    internal var retryDelayMillis = 30_000L
 
     init {
         createChannel()
@@ -109,30 +115,43 @@ class NextAlarmNotifier @Inject constructor(
     fun startObserving() {
         observeJob?.cancel()
         observeJob = scope.launch {
-            observeNextNormalAlarm()
-                .combine(
-                    preferencesManager.settings
-                        .map {
-                            NextAlarmNotificationSettings(
-                                is24HourFormat = it.is24HourFormat,
-                                hideAlarmLabelsOnPublicSurfaces = it.hideAlarmLabelsOnPublicSurfaces,
-                                activeAlarmId = it.activeAlarmId
-                            )
-                        }
-                        .distinctUntilChanged()
-                ) { alarm, settings ->
-                    alarm to settings
-                }
-                .collectLatest { (alarm, settings) ->
-                    val activeSessionIds = repository.database.alarmSessionDao().getActiveSessions().map { it.alarmId }.toSet()
-                    val isSessionActive = alarm != null && (alarm.id == settings.activeAlarmId || activeSessionIds.contains(alarm.id))
-                    if (alarm != null && alarm.nextTriggerTime > System.currentTimeMillis() && !isSessionActive) {
-                        refreshNotificationUntilInvalid(alarm, settings)
-                    } else {
-                        dismiss()
-                    }
-                }
+            // Nobody else catches it here, and it would end the process that has to ring.
+            while (true) try {
+                follow()
+                return@launch
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "The next alarm could not be read; it is tried again", e)
+                delay(retryDelayMillis)
+            }
         }
+    }
+
+    private suspend fun follow() {
+        observeNextNormalAlarm()
+            .combine(
+                preferencesManager.settings
+                    .map {
+                        NextAlarmNotificationSettings(
+                            is24HourFormat = it.is24HourFormat,
+                            hideAlarmLabelsOnPublicSurfaces = it.hideAlarmLabelsOnPublicSurfaces,
+                            activeAlarmId = it.activeAlarmId
+                        )
+                    }
+                    .distinctUntilChanged()
+            ) { alarm, settings ->
+                alarm to settings
+            }
+            .collectLatest { (alarm, settings) ->
+                val activeSessionIds = repository.database.alarmSessionDao().getActiveSessions().map { it.alarmId }.toSet()
+                val isSessionActive = alarm != null && (alarm.id == settings.activeAlarmId || activeSessionIds.contains(alarm.id))
+                if (alarm != null && alarm.nextTriggerTime > System.currentTimeMillis() && !isSessionActive) {
+                    refreshNotificationUntilInvalid(alarm, settings)
+                } else {
+                    dismiss()
+                }
+            }
     }
 
     fun stopObserving() {
