@@ -567,7 +567,7 @@ class AlarmService : Service() {
     private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val preemptionPersistenceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @VisibleForTesting
-    internal var autoSilenceMinuteMillis = 60_000L
+    internal var testAutoSilenceDelayMs: Long? = null
     @VisibleForTesting
     internal var testColdStartAdmissionCompletionLatch: CompletableDeferred<Unit>? = null
     @VisibleForTesting
@@ -3448,7 +3448,7 @@ class AlarmService : Service() {
             val autoSilenceMinutes = settings.autoSilenceMinutes.toLong()
             if (autoSilenceMinutes > 0) {
                 autoSilenceJob = serviceScope.launch {
-                    kotlinx.coroutines.delay(autoSilenceMinutes * autoSilenceMinuteMillis)
+                    kotlinx.coroutines.delay(testAutoSilenceDelayMs ?: (autoSilenceMinutes * 60 * 1000L))
                     if (!isActiveCanonicalOwner(startGen, activeBridge, expectedOwnerLease)) return@launch
                     // Nobody is there to stop it by hand: a failed read or write must not keep it from ending.
                     val missedAlarm = try {

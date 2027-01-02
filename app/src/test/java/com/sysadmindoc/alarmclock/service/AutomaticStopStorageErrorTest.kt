@@ -120,7 +120,7 @@ class AutomaticStopStorageErrorTest {
         Thread.setDefaultUncaughtExceptionHandler { _, error -> uncaught += error }
         val controller = service(); val service = controller.get()
         try {
-            service.autoSilenceMinuteMillis = 1_500L
+            service.testAutoSilenceDelayMs = 1_500L
             service.onStartCommand(
                 AlarmFireDismissContract.startServiceIntent(context, only.id, due, AlarmFireDismissContract.fireId(only.id, due), expectedGeneration = only.generation), 0, 1
             )
