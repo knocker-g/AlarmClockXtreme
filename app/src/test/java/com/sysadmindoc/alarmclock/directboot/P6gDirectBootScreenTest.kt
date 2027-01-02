@@ -34,6 +34,8 @@ class P6gDirectBootScreenTest {
     fun setUp() {
         context = ApplicationProvider.getApplicationContext()
         deContext = context.createDeviceProtectedStorageContext()
+        // Another test class may have left the shared gate switched on; then the first test here could neither ring nor stop.
+        SharedOutputAuthorityGate.getInstance(context).apply { isEnabled = false; arbiter.clearForTesting() }
         DirectBootServiceTestFixture.clearAllDirectBootPrefs(deContext)
         DirectBootServiceTestFixture.configureAudioAndVibrationEnvironment(context)
         shadowOf(context as Application).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
