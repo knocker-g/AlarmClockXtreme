@@ -276,12 +276,13 @@ class AlarmListViewModel @Inject constructor(
     }
 
     // Ticker emits every 30s so the remaining-time countdown stays fresh
+    // Not a StateFlow: that drops a value equal to the one before, so only the first tick would arrive.
     private val ticker = flow {
         while (true) {
             emit(Unit)
             delay(30_000L)
         }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), Unit)
+    }
 
     val uiState: StateFlow<AlarmListUiState> = combine(
         alarmsWithLatestEvents,
