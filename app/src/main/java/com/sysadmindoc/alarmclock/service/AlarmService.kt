@@ -4125,7 +4125,7 @@ class AlarmService : Service() {
             return
         }
 
-        startMedia3Tone(alarm, uri, startGen)
+        startMedia3Tone(alarm, SystemAlarmSound.whereItIs(this, uri), startGen)
     }
 
     private fun startMedia3Radio(alarm: Alarm, radioUrl: String, startGen: AlarmGeneration): Boolean {
