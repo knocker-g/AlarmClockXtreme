@@ -1,7 +1,9 @@
 package com.sysadmindoc.alarmclock.service
 
 import android.Manifest
+import android.app.ActivityManager
 import android.content.Context
+import android.media.RingtoneManager
 import android.os.Build
 import androidx.core.content.ContextCompat
 import androidx.test.core.app.ApplicationProvider
@@ -13,7 +15,9 @@ import com.sysadmindoc.alarmclock.data.model.Alarm
 import dagger.hilt.android.EntryPointAccessors
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeNotNull
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
@@ -24,7 +28,24 @@ import kotlin.math.sin
 class AlarmServiceMedia3SmokeTest {
 
     @Test
-    fun alarmServiceStartsWithMedia3PlaybackBackend() = runBlocking {
+    fun alarmServiceStartsWithMedia3PlaybackBackend() {
+        val tone = writeSmokeTone(ApplicationProvider.getApplicationContext())
+        try {
+            ringsWithMedia3(tone.toURI().toString())
+        } finally {
+            tone.delete()
+        }
+    }
+
+    /** F5: an alarm without a sound of its own. Needs a phone on which an alarm sound is chosen. */
+    @Test
+    fun theAlarmSoundOfThePhoneIsPlayedByMedia3() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        assumeNotNull(RingtoneManager.getActualDefaultRingtoneUri(context, RingtoneManager.TYPE_ALARM))
+        ringsWithMedia3("")
+    }
+
+    private fun ringsWithMedia3(ringtoneUri: String) = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
         grantNotificationPermission(context)
 
@@ -38,14 +59,13 @@ class AlarmServiceMedia3SmokeTest {
 
         val scheduledAt = System.currentTimeMillis()
         val fireId = "media3-instrumented-$scheduledAt"
-        val media3Tone = writeSmokeTone(context)
         val alarmId = alarmRepository.save(
             Alarm(
                 hour = 7,
                 minute = 30,
                 label = "Media3 instrumented smoke",
                 isEnabled = true,
-                ringtoneUri = media3Tone.toURI().toString(),
+                ringtoneUri = ringtoneUri,
                 vibrationEnabled = false,
                 overrideSystemVolume = false,
                 gradualVolumeSeconds = 0,
@@ -73,8 +93,17 @@ class AlarmServiceMedia3SmokeTest {
                     AlarmFireDismissContract.dismissServiceIntent(context, alarmId, scheduledAt, fireId)
                 )
             }
-            media3Tone.delete()
             alarmRepository.deleteById(alarmId)
+            waitForTheServiceToEnd(context)
+        }
+    }
+
+    /** The next test starts with a service of its own, not with the one that is just ending. */
+    @Suppress("DEPRECATION") // For the services of the app itself the list is still complete.
+    private suspend fun waitForTheServiceToEnd(context: Context) {
+        val manager = context.getSystemService(ActivityManager::class.java)
+        withTimeout(10_000) {
+            while (manager.getRunningServices(100).any { it.service.className == AlarmService::class.java.name }) delay(50)
         }
     }
 
