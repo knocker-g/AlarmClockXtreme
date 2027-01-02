@@ -567,6 +567,8 @@ class AlarmService : Service() {
     private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val preemptionPersistenceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @VisibleForTesting
+    internal var autoSilenceMinuteMillis = 60_000L
+    @VisibleForTesting
     internal var testColdStartAdmissionCompletionLatch: CompletableDeferred<Unit>? = null
     @VisibleForTesting
     internal var testColdStartAdmissionCompletionCallback: (() -> Unit)? = null
@@ -3446,9 +3448,17 @@ class AlarmService : Service() {
             val autoSilenceMinutes = settings.autoSilenceMinutes.toLong()
             if (autoSilenceMinutes > 0) {
                 autoSilenceJob = serviceScope.launch {
-                    kotlinx.coroutines.delay(autoSilenceMinutes * 60 * 1000L)
+                    kotlinx.coroutines.delay(autoSilenceMinutes * autoSilenceMinuteMillis)
                     if (!isActiveCanonicalOwner(startGen, activeBridge, expectedOwnerLease)) return@launch
-                    val missedAlarm = repository.getById(alarmId)
+                    // Nobody is there to stop it by hand: a failed read or write must not keep it from ending.
+                    val missedAlarm = try {
+                        repository.getById(alarmId)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w(TAG, "The alarm $startGen could not be read at its automatic stop", e)
+                        alarm
+                    }
                     if (missedAlarm != null) {
                         // Once the auto-silence delay elapses the outcome IS "missed".
                         // A dismiss arriving at this exact instant can cancel
@@ -3458,7 +3468,11 @@ class AlarmService : Service() {
                         // and repeat-missed state all land atomically before teardown.
                         withContext(NonCancellable) {
                             if (!isActiveCanonicalOwner(startGen, activeBridge, expectedOwnerLease)) return@withContext
-                            recordEvent(missedAlarm, com.sysadmindoc.alarmclock.data.local.entity.AlarmEvent.ACTION_MISSED)
+                            try {
+                                recordEvent(missedAlarm, com.sysadmindoc.alarmclock.data.local.entity.AlarmEvent.ACTION_MISSED)
+                            } catch (e: Exception) {
+                                Log.w(TAG, "The missed alarm $startGen could not be recorded", e)
+                            }
                             if (!isActiveCanonicalOwner(startGen, activeBridge, expectedOwnerLease)) return@withContext
                             recordIncident(
                                 type = AlarmIncidentEvent.TYPE_AUTO_SILENCE,
@@ -3519,7 +3533,14 @@ class AlarmService : Service() {
                         currentClaimNonce = null
                         currentUnlockedClaimNonce = null
                         updateActiveAlarm(null, targetGen = startGen)
-                        completeFiredOccurrence(alarmId, startGen)
+                        try {
+                            completeFiredOccurrence(alarmId, startGen)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Log.w(TAG, "The next time of $startGen could not be stored; it is tried again", e)
+                            com.sysadmindoc.alarmclock.worker.BootRescheduleWorker.enqueueReservationRetry(this@AlarmService)
+                        }
                         // The playback may only be ended on the main thread; anywhere else it ends the process.
                         withContext(Dispatchers.Main.immediate) {
                             stopAlarmPlayback(startGen)
